@@ -223,3 +223,9 @@ def test_bench_scales_and_specs() -> None:
     for key in ("124m", "500m", "1.5b", "7b", "14b", "32b"):
         layers, dim, ffn = _SCALE_PRESETS[key]
         assert layers > 0 and dim % 128 == 0 and ffn % 128 == 0
+
+
+def test_metal_kernels_available_returns_false_without_mlx(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify metal_kernels_available() does not raise ModuleNotFoundError when mlx is absent."""
+    monkeypatch.setattr(md.importlib.util, "find_spec", lambda name: None)
+    assert md.metal_kernels_available() is False

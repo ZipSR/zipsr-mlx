@@ -28,7 +28,7 @@ _KERNEL_CACHE: dict[str, Any] = {}
 
 def metal_kernels_available() -> bool:
     """Return True if MLX Metal runtime is importable and GPU device is active."""
-    if importlib.util.find_spec("mlx.core") is None:
+    if importlib.util.find_spec("mlx") is None or importlib.util.find_spec("mlx.core") is None:
         return False
     import mlx.core as mx
 

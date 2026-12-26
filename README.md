@@ -1,11 +1,4 @@
 <p align="center">
-  <strong>A2O Labs ZipSR Family:</strong>
-  <a href="https://github.com/a2o-labs/zipsr-adamw"><code>a2o-labs/zipsr-adamw</code></a> (CUDA / ROCm Triton)
-  · <strong><code>a2o-labs/zipsr-mlx</code></strong> (Apple Silicon Metal)
-  · <code>zipsr-silicon</code> <em>(coming soon)</em>
-</p>
-
-<p align="center">
   <img alt="ZipSR-MLX — Masterless BF16 + 4-bit AdamW & INT8-UE8M0 Muon for Apple Silicon MLX" src="assets/banner.svg" width="780">
 </p>
 
