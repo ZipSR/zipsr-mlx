@@ -4,11 +4,16 @@
     "StepScalars",
     "ZipSRAdamW",
     "ZipSRConfig",
+    "ZipSRMuon",
+    "ZipSRMuonConfig",
     "__version__",
     "compute_step_scalars",
     "is_fp32_island",
+    "is_muon_2d_param",
     "metal_kernels_available",
+    "polar_express_ortho",
     "step_adamw_cpu_ref",
+    "step_muon_bf16_sr_writeback_cpu_ref",
     "step_muon_int8_cpu_ref"
   ],
   "top_level_exports": {
@@ -222,6 +227,252 @@
         }
       ]
     },
+    "ZipSRMuon": {
+      "defining_module": "zipsr_mlx.optim.muon",
+      "kind": "class",
+      "params": [
+        {
+          "default_canonical": "0.02",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "learning_rate"
+        },
+        {
+          "default_canonical": "0.95",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "momentum"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "nesterov"
+        },
+        {
+          "default_canonical": "0.0",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "weight_decay"
+        },
+        {
+          "default_canonical": "'polar_express'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "ortho_method"
+        },
+        {
+          "default_canonical": "'nanochat_prebaked_1p02'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "polar_express_variant"
+        },
+        {
+          "default_canonical": "5",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "ortho_steps"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_normuon"
+        },
+        {
+          "default_canonical": "0.95",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "normuon_beta2"
+        },
+        {
+          "default_canonical": "1e-10",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "normuon_eps"
+        },
+        {
+          "default_canonical": "'float32'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "normuon_dtype"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "cwd_2d_only"
+        },
+        {
+          "default_canonical": "'bfloat16'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "work_dtype"
+        },
+        {
+          "default_canonical": "7",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "n_rounds"
+        },
+        {
+          "default_canonical": "42",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "seed"
+        },
+        {
+          "default_canonical": "'fnv1a_64'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "seed_mode"
+        },
+        {
+          "default_canonical": "0.0003",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "aux_lr"
+        },
+        {
+          "default_canonical": "(0.9, 0.999)",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "aux_betas"
+        },
+        {
+          "default_canonical": "1e-08",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "aux_eps"
+        },
+        {
+          "default_canonical": "0.01",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "aux_weight_decay"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "aux_use_cautious"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "aux_cautious_max_scale"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "fp32_island_fn"
+        }
+      ]
+    },
+    "ZipSRMuonConfig": {
+      "defining_module": "zipsr_mlx.optim.muon",
+      "kind": "class",
+      "params": [
+        {
+          "default_canonical": "0.02",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "learning_rate"
+        },
+        {
+          "default_canonical": "0.95",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "momentum"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "nesterov"
+        },
+        {
+          "default_canonical": "0.0",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "weight_decay"
+        },
+        {
+          "default_canonical": "'polar_express'",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "ortho_method"
+        },
+        {
+          "default_canonical": "'nanochat_prebaked_1p02'",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "polar_express_variant"
+        },
+        {
+          "default_canonical": "5",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "ortho_steps"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "use_normuon"
+        },
+        {
+          "default_canonical": "0.95",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "normuon_beta2"
+        },
+        {
+          "default_canonical": "1e-10",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "normuon_eps"
+        },
+        {
+          "default_canonical": "'float32'",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "normuon_dtype"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "cwd_2d_only"
+        },
+        {
+          "default_canonical": "'bfloat16'",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "work_dtype"
+        },
+        {
+          "default_canonical": "7",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "n_rounds"
+        },
+        {
+          "default_canonical": "42",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "seed"
+        },
+        {
+          "default_canonical": "'fnv1a_64'",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "seed_mode"
+        }
+      ]
+    },
     "compute_step_scalars": {
       "defining_module": "zipsr_mlx.core.policy",
       "kind": "function",
@@ -276,10 +527,64 @@
         }
       ]
     },
+    "is_muon_2d_param": {
+      "defining_module": "zipsr_mlx.optim.muon",
+      "kind": "function",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "paths"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "shape"
+        }
+      ]
+    },
     "metal_kernels_available": {
       "defining_module": "zipsr_mlx.kernels.metal_dispatch",
       "kind": "function",
       "params": []
+    },
+    "polar_express_ortho": {
+      "defining_module": "zipsr_mlx.optim.muon",
+      "kind": "function",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "u"
+        },
+        {
+          "default_canonical": "'nanochat_prebaked_1p02'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "variant"
+        },
+        {
+          "default_canonical": "5",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "steps"
+        },
+        {
+          "default_canonical": "'bfloat16'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "work_dtype"
+        },
+        {
+          "default_canonical": "'polar_express'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "ortho_method"
+        }
+      ]
     },
     "step_adamw_cpu_ref": {
       "defining_module": "zipsr_mlx.core.oracle",
@@ -332,6 +637,66 @@
           "has_default": true,
           "kind": "KEYWORD_ONLY",
           "name": "cfg"
+        }
+      ]
+    },
+    "step_muon_bf16_sr_writeback_cpu_ref": {
+      "defining_module": "zipsr_mlx.core.muon_oracle",
+      "kind": "function",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "p_bf16_u16"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "o_vals"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "KEYWORD_ONLY",
+          "name": "decay"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "KEYWORD_ONLY",
+          "name": "eff_lr"
+        },
+        {
+          "default_canonical": "42",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "seed"
+        },
+        {
+          "default_canonical": "1",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "step"
+        },
+        {
+          "default_canonical": "7",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "n_rounds"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_cwd"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "o_is_bf16_u16"
         }
       ]
     },

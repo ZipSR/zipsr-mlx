@@ -16,5 +16,12 @@
 from __future__ import annotations
 
 from .adamw import ZipSRAdamW
+from .muon import ZipSRMuon, ZipSRMuonConfig, is_muon_2d_param, polar_express_ortho
 
-__all__ = ["ZipSRAdamW"]
+__all__ = [
+    "ZipSRAdamW",
+    "ZipSRMuon",
+    "ZipSRMuonConfig",
+    "is_muon_2d_param",
+    "polar_express_ortho",
+]

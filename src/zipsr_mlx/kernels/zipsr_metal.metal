@@ -118,6 +118,8 @@ inline float bf16_u16_to_fp32(ushort b) {
 
 inline float load_grad_f32(float v) { return v; }
 inline float load_grad_f32(ushort v) { return bf16_u16_to_fp32(v); }
+inline uint load_grad_f32_bits(float v) { return as_type<uint>(v); }
+inline uint load_grad_f32_bits(ushort v) { return uint(v) << 16u; }
 
 inline float ties_to_even_rint(float x) {
     float f = floor(x);
@@ -259,7 +261,7 @@ kernel void zipsr_muon_int8_ue8m0_kernel(
     uint idx = r * cols + c;
     uint s_idx = r * n_blk + bc;
 
-    uint g_in_bits = valid ? as_type<uint>(g_in[idx]) : 0u;
+    uint g_in_bits = valid ? load_grad_f32_bits(g_in[idx]) : 0u;
     uint g_abs_bits = g_in_bits & 0x7FFFFFFFu;
     float g_val = valid ? as_type<float>(g_in_bits) : 0.0f;
     uint ms_prev_u = ((is_first == 0u) && valid) ? uint(ms_in[s_idx]) : 127u;
@@ -572,4 +574,35 @@ kernel void zipsr_adamw_nf4_dyn4_step_kernel(
         ms_out[blk_id] = m_sc_new;
         vs_out[blk_id] = v_sc_new;
     }
+}
+
+// Kernel 4: Fused Muon BF16-SR writeback with strict SG-1 CWD sign predicate.
+// 12 static buffer slots / 6 MLX slots (<= 31). Per-element Philox-4x32-7 counter
+// matches zipsr-adamw `_muon_bf16_sr_writeback_kernel` 0-bit across CUDA/ROCm/Metal.
+kernel void zipsr_muon_bf16_sr_writeback_kernel(
+    device const ushort* p_in   [[buffer(0)]],
+    device const float* o_in    [[buffer(1)]],
+    device ushort* p_out        [[buffer(2)]],
+    constant uint& numel        [[buffer(3)]],
+    constant float& decay       [[buffer(4)]],
+    constant float& eff_lr      [[buffer(5)]],
+    constant uint& seed_lo      [[buffer(6)]],
+    constant uint& seed_hi      [[buffer(7)]],
+    constant uint& step_lo      [[buffer(8)]],
+    constant uint& step_hi      [[buffer(9)]],
+    constant uint& use_cwd      [[buffer(10)]],
+    constant uint& n_rounds     [[buffer(11)]],
+    uint gid                    [[thread_position_in_grid]]
+) {
+    if (gid >= numel) {
+        return;
+    }
+    float p_f32 = bf16_u16_to_fp32(p_in[gid]);
+    float o_f32 = load_grad_f32(o_in[gid]);
+    // Ruling SG-1: strict > 0.0f (no fast-math sign folding; +0.0/-0.0 do not decay).
+    float eff_decay = ((use_cwd != 0u) && !((p_f32 * o_f32) > 0.0f)) ? 1.0f : decay;
+    float upd = (eff_lr == 0.0f) ? 0.0f : (eff_lr * o_f32);
+    float w_ideal = p_f32 * eff_decay - upd;
+    uint4 r = philox4x32_7(seed_lo, seed_hi, gid, 0u, step_lo, step_hi, n_rounds);
+    p_out[gid] = fp32_to_bf16_sr_u16(w_ideal, r.x & 0xFFFFu);
 }

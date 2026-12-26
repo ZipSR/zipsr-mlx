@@ -20,6 +20,9 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .core.oracle import step_adamw_cpu_ref as step_adamw_cpu_ref
+    from .core.oracle import (
+        step_muon_bf16_sr_writeback_cpu_ref as step_muon_bf16_sr_writeback_cpu_ref,
+    )
     from .core.oracle import step_muon_int8_cpu_ref as step_muon_int8_cpu_ref
     from .core.policy import StepScalars as StepScalars
     from .core.policy import ZipSRConfig as ZipSRConfig
@@ -27,17 +30,26 @@ if TYPE_CHECKING:
     from .core.policy import is_fp32_island as is_fp32_island
     from .kernels.metal_dispatch import metal_kernels_available as metal_kernels_available
     from .optim.adamw import ZipSRAdamW as ZipSRAdamW
+    from .optim.muon import ZipSRMuon as ZipSRMuon
+    from .optim.muon import ZipSRMuonConfig as ZipSRMuonConfig
+    from .optim.muon import is_muon_2d_param as is_muon_2d_param
+    from .optim.muon import polar_express_ortho as polar_express_ortho
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 _PUBLIC_EXPORTS: dict[str, tuple[str, str]] = {
     "StepScalars": (".core.policy", "StepScalars"),
     "ZipSRAdamW": (".optim.adamw", "ZipSRAdamW"),
     "ZipSRConfig": (".core.policy", "ZipSRConfig"),
+    "ZipSRMuon": (".optim.muon", "ZipSRMuon"),
+    "ZipSRMuonConfig": (".optim.muon", "ZipSRMuonConfig"),
     "compute_step_scalars": (".core.policy", "compute_step_scalars"),
     "is_fp32_island": (".core.policy", "is_fp32_island"),
+    "is_muon_2d_param": (".optim.muon", "is_muon_2d_param"),
     "metal_kernels_available": (".kernels.metal_dispatch", "metal_kernels_available"),
+    "polar_express_ortho": (".optim.muon", "polar_express_ortho"),
     "step_adamw_cpu_ref": (".core.oracle", "step_adamw_cpu_ref"),
+    "step_muon_bf16_sr_writeback_cpu_ref": (".core.oracle", "step_muon_bf16_sr_writeback_cpu_ref"),
     "step_muon_int8_cpu_ref": (".core.oracle", "step_muon_int8_cpu_ref"),
 }
 

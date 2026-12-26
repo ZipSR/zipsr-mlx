@@ -39,6 +39,7 @@ from .constants import (
     philox4x32_np,
     unpack_uint4_np,
 )
+from .muon_oracle import step_muon_bf16_sr_writeback_cpu_ref as step_muon_bf16_sr_writeback_cpu_ref
 from .policy import ZipSRConfig, compute_cautious_min_phi, compute_step_scalars
 
 

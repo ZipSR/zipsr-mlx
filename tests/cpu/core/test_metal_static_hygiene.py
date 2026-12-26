@@ -36,3 +36,28 @@ def test_kernel3_64t_simd_nan_guard_and_cold_block_hygiene() -> None:
         assert required in k3, f"Missing required Kernel 3 token: {required}"
     for forbidden in ("s_m[", "s_v[", "s_qm[", "s_qv[", "ushort2", "float2"):
         assert forbidden not in k3, f"Unexpected forbidden Kernel 3 token: {forbidden}"
+
+
+def test_kernel2_bf16_grad_and_kernel4_sg1_cwd_hygiene() -> None:
+    """Verify Kernel 2 uses load_grad_f32_bits and Kernel 4 satisfies SG-1 & slot cap."""
+    import re
+
+    src = METAL_PATH.read_text(encoding="utf-8")
+    k2 = src.split("kernel void zipsr_muon_int8_ue8m0_kernel", maxsplit=1)[1].split(
+        "kernel void ", maxsplit=1
+    )[0]
+    assert "load_grad_f32_bits(g_in[idx])" in k2
+
+    k4 = src.split("kernel void zipsr_muon_bf16_sr_writeback_kernel", maxsplit=1)[1]
+    slots = [int(m) for m in re.findall(r"\[\[buffer\((\d+)\)\]\]", k4)]
+    assert slots == list(range(12)), f"Expected 12 static buffer slots, got {slots}"
+    for required in (
+        "load_grad_f32(o_in[gid])",
+        "!((p_f32 * o_f32) > 0.0f)",
+        "eff_lr == 0.0f",
+        "philox4x32_7(seed_lo, seed_hi, gid, 0u, step_lo, step_hi, n_rounds)",
+        "fp32_to_bf16_sr_u16(w_ideal, r.x & 0xFFFFu)",
+    ):
+        assert required in k4, f"Missing required Kernel 4 token: {required}"
+    for forbidden in ("ushort2", "float2"):
+        assert forbidden not in k4, f"Unexpected forbidden Kernel 4 token: {forbidden}"
