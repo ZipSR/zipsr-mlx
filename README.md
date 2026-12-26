@@ -4,9 +4,9 @@
 
 # ZipSR-MLX
 
-Masterless **BF16 + stochastic rounding** and **4-bit block-128 NF4/Dyn4 AdamW** (**`3.0625 B/p`** persistent 2D trunk footprint; **`10.125 B/p`** per-step kernel read/write traffic) plus **FTZ-safe INT8-RTN + UE8M0 Muon primitive** Metal 3.1 kernels for **Apple Silicon MLX** (`>=0.29`, Python `>=3.9`).
+Masterless **BF16 + stochastic rounding** and **4-bit block-128 NF4/Dyn4 AdamW** (**`3.0625 B/p`** persistent 2D/3D/4D trunk footprint; **`8.125 B/p`** per-step kernel read/write traffic with native BF16 gradients, `10.125 B/p` with FP32 gradients) plus **FTZ-safe INT8-RTN + UE8M0 Muon primitive** Metal 3.1 kernels for **Apple Silicon MLX** (`>=0.29`, Python `>=3.9`).
 
-Apple Silicon Macs pair large unified memory (16–512 GB) with 120–800 GB/s shared bandwidth. Dropping persistent 2D weight + optimizer memory from **`12–16 B/p`** (FP32 AdamW) to **`3.0625 B/p`** (`2 B` BF16 weight + `1.0625 B` packed 4-bit `m`/`v` + block-128 scales) and cutting per-step optimizer kernel traffic from `~24–28 B/p` to **`10.125 B/p`** (`7.0625 B/p` read + `3.0625 B/p` writeback, `~2.4x–2.8x` reduction) enables full-parameter fine-tuning well past FP32 unified-memory limits without low-rank adapters.
+Apple Silicon Macs pair large unified memory (16–512 GB) with 120–800 GB/s shared bandwidth. Dropping persistent 2D/3D/4D (`SwitchLinear` MoE) weight + optimizer memory from **`12–16 B/p`** (FP32 AdamW) to **`3.0625 B/p`** (`2 B` BF16 weight + `1.0625 B` packed 4-bit `m`/`v` + block-128 scales) and cutting per-step optimizer kernel traffic from `~24–28 B/p` to **`8.125 B/p`** with native BF16 gradients (`5.0625 B/p` read + `3.0625 B/p` writeback, `~3.0x–3.4x` reduction; `10.125 B/p` with FP32 gradients) enables full-parameter fine-tuning well past FP32 unified-memory limits without low-rank adapters.
 
 > Companion repository to [`a2o-labs/zipsr-adamw`](https://github.com/a2o-labs/zipsr-adamw) (CUDA / ROCm Triton) and [`arXiv:2612.32866`](https://arxiv.org/abs/2612.32866). Licensed under Apache-2.0.
 
@@ -14,7 +14,7 @@ Apple Silicon Macs pair large unified memory (16–512 GB) with 120–800 GB/s s
   <img alt="ZipSR-MLX Apple M4 16 GB Stage-0 Scaling Overview" src="assets/hero-mechanism.svg" width="840">
 </p>
 
-*Code-size transparency: the `<1,500 LOC` badge in the figure above refers strictly to the core Python library (`1,360` LOC across `src/zipsr_mlx/{__init__.py,core,kernels,optim}`, excluding CLI, tests, and staging). Full source totals: `1,595` shipped Python LOC (`+235` LOC in `cli/`), `1,643` total `src/zipsr_mlx/**/*.py` LOC (`+48` LOC in wheel-excluded `staging/`), plus `515` LOC in `src/zipsr_mlx/kernels/zipsr_metal.metal`.*
+*Code-size transparency: the `<1,500 LOC` badge in the `v0.1.0` Stage-0 overview figure above reflected the initial `v0.1.0` core Python library (`1,360` LOC). In `v0.1.1` (adding compiled FP32 islands, native BF16 gradients, 3D/4D MoE policy, bounded cautious scaling, and Schema v1 checkpointing), the core Python library is `1,995` physical LOC (`1,631` non-blank/non-comment LOC) across `src/zipsr_mlx/{__init__.py,core,kernels,optim}`. Full source totals: `2,254` shipped Python LOC (`1,816` non-blank/non-comment, `+259` physical LOC in `cli/`), `2,327` total `src/zipsr_mlx/**/*.py` LOC (`+73` physical LOC in wheel-excluded `staging/`), plus `519` LOC in `src/zipsr_mlx/kernels/zipsr_metal.metal`.*
 
 ## Installation
 
@@ -29,8 +29,8 @@ pip install "zipsr-mlx[lm]"
 Secondary install options (GitHub Release wheel or local source checkout):
 
 ```bash
-# From the GitHub Release v0.1.0 wheel:
-pip install https://github.com/a2o-labs/zipsr-mlx/releases/download/v0.1.0/zipsr_mlx-0.1.0-py3-none-any.whl
+# From the GitHub Release v0.1.1 wheel:
+pip install https://github.com/a2o-labs/zipsr-mlx/releases/download/v0.1.1/zipsr_mlx-0.1.1-py3-none-any.whl
 
 # Or from a local source checkout:
 git clone https://github.com/a2o-labs/zipsr-mlx.git
@@ -66,13 +66,13 @@ print(opt.learning_rate, opt.memory_summary())
 #  "fp32_island_tensors": 142, "fp32_island_params": 233518592}
 ```
 
-### `v0.1.0` API Boundaries & `v0.2` Roadmap
+### `v0.1.1` API Boundaries & `v0.2` Roadmap
 
-- **Custom loop vs `mlx_lm.tuner.trainer.train()`**: `ZipSRAdamW` evaluates and updates each parameter leaf immediately (`mx.eval` + per-leaf `model.update` + `del param`) so isolated optimizer steps stay at `peak/active = 1.012x–1.022x` instead of doubling via whole-graph copy-on-write. In `v0.1.0`, `ZipSRAdamW` does **not** subclass `mlx.optimizers.Optimizer` and **cannot** be passed directly into `mlx_lm.tuner.trainer.train()` (which wraps `optimizer.update` inside `mx.compile`). Learning-rate callables follow MLX's `0`-based step convention (`step0 = 0, 1, ...`).
-- **Automatic protections**: embeddings, heads, norms, MoE routers, non-2D tensors, and tensors not divisible by `128` stay on a protected FP32 island; 1D norms/biases automatically skip weight decay; explicitly tied weights are deduplicated by object identity (`id(p)`) with summed gradients; and per-tensor Philox seeds use a 64-bit FNV-1a hash of the parameter name.
-- **Muon primitive kernel (not a full optimizer wrapper)**: `v0.1.0` ships the FTZ-safe INT8-RTN + UE8M0 Metal 3.1 kernel (`launch_muon_int8`) and CPU reference (`step_muon_int8_cpu_ref`), not a full `ZipSRMuon` optimizer class with Newton-Schulz orthogonalization.
-- **Checkpointing**: optimizer state `state_dict()` / `load_state_dict()` persistence is not yet included in `v0.1.0`.
-- **`v0.2` Roadmap**: native `mlx.optimizers.Optimizer` subclass, compiled C++ MLX `Primitive` (`is_donatable()` + `copy_shared_buffer()`) zero-CoW donation path, optimizer state checkpointing, `ZipSRMuon` wrapper, `64–512 GB` Max/Ultra benchmarks, and long-horizon natural-corpus annealing comparisons against `BF16-RTN`, `mlx.optimizers.Adafactor`, and `mlx-lm` QLoRA.
+- **Custom loop vs `mlx_lm.tuner.trainer.train()`**: `ZipSRAdamW` evaluates and updates each parameter leaf immediately (`mx.eval` + per-leaf `model.update` + `del param`) so isolated optimizer steps stay at `peak/active = 1.012x–1.022x` instead of doubling via whole-graph copy-on-write, while `v0.1.1` fuses FP32-island updates via `mx.compile(..., shapeless=True)` and accepts native BF16 gradients (`8.125 B/p` Metal traffic). In `v0.1.x`, `ZipSRAdamW` does **not** subclass `mlx.optimizers.Optimizer` and **cannot** be passed directly into `mlx_lm.tuner.trainer.train()` (which wraps `optimizer.update` inside `mx.compile`). Learning-rate callables follow MLX's `0`-based step convention (`step0 = 0, 1, ...`).
+- **Automatic protections & 3D/4D MoE support**: 2D trunk weights and 3D/4D `SwitchLinear` MoE weights whose per-expert slice is block-128 aligned (`math.prod(shape[1:]) % 128 == 0`) use 4-bit ZipSR state; embeddings, final output heads, norms, MoE routers (`gate` / `shared_expert_gate`) / `.bias` / `.scales` / `.biases`, 3D/4D convolution paths, non-`bfloat16` weights (with a single-shot `float16` fallback warning), and unaligned tensors stay on a compiled FP32 island. Callers can customize routing via `fp32_island_fn` (hard alignment invariants remain enforced) and opt into bounded cautious scaling via `cautious_max_scale` (`None` default preserves `v0.1.0` 0-bit parity; `4.0` recommended for sparse/RL/noisy fine-tuning). 1D norms/biases skip weight decay; tied weights are deduplicated by object identity (`id(p)`) with on-demand FP32 summed gradients and unioned path protections; per-tensor Philox seeds use 64-bit FNV-1a.
+- **Muon primitive kernel (not a full optimizer wrapper)**: `v0.1.x` ships the FTZ-safe INT8-RTN + UE8M0 Metal 3.1 kernel (`launch_muon_int8`) and CPU reference (`step_muon_int8_cpu_ref`), not a full `ZipSRMuon` optimizer class with Newton-Schulz orthogonalization.
+- **Checkpointing (shipped in `v0.1.1`)**: fail-closed Schema v1 `state_dict()` / `load_state_dict()` returning pure JSON metadata (`meta`) and a flat MLX tensor dictionary (`tensors`, ready for `mx.save_safetensors` / `mx.load`, zero `pickle`), with atomic restore and pre-step shape/size/dtype validation.
+- **`v0.2` Roadmap**: native `mlx.optimizers.Optimizer` subclass, compiled C++ MLX `Primitive` (`is_donatable()` + `copy_shared_buffer()`) zero-CoW donation path, `ZipSRMuon` wrapper, `64–512 GB` Max/Ultra benchmarks, and long-horizon natural-corpus annealing comparisons against `BF16-RTN`, `mlx.optimizers.Adafactor`, and `mlx-lm` QLoRA.
 
 ## Verified Apple M4 (16 GB) Benchmarks
 
@@ -125,21 +125,23 @@ All four arms start from **`0.000 GB` baseline active memory** (temporary tokeni
 - **vs `stock_adamw_bf16_rtn`**: At `0.5B`, the tied `151,936`-vocab embedding + norms place **`136.2M / 494.0M` params (`27.6%`)** on the `12 B/p` FP32-protected island (`168` ZipSR tensors = `357.8M`, `72.4%`; `122` FP32-island tensors = `136.2M`, `27.6%`), so `zipsr_mlx` steady-state active memory (`2.800 GB`) sits close to `stock_adamw_bf16_rtn` (`2.761 GB`, `6 B/p` pure BF16 states without FP32 embedding master weights). During full-loop training, `zipsr_mlx` has **`+65.6%` higher peak** (`6.763 vs 4.084 GB`, driven by live BF16 gradients plus transient FP32 `w32/m32/v32/g32` temporaries on the `136.2M` embedding island) and **`+40.5%–43.7%` higher step latency** (`708.4–724.7 ms vs 504.3 ms`, from `290` per-leaf `mx.eval()` synchronizations per step).
 - **Why stochastic rounding matters**: On a 100-step memorization micro-SFT at `2e-5–5e-5`, naive BF16-RTN converges (though showing a step-20 spike to `3.9393` at `lr=5e-5` where `zipsr_mlx_cautious` stays at `0.2187`). The BF16 round-to-nearest ULP dead zone primarily manifests during long-horizon pretraining and low-LR cosine annealing, where unbiased stochastic rounding matches FP32 (see [`arXiv:2612.32866`](https://arxiv.org/abs/2612.32866)).
 
-### 3. Real `mlx-lm` `Qwen2.5-1.5B` 16 GB M4 Fit Proof (`r2` Leak-Free, 20 steps, `seq_len=64`, `lr=2e-5`)
+### 3. Real `mlx-lm` `Qwen2.5-1.5B` 16 GB M4 Fit Proof (`v0.1.0` vs `v0.1.1`, Leak-Free, 20 steps, `seq_len=64`, `lr=2e-5`)
 
 | Arm | Loss s1 | Loss s10 | Loss s20 | Active (GB) | Peak (GB) | Median ms/step | NaN/Inf |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `stock_adamw_bf16_rtn` | 4.3767 | 1.0206 | 2.4205 | 8.626 | 11.921 | 1404.4 | 0 |
-| `zipsr_mlx_nocautious` | 4.3767 | 1.7087 | 2.5561 | **6.784** | 14.876 | 8328.8 | 0 |
-| `zipsr_mlx_cautious` | 4.3767 | 1.3446 | **1.9092** | **6.784** | 14.876 | 7815.1 | 0 |
+| `stock_adamw_bf16_rtn` (`v0.1.0`) | 4.3767 | 1.0206 | 2.4205 | 8.626 | 11.921 | 1404.4 | 0 |
+| `zipsr_mlx_nocautious` (`v0.1.0`) | 4.3767 | 1.7087 | 2.5561 | **6.784** | 14.876 | 8328.8 | 0 |
+| `zipsr_mlx_cautious` (`v0.1.0`) | 4.3767 | 1.3446 | **1.9092** | **6.784** | 14.876 | 7815.1 | 0 |
+| `zipsr_mlx_nocautious` (`v0.1.1`) | 4.3767 | 1.7173 | 2.5994 | **6.784** | **13.572** | **4278.8** | 0 |
+| `zipsr_mlx_cautious` (`v0.1.1`) | 4.3767 | 1.5681 | 2.0661 | **6.784** | **13.572** | **4052.8** | 0 |
 
-- **Crossover vs `BF16-RTN` on steady-state active memory**: At `1.5B`, `196` 2D trunk tensors (`1,310,195,712` params, **`84.9%`**) run in 4-bit ZipSR state while `142` embedding/norm tensors (`233,518,592` params, **`15.1%`**) stay protected in FP32. Steady-state active memory drops to **`6.784 GB`** — **`21.4%` (`1.842 GB`) lower than `stock_adamw_bf16_rtn` (`8.626 GB`)**, whereas stock FP32 AdamW requires `~17.25 GB` (`12 B/p` weights + states) to `~23.00 GB` (`16 B/p` including FP32 grads) and cannot fit on a 16 GB machine.
-- **Honest peak & latency trade-off on 16 GB M4**: Although `zipsr_mlx` stays strictly under 16 GB active RAM (`6.784 GB`) and completes cleanly with `0` NaN/Inf (with `zipsr_mlx_cautious` reaching the lowest step-20 loss, `1.9092` vs `2.4205`), peak unified memory during the combined backward + optimizer loop reaches `14.876 GB` (vs `11.921 GB` for `stock_adamw_bf16_rtn`) because full BF16 gradients (`2.88 GB`), backward activations, and transient FP32-island temporaries on the `233.5M` tied embedding sit near macOS's 16 GB wired-memory ceiling — triggering macOS VM compression/paging in later steps (`7.8–8.3 s/step` vs `1.40 s/step` for `bf16_rtn`). All three arms show higher single-batch loss at step 20 than step 10 because the single-sequence (`batch=1, seq_len=64`) strided window reaches an unseen tail segment of the passage at step 20.
+- **`v0.1.1` matched M4 improvement (compiled FP32 island + native BF16 gradients)**: Re-measured under the exact same `Qwen2.5-1.5B` model, hyperparameters, and `0.000 GB` baseline, `v0.1.1` keeps steady-state active memory identical (`6.7844 GB`, **`21.4%` / `1.842 GB` below `stock_adamw_bf16_rtn`** `8.626 GB`) while cutting full-loop peak unified memory by **`-1.304 GB` (`-8.77%`, `14.8761 -> 13.5721 GB`, `peak/active` `2.1927 -> 2.0005`)** and nearly doubling step throughput (**`1.9465x`** `8328.841 -> 4278.817 ms` nocautious; **`1.9283x`** `7815.134 -> 4052.782 ms` cautious; `0` NaN/Inf). Step-1 loss matches bit-identically (`4.376694`); step-20 single-batch losses shift slightly (`2.599376` / `2.066061` vs `v0.1.0` `2.556118` / `1.909151`) from `mx.compile` FMA fusion in the FP32 island accumulating 1-ULP trajectory differences over 19 steps and 28 layers.
+- **Crossover vs `BF16-RTN` & honest 16 GB trade-off**: At `1.5B`, `196` 2D trunk tensors (`1,310,195,712` params, **`84.9%`**) run in 4-bit ZipSR state while `142` embedding/norm tensors (`233,518,592` params, **`15.1%`**) stay protected in FP32, whereas stock FP32 AdamW requires `~17.25 GB` (`12 B/p` weights + states) to `~23.00 GB` (`16 B/p` including FP32 grads) and cannot fit on a 16 GB machine. Even with `v0.1.1`'s `-1.304 GB` peak reduction, `13.5721 GB` peak unified memory (vs `11.921 GB` for `stock_adamw_bf16_rtn`) still sits close to macOS's 16 GB wired-memory ceiling (`4.05–4.28 s/step` vs `1.40 s/step` for `bf16_rtn`). All arms show higher single-batch loss at step 20 than step 10 because the single-sequence (`batch=1, seq_len=64`) strided window reaches an unseen tail segment of the passage at step 20.
 - **Target hardware sweet spot**: A `16 GB` Mac mini M4 is our strictest stress and bit-exactness floor, not the throughput sweet spot for `1.5B+` full-parameter training (where `mlx-lm` QLoRA is faster on 16 GB). ZipSR-MLX targets **`64–512 GB` M3/M4 Max & Ultra** workstations running `7B–70B` full-parameter continual pretraining / RLVR, where the FP32 embedding island shrinks below `<5%` and peak unified memory stays comfortably below physical RAM.
 
 ## Live Metal 3.1 Bit-Exactness (`6/6` 0-bit SHA-256)
 
-All six golden vectors below are pinned verbatim in [`tests/fixtures/golden_vectors.json`](tests/fixtures/golden_vectors.json) and verified `0`-bit identical between the NumPy CPU oracle and live Apple M4 Metal 3.1 execution (`4/4` Metal test functions pass on macOS 15.3.2, Python 3.9.6, MLX 0.29.3):
+All six golden vectors below are pinned verbatim in [`tests/fixtures/golden_vectors.json`](tests/fixtures/golden_vectors.json) and verified `0`-bit identical between the NumPy CPU oracle and live Apple M4 Metal 3.1 execution (`5/5` Metal test functions pass on macOS 15.3.2, Python 3.9.6, MLX 0.29.3, including native BF16-grad `0`-bit Metal parity and bounded `cautious_max_scale` checks):
 
 | Kernel / Vector | SHA-256 (`4x16` hex) | Apple M4 Status |
 | :--- | :--- | :--- |
@@ -167,7 +169,7 @@ zipsr-mlx-bench --cpu-selftest --scales 124m,500m,1.5b --emit-leaderboard-row
 
 ## Optional C++ `Primitive` (Zero-CoW Donation Path)
 
-A staged C++ MLX `Primitive` skeleton using `is_donatable()` + `copy_shared_buffer()` lives under `src/zipsr_mlx/staging/cpp_primitive/` (see `STAGING_MANIFEST.md`, excluded from the pure-Python `v0.1.0` wheel) for future zero-CoW in-place buffer reuse in `v0.2`.
+A staged C++ MLX `Primitive` skeleton using `is_donatable()` + `copy_shared_buffer()` lives under `src/zipsr_mlx/staging/cpp_primitive/` (see `STAGING_MANIFEST.md`, excluded from the pure-Python `v0.1.x` wheel) for future zero-CoW in-place buffer reuse in `v0.2`.
 
 ## Repository Checks
 

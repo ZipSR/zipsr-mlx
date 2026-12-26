@@ -505,3 +505,158 @@ def test_checkpoint_state_dict_roundtrip_and_fail_closed_atomicity(
     other_cfg.load_state_dict(sd, strict_config=False)
     assert other_cfg.step_num == 1 and other_cfg.memory_summary() == opt.memory_summary()
     assert restored.step_num == 1 and restored.memory_summary() == opt.memory_summary()
+
+
+def test_metal_dispatch_fail_closed_on_size_and_dtype_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify launch_adamw_block128 rejects mismatched p/g/q_state sizes & dtypes before launch."""
+    st = _install_rich_fake_mlx(monkeypatch)
+    cfg = ZipSRConfig(learning_rate=1e-3, weight_decay=0.01)
+    sc = adamw_mod.compute_step_scalars(cfg, step=1)
+    p_ok = _MockArray(np.zeros((128,), dtype=np.uint16), "uint16")
+    g_f32_ok = _MockArray(np.ones((128,), dtype=np.float32), "float32")
+    q_ok = (
+        _MockArray(np.zeros((64,), dtype=np.uint8), "uint8"),
+        _MockArray(np.ones((1,), dtype=np.float32), "float32"),
+        _MockArray(np.zeros((64,), dtype=np.uint8), "uint8"),
+        _MockArray(np.ones((1,), dtype=np.float32), "float32"),
+    )
+    bad_cases: list[tuple[Any, Any, tuple[Any, ...], str]] = [
+        (_MockArray(np.zeros((64,), dtype=np.uint16), "uint16"), g_f32_ok, q_ok, "p_u16 size"),
+        (p_ok, _MockArray(np.ones((64,), dtype=np.float32), "float32"), q_ok, "g_in size"),
+        (p_ok, _MockArray(np.ones((64,), dtype=np.uint16), "bfloat16"), q_ok, "g_in size"),
+        (p_ok, g_f32_ok, (_MockArray(np.zeros((32,), dtype=np.uint8), "uint8"), *q_ok[1:]), "mq"),
+        (
+            p_ok,
+            g_f32_ok,
+            (_MockArray(np.zeros((64,), dtype=np.float32), "float32"), *q_ok[1:]),
+            "mq",
+        ),
+        (
+            p_ok,
+            g_f32_ok,
+            (q_ok[0], _MockArray(np.ones((2,), dtype=np.float32), "float32"), q_ok[2], q_ok[3]),
+            "ms",
+        ),
+        (
+            p_ok,
+            g_f32_ok,
+            (q_ok[0], q_ok[1], _MockArray(np.zeros((32,), dtype=np.uint8), "uint8"), q_ok[3]),
+            "vq",
+        ),
+        (p_ok, g_f32_ok, (*q_ok[:3], _MockArray(np.ones((1,), dtype=np.uint8), "uint8")), "vs"),
+    ]
+    for p_arg, g_arg, q_arg, pat in bad_cases:
+        with pytest.raises(ValueError, match=pat):
+            md.launch_adamw_block128(
+                p_arg, g_arg, q_arg, numel=128, scalars=sc, seed=1, step=1, is_first=True, cfg=cfg
+            )
+    assert len(st["kernel_launches"]) == 0
+
+
+def test_optimizer_step_fail_closed_preserves_state_on_grad_or_checkpoint_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify grad-shape mismatch and resized-model checkpoint step fail closed without popping state."""
+    st = _install_rich_fake_mlx(monkeypatch)
+    opt = ZipSRAdamW(learning_rate=2e-4)
+    small_model = _SimpleModel(
+        {
+            "layers.0.proj.weight": _MockArray(np.ones((2, 128), dtype=np.float32), "bfloat16"),
+            "embed_tokens.weight": _MockArray(np.ones((2, 128), dtype=np.float32), "bfloat16"),
+        }
+    )
+    small_grads = {
+        "layers.0.proj.weight": _MockArray(np.full((2, 128), 0.1, dtype=np.float32), "bfloat16"),
+        "embed_tokens.weight": _MockArray(np.full((2, 128), 0.1, dtype=np.float32), "bfloat16"),
+    }
+    opt.step_model(small_model, small_grads)
+    sd = opt.state_dict()
+    launches_after_step1 = len(st["kernel_launches"])
+
+    # (a) Grad shape mismatch on trunk and on FP32 island keeps cached state & step_num intact.
+    orig_q = opt.q_state["layers.0.proj.weight"]
+    orig_fp32 = opt.fp32_state["embed_tokens.weight"]
+    bad_trunk_g = {
+        "layers.0.proj.weight": _MockArray(np.ones((1, 128), dtype=np.float32), "bfloat16"),
+        "embed_tokens.weight": small_grads["embed_tokens.weight"],
+    }
+    with pytest.raises(ValueError, match="Gradient shape mismatch"):
+        opt.step_model(small_model, bad_trunk_g)
+    assert opt.q_state["layers.0.proj.weight"] is orig_q
+    assert opt.fp32_state["embed_tokens.weight"] is orig_fp32
+    assert opt.step_num == 1
+
+    bad_fp32_g = {
+        "layers.0.proj.weight": small_grads["layers.0.proj.weight"],
+        "embed_tokens.weight": _MockArray(np.ones((4, 128), dtype=np.float32), "bfloat16"),
+    }
+    with pytest.raises(ValueError, match="Gradient shape mismatch"):
+        opt.step_model(small_model, bad_fp32_g)
+    assert opt.fp32_state["embed_tokens.weight"] is orig_fp32
+    assert opt.step_num == 1
+
+    # (b) Valid Schema v1 checkpoint from small model loaded and stepped on larger same-name model.
+    restored = ZipSRAdamW(learning_rate=2e-4)
+    restored.load_state_dict(sd)
+    saved_q = restored.q_state["layers.0.proj.weight"]
+    saved_fp32 = restored.fp32_state["embed_tokens.weight"]
+    big_trunk_model = _SimpleModel(
+        {
+            "layers.0.proj.weight": _MockArray(np.ones((4, 128), dtype=np.float32), "bfloat16"),
+            "embed_tokens.weight": _MockArray(np.ones((2, 128), dtype=np.float32), "bfloat16"),
+        }
+    )
+    big_trunk_grads = {
+        "layers.0.proj.weight": _MockArray(np.ones((4, 128), dtype=np.float32), "bfloat16"),
+        "embed_tokens.weight": small_grads["embed_tokens.weight"],
+    }
+    with pytest.raises(ValueError, match="Cached q_state"):
+        restored.step_model(big_trunk_model, big_trunk_grads)
+    assert restored.q_state["layers.0.proj.weight"] is saved_q
+    assert restored.fp32_state["embed_tokens.weight"] is saved_fp32
+    assert restored.step_num == 1
+
+    big_fp32_model = _SimpleModel(
+        {
+            "embed_tokens.weight": _MockArray(np.ones((4, 128), dtype=np.float32), "bfloat16"),
+        }
+    )
+    big_fp32_grads = {
+        "embed_tokens.weight": _MockArray(np.ones((4, 128), dtype=np.float32), "bfloat16"),
+    }
+    with pytest.raises(ValueError, match="Cached fp32_state"):
+        restored.step_model(big_fp32_model, big_fp32_grads)
+    assert restored.fp32_state["embed_tokens.weight"] is saved_fp32
+    assert restored.step_num == 1
+    assert len(st["kernel_launches"]) == launches_after_step1 + 1
+
+
+def test_policy_rejects_bool_cautious_and_extended_conv_and_shared_expert_gate() -> None:
+    """Verify bool cautious_max_scale is rejected and extended conv / shared_expert_gate stay FP32."""
+    for bad_bool in (True, False):
+        with pytest.raises(ValueError, match="cautious_max_scale"):
+            ZipSRConfig(cautious_max_scale=bad_bool)
+        with pytest.raises(ValueError, match="cautious_max_scale"):
+            compute_cautious_min_phi(bad_bool)
+
+    conv_names = (
+        "model.conv1.weight",
+        "model.conv2.weight",
+        "encoder.conv_in.weight",
+        "decoder.conv_out.weight",
+        "block.dconv.weight",
+        "block.dwconv.weight",
+        "stem.conv_proj.weight",
+        "stem.dconv_layer.weight",
+        "stem.dwconv_0.weight",
+        "stem.layer_dwconv.weight",
+    )
+    for name in conv_names:
+        assert is_fp32_island(name, (64, 3, 128)) is True
+        assert is_fp32_island(name, (64, 3, 4, 128)) is True
+
+    assert is_fp32_island("model.layers.0.mlp.shared_expert_gate.weight", (1, 512)) is True
+    assert is_fp32_island("model.layers.0.mlp.shared_expert_gate.weight", (512, 512)) is True
+    assert is_fp32_island("model.layers.0.mlp.switch_mlp.gate_proj.weight", (4, 16, 128)) is False

@@ -133,6 +133,45 @@ def _emit_fp16_warning(fp16_paths: list[str]) -> None:
     )
 
 
+def _validate_grad_shape(name: str, p: Any, g: Any) -> None:
+    if tuple(p.shape) != tuple(g.shape):
+        raise ValueError(
+            f"Gradient shape mismatch for {name!r}: param={tuple(p.shape)} vs grad={tuple(g.shape)}"
+        )
+
+
+def _validate_cached_q_state(name: str, entry: tuple[Any, ...], numel: int, mx: Any) -> None:
+    if len(entry) != 4:
+        raise ValueError(f"Cached q_state[{name!r}] must be a 4-tuple, got length {len(entry)}")
+    specs = (
+        ("mq", entry[0], numel // 2, mx.uint8),
+        ("ms", entry[1], numel // 128, mx.float32),
+        ("vq", entry[2], numel // 2, mx.uint8),
+        ("vs", entry[3], numel // 128, mx.float32),
+    )
+    for label, arr, exp_size, exp_dt in specs:
+        if int(getattr(arr, "size", -1)) != exp_size or getattr(arr, "dtype", None) != exp_dt:
+            raise ValueError(
+                f"Cached q_state[{name!r}].{label} mismatch for numel={numel}: "
+                f"expected size={exp_size} dtype={exp_dt}, "
+                f"got size={getattr(arr, 'size', None)} dtype={getattr(arr, 'dtype', None)}"
+            )
+
+
+def _validate_cached_fp32_state(
+    name: str, entry: tuple[Any, ...], shape: tuple[int, ...], mx: Any
+) -> None:
+    if len(entry) != 3:
+        raise ValueError(f"Cached fp32_state[{name!r}] must be a 3-tuple, got length {len(entry)}")
+    for label, arr in zip(("w32", "m32", "v32"), entry):
+        if tuple(getattr(arr, "shape", ())) != shape or getattr(arr, "dtype", None) != mx.float32:
+            raise ValueError(
+                f"Cached fp32_state[{name!r}].{label} mismatch: expected shape={shape} "
+                f"dtype={mx.float32}, got shape={getattr(arr, 'shape', None)} "
+                f"dtype={getattr(arr, 'dtype', None)}"
+            )
+
+
 @dataclasses.dataclass
 class _StepContext:
     step_bc: int
@@ -217,13 +256,19 @@ class ZipSRAdamW:
         scalars: StepScalars,
     ) -> Any:
         mx, _, _ = _import_mlx_utils()
+        _validate_grad_shape(name, p, g)
+        numel = int(p.size)
+        if numel <= 0 or (numel % 128) != 0:
+            raise ValueError(f"Param {name!r} requires positive numel % 128 == 0, got {numel}")
         is_first = name not in self.q_state
+        if not is_first:
+            _validate_cached_q_state(name, self.q_state[name], numel, mx)
         seed = _stable_param_seed(self.config.seed, name)
         out = launch_adamw_block128(
             p.reshape((-1,)).view(mx.uint16),
             g.reshape((-1,)),
-            self._acquire_q_state(name, int(p.size), mx),
-            numel=int(p.size),
+            self._acquire_q_state(name, numel, mx),
+            numel=numel,
             scalars=scalars,
             seed=seed,
             step=step_bc,
@@ -251,7 +296,9 @@ class ZipSRAdamW:
     def _step_fp32_param(
         self, name: str, p: Any, g: Any, scalar_tuple: tuple[Any, ...], mx: Any
     ) -> Any:
+        _validate_grad_shape(name, p, g)
         if name in self.fp32_state:
+            _validate_cached_fp32_state(name, self.fp32_state[name], tuple(p.shape), mx)
             w32, m32, v32 = self.fp32_state.pop(name)
         else:
             self.fp32_tensors += 1

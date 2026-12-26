@@ -52,9 +52,24 @@ _TOP_OUTPUT_PARENTS: frozenset[str] = frozenset(
     {"model", "transformer", "backbone", "language_model"}
 )
 _CONV_3D_REJECT_SEGMENTS: frozenset[str] = frozenset(
-    {"conv", "conv1d", "conv2d", "conv3d", "short_conv", "patch_embed", "patch_embedding"}
+    {
+        "conv",
+        "conv1",
+        "conv2",
+        "conv1d",
+        "conv2d",
+        "conv3d",
+        "conv_in",
+        "conv_out",
+        "dconv",
+        "dwconv",
+        "short_conv",
+        "patch_embed",
+        "patch_embedding",
+    }
 )
-_CONV_3D_REJECT_SUFFIXES: tuple[str, ...] = ("_conv", "_conv1d", "_conv2d")
+_CONV_3D_REJECT_PREFIXES: tuple[str, ...] = ("conv_", "dconv_", "dwconv_")
+_CONV_3D_REJECT_SUFFIXES: tuple[str, ...] = ("_conv", "_conv1d", "_conv2d", "_dconv", "_dwconv")
 _MOE_CONTEXT_SEGMENTS: frozenset[str] = frozenset(
     {"switch_mlp", "experts", "block_sparse_moe", "sparse_moe", "moe"}
 )
@@ -120,6 +135,10 @@ class ZipSRConfig:
         if self.n_rounds < 1:
             raise ValueError(f"n_rounds must be >= 1, got {self.n_rounds}")
         if self.cautious_max_scale is not None:
+            if isinstance(self.cautious_max_scale, bool):
+                raise ValueError(
+                    f"cautious_max_scale must be finite and >= 1.0, got bool {self.cautious_max_scale!r}"
+                )
             cms = float(self.cautious_max_scale)
             if not (math.isfinite(cms) and cms >= 1.0):
                 raise ValueError(
@@ -192,6 +211,8 @@ def compute_cautious_min_phi(cautious_max_scale: float | None, block_size: int =
     base = 1.0 / float(block_size)
     if cautious_max_scale is None:
         return float(np.float32(base))
+    if isinstance(cautious_max_scale, bool):
+        raise ValueError(f"cautious_max_scale cannot be bool, got {cautious_max_scale!r}")
     return float(np.float32(max(1.0 / float(cautious_max_scale), base)))
 
 
@@ -221,12 +242,16 @@ def _is_final_output_head(segs: list[str]) -> bool:
 def _is_moe_protected_param(segs: list[str], shape: tuple[int, ...]) -> bool:
     if segs[-1] in _MOE_PARAM_LEAVES and any(s in _MOE_CONTEXT_SEGMENTS for s in segs[:-1]):
         return True
+    if "shared_expert_gate" in segs:
+        return True
     return len(shape) == 2 and min(shape) <= 256 and ("gate" in segs)
 
 
 def _is_conv_3d_path(segs: list[str]) -> bool:
     return any(
-        _segment_matches(s, _CONV_3D_REJECT_SEGMENTS, _CONV_3D_REJECT_SUFFIXES) for s in segs
+        _segment_matches(s, _CONV_3D_REJECT_SEGMENTS, _CONV_3D_REJECT_SUFFIXES)
+        or s.startswith(_CONV_3D_REJECT_PREFIXES)
+        for s in segs
     )
 
 

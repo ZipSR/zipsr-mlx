@@ -199,13 +199,39 @@ def get_adamw_kernel(*, bf16_grad: bool = False) -> Any:
     )
 
 
-def _validate_adamw_inputs(p_u16: Any, q_state: tuple[Any, ...], numel: int, mx: Any) -> None:
+def _validate_adamw_inputs(
+    p_u16: Any, g_buf: Any, q_state: tuple[Any, ...], numel: int, mx: Any
+) -> None:
     if numel <= 0 or (numel % 128) != 0:
         raise ValueError(f"launch_adamw_block128 requires positive numel % 128 == 0, got {numel}")
     if len(q_state) != 4:
         raise ValueError(f"q_state must be a 4-tuple, got length {len(q_state)}")
     if getattr(p_u16, "dtype", None) != mx.uint16:
         raise TypeError(f"p_u16 must have dtype mx.uint16, got {getattr(p_u16, 'dtype', None)}")
+    if int(getattr(p_u16, "size", -1)) != numel:
+        raise ValueError(
+            f"p_u16 size mismatch: expected {numel}, got {getattr(p_u16, 'size', None)}"
+        )
+    if int(getattr(g_buf, "size", -1)) != numel:
+        raise ValueError(
+            f"g_in size mismatch: expected {numel}, got {getattr(g_buf, 'size', None)}"
+        )
+    if getattr(g_buf, "dtype", None) not in (mx.float32, mx.uint16):
+        raise TypeError(
+            f"g_in must resolve to mx.float32 or mx.uint16, got {getattr(g_buf, 'dtype', None)}"
+        )
+    specs = (
+        ("mq", q_state[0], numel // 2, mx.uint8),
+        ("ms", q_state[1], numel // 128, mx.float32),
+        ("vq", q_state[2], numel // 2, mx.uint8),
+        ("vs", q_state[3], numel // 128, mx.float32),
+    )
+    for label, arr, exp_size, exp_dt in specs:
+        if int(getattr(arr, "size", -1)) != exp_size or getattr(arr, "dtype", None) != exp_dt:
+            raise ValueError(
+                f"q_state[{label}] mismatch: expected size={exp_size} dtype={exp_dt}, "
+                f"got size={getattr(arr, 'size', None)} dtype={getattr(arr, 'dtype', None)}"
+            )
 
 
 def _pack_adamw_params(
@@ -248,13 +274,13 @@ def launch_adamw_block128(
 ) -> tuple[Any, Any, Any, Any, Any]:
     """Launch one block-128 ZipSR-AdamW step on Apple Silicon Metal (native BF16 or FP32 grad)."""
     mx = _import_mlx()
-    _validate_adamw_inputs(p_u16, q_state, numel, mx)
     is_bf16_g = getattr(g_f32, "dtype", None) == mx.bfloat16
     g_buf = (
         g_f32.reshape((-1,)).view(mx.uint16)
         if is_bf16_g
         else g_f32.reshape((-1,)).astype(mx.float32)
     )
+    _validate_adamw_inputs(p_u16, g_buf, q_state, numel, mx)
     fparams, uparams = _pack_adamw_params(scalars, seed, step, is_first, cfg, mx)
     nb = numel // 128
     return get_adamw_kernel(bf16_grad=is_bf16_g)(

@@ -2,14 +2,22 @@
 
 All notable changes to `zipsr-mlx` are documented in this file.
 
-## [Unreleased] - v0.1.1 draft (pending Apple M4 hardware verification)
+## [0.1.1] - 2026-12-26
 
 ### Added & Hardened
 - Compiled FP32-island AdamW step (`mx.compile(..., shapeless=True)` with step-shared 0-D `mx.float32` scalar arrays and explicit pre-`mx.eval` buffer deletion, compatible with MLX `0.29.3` and `0.33+`).
 - Native BF16 gradient input (`ushort* g_in`) for Metal Kernel 3 (`10.125 -> 8.125 B/p` per-step kernel traffic, zero-copy `view(mx.uint16)` with separate `v4_f32g` / `v4_bf16g` kernel cache keys preventing MLX `0.29.3` library thrashing) plus `step_adamw_bf16g_cpu_ref`.
-- 3D/4D `SwitchLinear` MoE support with per-expert block-128 alignment invariant (`math.prod(shape[1:]) % block_size == 0`), 3D/4D convolution path blacklist, MoE `.bias`/`.scales`/`.biases` and 2D `gate` router protection, tightened final `"output"` head matching, and `fp32_island_fn` callback override.
+- 3D/4D `SwitchLinear` MoE support with per-expert block-128 alignment invariant (`math.prod(shape[1:]) % block_size == 0`), extended 3D/4D convolution path exclusion (`conv1`, `conv2`, `conv_in`, `conv_out`, `dconv`, `dwconv`, `conv_*` / `dconv_*` / `dwconv_*`), MoE `.bias`/`.scales`/`.biases` and `gate` / `shared_expert_gate` router protection, tightened final `"output"` head matching, and `fp32_island_fn` callback override.
 - On-demand FP32 tied-gradient accumulation (`len(present_grads) > 1` only) and full-path union `is_fp32_island`/`is_no_decay_param` checks across tied weights.
-- Opt-in `cautious_max_scale: float | None = None` (`4.0` recommended for sparse/RL/noisy fine-tuning; `None` default preserves `v0.1.0` 0-bit golden parity), single-shot `mx.float16` fallback `UserWarning`, and fail-closed Schema v1 `state_dict()` / `load_state_dict()` (zero `pickle`, `safetensors`-ready).
+- Opt-in `cautious_max_scale: float | None = None` (`4.0` recommended for sparse/RL/noisy fine-tuning; `None` default preserves `v0.1.0` 0-bit golden parity; rejects Python `bool` values), single-shot `mx.float16` fallback `UserWarning`, and fail-closed Schema v1 `state_dict()` / `load_state_dict()` (zero `pickle`, `safetensors`-ready).
+- Fail-closed buffer size and dtype assertions in `launch_adamw_block128` (`p_u16`, `g_in` FP32/BF16, and `q_state` `mq`/`vq`/`ms`/`vs`) plus pre-pop gradient-shape and cached-state validation in `ZipSRAdamW._step_zipsr_param` and `_step_fp32_param` so mismatched shapes or cross-model checkpoints raise `ValueError` without mutating or popping existing optimizer state.
+
+### Verified on Apple Mac mini M4 (16 GB, macOS 15.3.2, Python 3.9.6, MLX 0.29.3)
+- **Live Metal 3.1 parity**: `5/5` Metal test functions pass (`tests/metal/`), including `6/6` golden vectors 0-bit SHA-256 exact, native BF16-grad `0`-bit Metal parity (`bf16g` vs `f32g`), and bounded `cautious_max_scale` (`None`/`4.0`/`8.0`) Metal vs CPU verification.
+- **Real `mlx-lm` `Qwen2.5-1.5B` leak-free 20-step re-measurement (`seq_len=64`, `lr=2e-5`, `0.000 GB` baseline, `0` NaN/Inf)**:
+  - Peak unified memory reduced **`-1.304 GB` (`-8.77%`, `14.8761 -> 13.5721 GB`, `peak/active` `2.1927 -> 2.0005`)** with identical `6.7844 GB` active memory (`21.4%` below `stock_adamw_bf16_rtn` `8.626 GB`).
+  - Median step latency improved **`1.9465x`** (`8328.841 -> 4278.817 ms`, wall `162.235 -> 81.61 s`) for `zipsr_mlx_nocautious` and **`1.9283x`** (`7815.134 -> 4052.782 ms`, wall `156.682 -> 77.79 s`) for `zipsr_mlx_cautious`.
+  - Loss trajectory: `loss_step1 = 4.376694` (0-bit identical to `v0.1.0`), `loss_step10 = 1.717332` / `1.568107`, `loss_step20 = 2.599376` / `2.066061` (vs `v0.1.0` `2.556118` / `1.909151`).
 
 ## [0.1.0.post1] - 2026-12-26
 
