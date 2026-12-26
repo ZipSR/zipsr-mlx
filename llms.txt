@@ -3,6 +3,7 @@
 > Masterless BF16 + 4-bit stochastic-rounded AdamW (`NF4` first moment + preconditioner-space `Dyn4` second moment, block-128 scaling) and FTZ-safe INT8-RTN + UE8M0 Muon primitive Metal 3.1 kernels for Apple Silicon MLX (`>=0.29`, Python `>=3.9`). Apache-2.0 licensed; zero `torch` dependency (`numpy>=1.24`, plus `mlx>=0.29` gated strictly to `darwin`/`arm64`).
 
 ## Links
+- PyPI: https://pypi.org/project/zipsr-mlx/
 - GitHub Repository: https://github.com/a2o-labs/zipsr-mlx
 - Release `v0.1.0` (wheel + sdist): https://github.com/a2o-labs/zipsr-mlx/releases/tag/v0.1.0
 - Apple Silicon Community Leaderboard Discussion (`#1`): https://github.com/a2o-labs/zipsr-mlx/discussions/1
@@ -11,7 +12,8 @@
 - License: Apache-2.0
 
 ## Install
-- Pre-PyPI `v0.1.0` Release wheel: `pip install https://github.com/a2o-labs/zipsr-mlx/releases/download/v0.1.0/zipsr_mlx-0.1.0-py3-none-any.whl`
+- PyPI (recommended): `pip install zipsr-mlx` (add `pip install "zipsr-mlx[lm]"` for `mlx-lm`)
+- GitHub Release `v0.1.0` wheel: `pip install https://github.com/a2o-labs/zipsr-mlx/releases/download/v0.1.0/zipsr_mlx-0.1.0-py3-none-any.whl`
 - Source checkout: `git clone https://github.com/a2o-labs/zipsr-mlx.git && cd zipsr-mlx && pip install .` (add `pip install ".[lm]"` for `mlx-lm`)
 - CPU oracle & contract verification (Linux/x86_64, zero `mlx`/`torch`): `pip install -e ".[dev]" && pytest tests/cpu/ -v`
 

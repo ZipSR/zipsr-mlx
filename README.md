@@ -18,18 +18,25 @@ Apple Silicon Macs pair large unified memory (16–512 GB) with 120–800 GB/s s
 
 ## Installation
 
-> **Pre-PyPI `v0.1.0` notice**: `zipsr-mlx` is not yet published on PyPI. Install from a GitHub Release wheel or a local source checkout:
+Install directly from [PyPI](https://pypi.org/project/zipsr-mlx/) (on Apple Silicon macOS, automatically installs `mlx>=0.29`):
 
 ```bash
-# From a source checkout (on Apple Silicon macOS, automatically installs mlx>=0.29):
+pip install zipsr-mlx
+# Optional mlx-lm support:
+pip install "zipsr-mlx[lm]"
+```
+
+Secondary install options (GitHub Release wheel or local source checkout):
+
+```bash
+# From the GitHub Release v0.1.0 wheel:
+pip install https://github.com/a2o-labs/zipsr-mlx/releases/download/v0.1.0/zipsr_mlx-0.1.0-py3-none-any.whl
+
+# Or from a local source checkout:
 git clone https://github.com/a2o-labs/zipsr-mlx.git
 cd zipsr-mlx
 pip install .
-# Optional mlx-lm support:
 pip install ".[lm]"
-
-# Or from a built / Release wheel:
-pip install dist/zipsr_mlx-0.1.0-py3-none-any.whl
 ```
 
 On Linux/x86_64, `zipsr-mlx` installs cleanly with zero `mlx` or PyTorch dependency so you can run the NumPy CPU oracle, static Metal hygiene checks, and ABI contract tests in CI.
