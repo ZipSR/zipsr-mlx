@@ -1,0 +1,90 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zipsr-mlx"
+version = "0.1.0"
+description = "Masterless BF16 + 4-bit stochastic-rounded AdamW and INT8-UE8M0 Muon Metal 3.1 kernels for Apple Silicon MLX."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+authors = [
+    { name = "A2O Labs" },
+]
+keywords = [
+    "mlx",
+    "apple-silicon",
+    "metal",
+    "adamw",
+    "muon",
+    "4-bit",
+    "stochastic-rounding",
+    "masterless",
+    "fine-tuning",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+dependencies = [
+    "numpy>=1.24",
+    "mlx>=0.29; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[project.urls]
+Homepage = "https://github.com/a2o-labs/zipsr-mlx"
+Repository = "https://github.com/a2o-labs/zipsr-mlx"
+Related = "https://github.com/a2o-labs/zipsr-adamw"
+Paper = "https://arxiv.org/abs/2612.32866v2"
+Issues = "https://github.com/a2o-labs/zipsr-mlx/issues"
+
+[project.scripts]
+zipsr-mlx-bench = "zipsr_mlx.cli.bench:main"
+
+[project.optional-dependencies]
+lm = [
+    "mlx-lm>=0.20",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["zipsr_mlx*"]
+
+[tool.setuptools.package-data]
+zipsr_mlx = ["py.typed", "kernels/*.metal"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/cpu", "tests/metal"]
+addopts = "-q --strict-markers"
+markers = [
+    "metal: requires Apple Silicon macOS with MLX Metal GPU",
+]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 100
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]

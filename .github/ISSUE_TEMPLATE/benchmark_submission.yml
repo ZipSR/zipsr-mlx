@@ -1,0 +1,31 @@
+name: Apple Silicon Benchmark Submission
+description: Submit a verified ZipSR-MLX benchmark row for the community 64/128/256/512GB leaderboard
+title: "[Leaderboard] <Chip> <RAM>GB — ZipSR-MLX"
+labels: ["benchmark"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for benchmarking **ZipSR-MLX** on Apple Silicon!
+        Run: `zipsr-mlx-bench --scales 124m,500m,1.5b,7b --emit-leaderboard-row`
+  - type: input
+    id: chip
+    attributes:
+      label: Apple Silicon chip & unified memory
+      placeholder: "e.g., Apple M4 Max (128 GB) / M3 Ultra (512 GB)"
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: macOS / Python / MLX versions
+      placeholder: "e.g., macOS 15.3 / Python 3.12 / MLX 0.30"
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Raw `zipsr-mlx-bench` JSON & Markdown leaderboard row
+      render: text
+    validations:
+      required: true

@@ -1,0 +1,42 @@
+# Copyright 2026 A2O Labs (Apache-2.0).
+"""ZipSR-MLX: masterless BF16 + 4-bit AdamW and INT8-UE8M0 Muon for Apple Silicon MLX."""
+
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .core.oracle import step_adamw_cpu_ref as step_adamw_cpu_ref
+    from .core.oracle import step_muon_int8_cpu_ref as step_muon_int8_cpu_ref
+    from .core.policy import StepScalars as StepScalars
+    from .core.policy import ZipSRConfig as ZipSRConfig
+    from .core.policy import compute_step_scalars as compute_step_scalars
+    from .core.policy import is_fp32_island as is_fp32_island
+    from .kernels.metal_dispatch import metal_kernels_available as metal_kernels_available
+    from .optim.adamw import ZipSRAdamW as ZipSRAdamW
+
+__version__ = "0.1.0"
+
+_PUBLIC_EXPORTS: dict[str, tuple[str, str]] = {
+    "StepScalars": (".core.policy", "StepScalars"),
+    "ZipSRAdamW": (".optim.adamw", "ZipSRAdamW"),
+    "ZipSRConfig": (".core.policy", "ZipSRConfig"),
+    "compute_step_scalars": (".core.policy", "compute_step_scalars"),
+    "is_fp32_island": (".core.policy", "is_fp32_island"),
+    "metal_kernels_available": (".kernels.metal_dispatch", "metal_kernels_available"),
+    "step_adamw_cpu_ref": (".core.oracle", "step_adamw_cpu_ref"),
+    "step_muon_int8_cpu_ref": (".core.oracle", "step_muon_int8_cpu_ref"),
+}
+
+__all__ = sorted(["__version__", *_PUBLIC_EXPORTS.keys()])
+
+
+def __getattr__(name: str) -> Any:
+    spec = _PUBLIC_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = spec
+    val = getattr(importlib.import_module(mod_name, __name__), attr_name)
+    globals()[name] = val
+    return val

@@ -1,0 +1,357 @@
+{
+  "baseline_commit": "initial-v0.1.0",
+  "top_level_all": [
+    "StepScalars",
+    "ZipSRAdamW",
+    "ZipSRConfig",
+    "__version__",
+    "compute_step_scalars",
+    "is_fp32_island",
+    "metal_kernels_available",
+    "step_adamw_cpu_ref",
+    "step_muon_int8_cpu_ref"
+  ],
+  "top_level_exports": {
+    "StepScalars": {
+      "defining_module": "zipsr_mlx.core.policy",
+      "kind": "class",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "lr"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "beta1"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "beta2"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "eps"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "weight_decay"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "inv_bc1"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "inv_sqrt_bc2"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "one_m_beta1"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "one_m_beta2"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "decay_host"
+        }
+      ]
+    },
+    "ZipSRAdamW": {
+      "defining_module": "zipsr_mlx.optim.adamw",
+      "kind": "class",
+      "params": [
+        {
+          "default_canonical": "0.0001",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "learning_rate"
+        },
+        {
+          "default_canonical": "(0.9, 0.999)",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "betas"
+        },
+        {
+          "default_canonical": "1e-08",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "eps"
+        },
+        {
+          "default_canonical": "0.01",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "weight_decay"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_cautious"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "m_nf4_sr"
+        },
+        {
+          "default_canonical": "7",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "n_rounds"
+        },
+        {
+          "default_canonical": "42",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "seed"
+        }
+      ]
+    },
+    "ZipSRConfig": {
+      "defining_module": "zipsr_mlx.core.policy",
+      "kind": "class",
+      "params": [
+        {
+          "default_canonical": "0.0001",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "learning_rate"
+        },
+        {
+          "default_canonical": "0.9",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "beta1"
+        },
+        {
+          "default_canonical": "0.999",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "beta2"
+        },
+        {
+          "default_canonical": "1e-08",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "eps"
+        },
+        {
+          "default_canonical": "0.01",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "weight_decay"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "use_cautious"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "m_nf4_sr"
+        },
+        {
+          "default_canonical": "7",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "n_rounds"
+        },
+        {
+          "default_canonical": "42",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "seed"
+        },
+        {
+          "default_canonical": "128",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "block_size"
+        }
+      ]
+    },
+    "compute_step_scalars": {
+      "defining_module": "zipsr_mlx.core.policy",
+      "kind": "function",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "cfg"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "step"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "lr_override"
+        }
+      ]
+    },
+    "is_fp32_island": {
+      "defining_module": "zipsr_mlx.core.policy",
+      "kind": "function",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "name"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "shape"
+        },
+        {
+          "default_canonical": "128",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "block_size"
+        }
+      ]
+    },
+    "metal_kernels_available": {
+      "defining_module": "zipsr_mlx.kernels.metal_dispatch",
+      "kind": "function",
+      "params": []
+    },
+    "step_adamw_cpu_ref": {
+      "defining_module": "zipsr_mlx.core.oracle",
+      "kind": "function",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "p_bf16_u16"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "g_f32"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "m_q_packed"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "m_scale"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "v_q_packed"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "v_scale"
+        },
+        {
+          "default_canonical": "1",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "step"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "cfg"
+        }
+      ]
+    },
+    "step_muon_int8_cpu_ref": {
+      "defining_module": "zipsr_mlx.core.oracle",
+      "kind": "function",
+      "params": [
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "g_f32"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "m_q_prev"
+        },
+        {
+          "default_canonical": null,
+          "has_default": false,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "m_scale_prev_u8"
+        },
+        {
+          "default_canonical": "0.95",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "beta"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "is_first"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "nesterov"
+        },
+        {
+          "default_canonical": "128",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "block_size"
+        }
+      ]
+    }
+  }
+}

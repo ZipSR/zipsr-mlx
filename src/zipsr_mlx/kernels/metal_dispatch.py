@@ -1,0 +1,243 @@
+# Copyright 2026 A2O Labs (Apache-2.0).
+"""Lazy MLX Metal 3.1 kernel compiler and launcher for ZipSR-MLX."""
+
+from __future__ import annotations
+
+import importlib.util
+import inspect
+from pathlib import Path
+from typing import Any
+
+from ..core.policy import StepScalars, ZipSRConfig
+
+_METAL_PATH = Path(__file__).resolve().parent / "zipsr_metal.metal"
+_KERNEL_CACHE: dict[str, Any] = {}
+
+
+def metal_kernels_available() -> bool:
+    """Return True if MLX Metal runtime is importable and GPU device is active."""
+    if importlib.util.find_spec("mlx.core") is None:
+        return False
+    import mlx.core as mx
+
+    return bool(getattr(mx.metal, "is_available", lambda: False)())
+
+
+def _import_mlx() -> Any:
+    import mlx.core as mx
+
+    return mx
+
+
+def _extract_body(src: str, fn_name: str) -> str:
+    idx = src.find(f"kernel void {fn_name}(")
+    if idx < 0:
+        raise ValueError(f"Kernel {fn_name!r} not found in {_METAL_PATH}")
+    start = src.find(") {", idx)
+    if start < 0:
+        raise ValueError(f"Malformed kernel signature for {fn_name!r}")
+    i = start + 3
+    depth = 1
+    while i < len(src) and depth > 0:
+        depth += 1 if src[i] == "{" else (-1 if src[i] == "}" else 0)
+        i += 1
+    return src[start + 3 : i - 1]
+
+
+def _load_metal_parts() -> tuple[str, str]:
+    raw = _METAL_PATH.read_text(encoding="utf-8")
+    return raw.split("// Kernel 1:", 1)[0], raw
+
+
+def _supports_math_mode(mx: Any) -> bool:
+    fn = mx.fast.metal_kernel
+    try:
+        return "math_mode" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return "math_mode" in (getattr(fn, "__doc__", None) or "")
+
+
+def _compile_cached(
+    cache_key: str,
+    input_names: list[str],
+    output_names: list[str],
+    source: str,
+) -> Any:
+    if cache_key in _KERNEL_CACHE:
+        return _KERNEL_CACHE[cache_key]
+    mx = _import_mlx()
+    header, _ = _load_metal_parts()
+    kwargs: dict[str, Any] = {
+        "name": cache_key,
+        "input_names": input_names,
+        "output_names": output_names,
+        "header": header,
+        "source": source,
+        "ensure_row_contiguous": True,
+    }
+    if _supports_math_mode(mx):
+        kwargs["math_mode"] = "precise"
+    compiled = mx.fast.metal_kernel(**kwargs)
+    _KERNEL_CACHE[cache_key] = compiled
+    return compiled
+
+
+def get_philox_kernel() -> Any:
+    """Compile and cache Philox-4x32 test kernel."""
+    _, raw = _load_metal_parts()
+    body = (
+        "uint tid = thread_position_in_grid.x; uint n = dims[0];\n"
+        "if (tid >= n) return;\n"
+        "uint4 r = philox4x32_7(up[0], up[1], offs_lo[tid], offs_hi[tid], up[2], up[3], up[4]);\n"
+        "o0[tid] = r.x; o1[tid] = r.y; o2[tid] = r.z; o3[tid] = r.w;\n"
+    )
+    _ = raw
+    return _compile_cached(
+        "zipsr_philox4x32_v1",
+        ["offs_lo", "offs_hi", "dims", "up"],
+        ["o0", "o1", "o2", "o3"],
+        body,
+    )
+
+
+def get_bf16_sr_kernel() -> Any:
+    """Compile and cache BF16 stochastic rounding test kernel."""
+    body = (
+        "uint tid = thread_position_in_grid.x; uint n = dims[0];\n"
+        "if (tid >= n) return;\n"
+        "out_u16[tid] = fp32_to_bf16_sr_u16(x_in[tid], r16_in[tid]);\n"
+    )
+    return _compile_cached(
+        "zipsr_bf16_sr_v1",
+        ["x_in", "r16_in", "dims"],
+        ["out_u16"],
+        body,
+    )
+
+
+def _muon_kernel_body(raw: str) -> str:
+    body = _extract_body(raw, "zipsr_muon_int8_ue8m0_kernel")
+    replacements = (
+        ("float one_m_beta = 1.0f - beta;", ""),
+        ("int(m_scale_e8m0[s_idx])", "int(ms_in[s_idx])"),
+        ("int(m_q[idx])", "int(mq_in[idx])"),
+        ("m_scale_e8m0[s_idx] =", "ms_out[s_idx] ="),
+        ("m_q[idx] =", "mq_out[idx] ="),
+        ("out_bf16[idx] =", "upd_bf16_out[idx] ="),
+    )
+    for old, new in replacements:
+        body = body.replace(old, new)
+    return body
+
+
+def get_muon_kernel() -> Any:
+    """Compile and cache FTZ-safe INT8-RTN + UE8M0 Muon momentum Metal kernel."""
+    _, raw = _load_metal_parts()
+    body = (
+        "uint rows = dims[0], cols = dims[1], n_blk = dims[2];\n"
+        "float beta = fparams[0], one_m_beta = fparams[1];\n"
+        "uint is_first = uparams[0], nesterov = uparams[1];\n"
+        "uint2 tgid = uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y);\n"
+        "uint tid = thread_index_in_threadgroup;\n" + _muon_kernel_body(raw)
+    )
+    return _compile_cached(
+        "zipsr_muon_int8_ue8m0_v2",
+        ["g_in", "mq_in", "ms_in", "dims", "fparams", "uparams"],
+        ["mq_out", "ms_out", "upd_bf16_out"],
+        body,
+    )
+
+
+def get_adamw_kernel() -> Any:
+    """Compile and cache block-128 NF4/Dyn4 ZipSR-AdamW Metal kernel."""
+    _, raw = _load_metal_parts()
+    body = (
+        "uint numel = dims[0];\n"
+        "float lr = fparams[0], beta1 = fparams[1], beta2 = fparams[2], eps = fparams[3];\n"
+        "float weight_decay = fparams[4], inv_bc1 = fparams[5], inv_sqrt_bc2 = fparams[6];\n"
+        "float one_m_beta1 = fparams[7], one_m_beta2 = fparams[8], decay_host = fparams[9];\n"
+        "uint seed_lo = uparams[0], seed_hi = uparams[1], step_lo = uparams[2], step_hi = uparams[3];\n"
+        "uint is_first = uparams[4], use_cautious = uparams[5], m_nf4_sr = uparams[6], n_rounds = uparams[7];\n"
+        "uint blk_id = threadgroup_position_in_grid.x; uint tid = thread_index_in_threadgroup;\n"
+        + _extract_body(raw, "zipsr_adamw_nf4_dyn4_step_kernel")
+    )
+    return _compile_cached(
+        "zipsr_adamw_nf4_dyn4_v2",
+        ["p_in", "g_in", "mq_in", "ms_in", "vq_in", "vs_in", "dims", "fparams", "uparams"],
+        ["p_out", "mq_out", "ms_out", "vq_out", "vs_out"],
+        body,
+    )
+
+
+def launch_adamw_block128(
+    p_u16: Any,
+    g_f32: Any,
+    q_state: tuple[Any, Any, Any, Any],
+    *,
+    numel: int,
+    scalars: StepScalars,
+    seed: int,
+    step: int,
+    is_first: bool,
+    cfg: ZipSRConfig,
+) -> tuple[Any, Any, Any, Any, Any]:
+    """Launch one block-128 ZipSR-AdamW step on Apple Silicon Metal."""
+    mx = _import_mlx()
+    nb = numel // 128
+    mq_in, ms_in, vq_in, vs_in = q_state
+    fparams = mx.array(scalars.as_fparams_list(), dtype=mx.float32)
+    uparams = mx.array(
+        [
+            seed & 0xFFFFFFFF,
+            (seed >> 32) & 0xFFFFFFFF,
+            step & 0xFFFFFFFF,
+            (step >> 32) & 0xFFFFFFFF,
+            1 if is_first else 0,
+            1 if cfg.use_cautious else 0,
+            1 if cfg.m_nf4_sr else 0,
+            cfg.n_rounds,
+        ],
+        dtype=mx.uint32,
+    )
+    return get_adamw_kernel()(
+        inputs=[
+            p_u16,
+            g_f32,
+            mq_in,
+            ms_in,
+            vq_in,
+            vs_in,
+            mx.array([numel], dtype=mx.uint32),
+            fparams,
+            uparams,
+        ],
+        output_shapes=[(numel,), (numel // 2,), (nb,), (numel // 2,), (nb,)],
+        output_dtypes=[mx.uint16, mx.uint8, mx.float32, mx.uint8, mx.float32],
+        grid=(numel, 1, 1),
+        threadgroup=(128, 1, 1),
+    )
+
+
+def launch_muon_int8(
+    g_f32: Any,
+    mq_in: Any,
+    ms_in: Any,
+    *,
+    beta: float = 0.95,
+    is_first: bool = True,
+    nesterov: bool = True,
+) -> tuple[Any, Any, Any]:
+    """Launch one FTZ-safe INT8-RTN + UE8M0 Muon momentum prepare step on Metal."""
+    mx = _import_mlx()
+    rows, cols = int(g_f32.shape[0]), int(g_f32.shape[1])
+    n_blk = (cols + 127) // 128
+    dims = mx.array([rows, cols, n_blk], dtype=mx.uint32)
+    fparams = mx.array([beta, 1.0 - beta], dtype=mx.float32)
+    uparams = mx.array([1 if is_first else 0, 1 if nesterov else 0], dtype=mx.uint32)
+    return get_muon_kernel()(
+        inputs=[g_f32, mq_in, ms_in, dims, fparams, uparams],
+        output_shapes=[(rows, cols), (rows, n_blk), (rows, cols)],
+        output_dtypes=[mx.int8, mx.uint8, mx.uint16],
+        grid=(n_blk * 128, rows, 1),
+        threadgroup=(128, 1, 1),
+    )
