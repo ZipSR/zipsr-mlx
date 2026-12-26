@@ -17,8 +17,11 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from typing import Callable, Optional
 
 import numpy as np
+
+FP32IslandFn = Callable[[str, tuple[int, ...]], Optional[bool]]
 
 _ISLAND_EXACT_SEGMENTS: frozenset[str] = frozenset(
     {
@@ -43,9 +46,19 @@ _ISLAND_EXACT_SEGMENTS: frozenset[str] = frozenset(
         "pre_feedforward_layernorm",
         "post_feedforward_layernorm",
         "router",
-        "output",
     }
 )
+_TOP_OUTPUT_PARENTS: frozenset[str] = frozenset(
+    {"model", "transformer", "backbone", "language_model"}
+)
+_CONV_3D_REJECT_SEGMENTS: frozenset[str] = frozenset(
+    {"conv", "conv1d", "conv2d", "conv3d", "short_conv", "patch_embed", "patch_embedding"}
+)
+_CONV_3D_REJECT_SUFFIXES: tuple[str, ...] = ("_conv", "_conv1d", "_conv2d")
+_MOE_CONTEXT_SEGMENTS: frozenset[str] = frozenset(
+    {"switch_mlp", "experts", "block_sparse_moe", "sparse_moe", "moe"}
+)
+_MOE_PARAM_LEAVES: frozenset[str] = frozenset({"bias", "scales", "biases"})
 _ISLAND_SUFFIXES: tuple[str, ...] = (
     "_norm",
     "_layernorm",
@@ -72,7 +85,14 @@ _NORM_SEGMENTS: frozenset[str] = frozenset(
 
 @dataclasses.dataclass(frozen=True)
 class ZipSRConfig:
-    """Immutable hyperparameter configuration for ZipSR-MLX AdamW."""
+    """Immutable hyperparameter configuration for ZipSR-MLX AdamW.
+
+    Note: ``cautious_max_scale`` defaults to ``None`` (unbounded block-128 scaling,
+    preserving v0.1.0 0-bit golden vectors). For sparse/RL/noisy fine-tuning, pass
+    ``cautious_max_scale=4.0`` (exact power-of-two ``min_phi=0.25``, healthy ``p=0.50``
+    false-clip probability ``2.08e-9``; ``8.0`` optional; avoid ``2.0`` which clips
+    ``46.5%`` of healthy blocks). ``m_nf4_sr`` stays ``False`` (NF4-RTN) by default.
+    """
 
     learning_rate: float = 1e-4
     beta1: float = 0.9
@@ -84,6 +104,7 @@ class ZipSRConfig:
     n_rounds: int = 7
     seed: int = 42
     block_size: int = 128
+    cautious_max_scale: float | None = None
 
     def __post_init__(self) -> None:
         if not (math.isfinite(self.learning_rate) and self.learning_rate >= 0.0):
@@ -98,6 +119,12 @@ class ZipSRConfig:
             raise ValueError(f"block_size must be 128 for Metal 3.1 kernels, got {self.block_size}")
         if self.n_rounds < 1:
             raise ValueError(f"n_rounds must be >= 1, got {self.n_rounds}")
+        if self.cautious_max_scale is not None:
+            cms = float(self.cautious_max_scale)
+            if not (math.isfinite(cms) and cms >= 1.0):
+                raise ValueError(
+                    f"cautious_max_scale must be finite and >= 1.0, got {self.cautious_max_scale}"
+                )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -160,20 +187,68 @@ def compute_step_scalars(
     )
 
 
+def compute_cautious_min_phi(cautious_max_scale: float | None, block_size: int = 128) -> float:
+    """Return FP32 min_phi floor for block-128 Cautious scaling (None -> 1/block_size)."""
+    base = 1.0 / float(block_size)
+    if cautious_max_scale is None:
+        return float(np.float32(base))
+    return float(np.float32(max(1.0 / float(cautious_max_scale), base)))
+
+
 def _segment_matches(seg: str, exact: frozenset[str], suffixes: tuple[str, ...]) -> bool:
     return (seg in exact) or any(seg.endswith(sfx) for sfx in suffixes)
 
 
-def is_fp32_island(name: str, shape: tuple[int, ...], *, block_size: int = 128) -> bool:
+def _passes_hard_alignment(shape: tuple[int, ...], block_size: int) -> bool:
+    if len(shape) not in (2, 3, 4) or any(d <= 0 for d in shape):
+        return False
+    if len(shape) == 2:
+        return (shape[0] * shape[1]) % block_size == 0
+    return (math.prod(shape[1:]) % block_size) == 0
+
+
+def _is_final_output_head(segs: list[str]) -> bool:
+    if segs in (["output"], ["output", "weight"], ["output", "bias"]):
+        return True
+    return (
+        len(segs) == 3
+        and segs[0] in _TOP_OUTPUT_PARENTS
+        and segs[1] == "output"
+        and segs[2] in ("weight", "bias")
+    )
+
+
+def _is_moe_protected_param(segs: list[str], shape: tuple[int, ...]) -> bool:
+    if segs[-1] in _MOE_PARAM_LEAVES and any(s in _MOE_CONTEXT_SEGMENTS for s in segs[:-1]):
+        return True
+    return len(shape) == 2 and min(shape) <= 256 and ("gate" in segs)
+
+
+def _is_conv_3d_path(segs: list[str]) -> bool:
+    return any(
+        _segment_matches(s, _CONV_3D_REJECT_SEGMENTS, _CONV_3D_REJECT_SUFFIXES) for s in segs
+    )
+
+
+def is_fp32_island(
+    name: str,
+    shape: tuple[int, ...],
+    *,
+    block_size: int = 128,
+    fp32_island_fn: FP32IslandFn | None = None,
+) -> bool:
     """Return True if a parameter belongs to the FP32-protected Emb32/LN32 island."""
-    if len(shape) != 2:
+    if not _passes_hard_alignment(shape, block_size):
         return True
-    numel = 1
-    for dim in shape:
-        numel *= dim
-    if numel <= 0 or (numel % block_size != 0):
-        return True
+    if fp32_island_fn is not None:
+        custom = fp32_island_fn(name, shape)
+        if custom is not None:
+            return bool(custom)
     segs = name.lower().split(".")
+    if len(shape) in (3, 4) and _is_conv_3d_path(segs):
+        return True
+    if _is_final_output_head(segs) or _is_moe_protected_param(segs, shape):
+        return True
     return any(_segment_matches(s, _ISLAND_EXACT_SEGMENTS, _ISLAND_SUFFIXES) for s in segs)
 
 

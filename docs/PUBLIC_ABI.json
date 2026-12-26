@@ -135,6 +135,18 @@
           "has_default": true,
           "kind": "KEYWORD_ONLY",
           "name": "seed"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "cautious_max_scale"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "fp32_island_fn"
         }
       ]
     },
@@ -201,6 +213,12 @@
           "has_default": true,
           "kind": "POSITIONAL_OR_KEYWORD",
           "name": "block_size"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "cautious_max_scale"
         }
       ]
     },
@@ -249,6 +267,12 @@
           "has_default": true,
           "kind": "KEYWORD_ONLY",
           "name": "block_size"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "fp32_island_fn"
         }
       ]
     },

@@ -39,7 +39,7 @@ from .constants import (
     philox4x32_np,
     unpack_uint4_np,
 )
-from .policy import ZipSRConfig, compute_step_scalars
+from .policy import ZipSRConfig, compute_cautious_min_phi, compute_step_scalars
 
 
 def _bracket_lo_15(val: np.ndarray, levels: np.ndarray) -> np.ndarray:
@@ -161,12 +161,14 @@ def _dequant_adamw_prev(
     return m_prev, v_prev
 
 
-def _apply_cautious_mask(m_new: np.ndarray, g_flat: np.ndarray, upd: np.ndarray) -> np.ndarray:
+def _apply_cautious_mask(
+    m_new: np.ndarray, g_flat: np.ndarray, upd: np.ndarray, cautious_min_phi: float
+) -> np.ndarray:
     n_blk = m_new.size // 128
     aligned = (m_new * g_flat) > np.float32(0.0)
     phi = np.maximum(
         aligned.reshape(n_blk, 128).mean(axis=1, keepdims=True).astype(np.float32),
-        np.float32(1.0 / 128.0),
+        np.float32(cautious_min_phi),
     )
     return np.where(aligned, (upd.reshape(n_blk, 128) / phi).reshape(-1), np.float32(0.0))
 
@@ -227,6 +229,7 @@ def _adamw_update_vec(
     prev: tuple[np.ndarray, np.ndarray],
     sc: Any,
     use_cautious: bool,
+    cautious_min_phi: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     m_new = (np.float32(sc.beta1) * prev[0] + np.float32(sc.one_m_beta1) * g_flat).astype(
         np.float32
@@ -241,7 +244,7 @@ def _adamw_update_vec(
     inv_den = (np.float32(1.0) / (sqrt_v_bc2 + np.float32(sc.eps))).astype(np.float32)
     upd = ((m_new * np.float32(sc.inv_bc1)) * inv_den).astype(np.float32)
     if use_cautious:
-        upd = _apply_cautious_mask(m_new, g_flat, upd)
+        upd = _apply_cautious_mask(m_new, g_flat, upd, cautious_min_phi)
     w_dec = (w_flat - np.float32(sc.lr_wd_host) * w_flat).astype(np.float32)
     w_ideal = (w_dec - np.float32(sc.lr) * upd).astype(np.float32) if sc.lr != 0.0 else w_dec
     return w_ideal, m_new, v_pos, sqrt_v_bc2, inv_den
@@ -268,7 +271,8 @@ def step_adamw_cpu_ref(
         )
     g_flat = np.asarray(g_f32, dtype=np.float32).reshape(-1)
     prev = _dequant_adamw_prev(w_flat.size, step, m_q_packed, m_scale, v_q_packed, v_scale)
-    res = _adamw_update_vec(w_flat, g_flat, prev, sc, c.use_cautious)
+    min_phi = compute_cautious_min_phi(c.cautious_max_scale, c.block_size)
+    res = _adamw_update_vec(w_flat, g_flat, prev, sc, c.use_cautious, min_phi)
     r = philox4x32_np(
         c.seed, np.arange(w_flat.size // 2, dtype=np.int64), step_counter=step, n_rounds=c.n_rounds
     )
@@ -281,6 +285,24 @@ def step_adamw_cpu_ref(
         *_quantize_adamw_moments(
             res[1], res[2], res[3], res[4], (r[1], r[2], r[3]), sc, c.m_nf4_sr
         ),
+    )
+
+
+def step_adamw_bf16g_cpu_ref(
+    p_bf16_u16: np.ndarray,
+    g_bf16_u16: np.ndarray,
+    m_q_packed: np.ndarray,
+    m_scale: np.ndarray,
+    v_q_packed: np.ndarray,
+    v_scale: np.ndarray,
+    *,
+    step: int = 1,
+    cfg: ZipSRConfig | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Bit-exact NumPy CPU reference for one ZipSR-AdamW step with native BF16 gradients."""
+    g_f32 = bf16_u16_to_fp32_np(np.asarray(g_bf16_u16, dtype=np.uint16).reshape(-1))
+    return step_adamw_cpu_ref(
+        p_bf16_u16, g_f32, m_q_packed, m_scale, v_q_packed, v_scale, step=step, cfg=cfg
     )
 
 

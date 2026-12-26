@@ -15,9 +15,12 @@
 
 from __future__ import annotations
 
+import dataclasses
+import warnings
 from typing import Any, Callable, Union
 
 from ..core.policy import (
+    FP32IslandFn,
     StepScalars,
     ZipSRConfig,
     compute_step_scalars,
@@ -25,8 +28,11 @@ from ..core.policy import (
     is_no_decay_param,
 )
 from ..kernels.metal_dispatch import launch_adamw_block128
+from .checkpoint import export_state_dict, import_state_dict
 
 LrOrSchedule = Union[float, Callable[[int], float]]
+
+_FP32_STEP_CACHE: dict[tuple[int, str], Any] = {}
 
 
 def _import_mlx_utils() -> tuple[Any, Any, Any]:
@@ -48,6 +54,44 @@ def _stable_param_seed(base_seed: int, name: str) -> int:
     return (int(base_seed) ^ _fnv1a_64(name)) & 0xFFFFFFFFFFFFFFFF
 
 
+def _as_f32_scalar(val: float, mx: Any) -> Any:
+    arr_fn = getattr(mx, "array", None)
+    return arr_fn(val, dtype=mx.float32) if callable(arr_fn) else val
+
+
+def _make_fp32_scalar_tuples(sc: StepScalars, mx: Any) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    base = (
+        _as_f32_scalar(sc.beta1, mx),
+        _as_f32_scalar(sc.one_m_beta1, mx),
+        _as_f32_scalar(sc.beta2, mx),
+        _as_f32_scalar(sc.one_m_beta2, mx),
+        _as_f32_scalar(sc.inv_bc1, mx),
+        _as_f32_scalar(sc.inv_sqrt_bc2, mx),
+        _as_f32_scalar(sc.eps, mx),
+        _as_f32_scalar(sc.lr, mx),
+    )
+    return (*base, _as_f32_scalar(sc.lr_wd_host, mx)), (*base, _as_f32_scalar(0.0, mx))
+
+
+def _get_compiled_fp32_step(mx: Any, out_dtype: Any) -> Any:
+    key = (id(mx), str(out_dtype))
+    fn = _FP32_STEP_CACHE.get(key)
+    if fn is not None:
+        return fn
+
+    def _core(w32, m32, v32, g, b1, omb1, b2, omb2, ibc1, isbc2, eps, lr, lr_wd):
+        g32 = g.astype(mx.float32)
+        m_new = b1 * m32 + omb1 * g32
+        v_new = b2 * v32 + omb2 * (g32 * g32)
+        w_new = w32 - lr_wd * w32 - lr * (m_new * ibc1) / (mx.sqrt(v_new) * isbc2 + eps)
+        return w_new.astype(out_dtype), w_new, m_new, v_new
+
+    compile_fn = getattr(mx, "compile", None)
+    fn = compile_fn(_core, shapeless=True) if callable(compile_fn) else _core
+    _FP32_STEP_CACHE[key] = fn
+    return fn
+
+
 def _group_tied_params(
     flat_p: list[tuple[str, Any]],
 ) -> list[tuple[list[str], Any]]:
@@ -61,14 +105,42 @@ def _group_tied_params(
     return list(by_id.values())
 
 
-def _sum_tied_grads(paths: list[str], flat_g: dict[str, Any]) -> Any | None:
+def _sum_tied_grads(paths: list[str], flat_g: dict[str, Any], mx: Any) -> Any | None:
     acc: Any | None = None
+    promoted = False
     for path in paths:
         g = flat_g.pop(path, None)
         if g is None:
             continue
-        acc = g if acc is None else (acc + g)
+        if acc is None:
+            acc = g
+            continue
+        if not promoted:
+            acc = acc.astype(mx.float32)
+            promoted = True
+        acc = acc + g.astype(mx.float32)
     return acc
+
+
+def _emit_fp16_warning(fp16_paths: list[str]) -> None:
+    sample = ", ".join(fp16_paths[:3])
+    warnings.warn(
+        f"ZipSRAdamW: {len(fp16_paths)} float16 parameter(s) (e.g., {sample}) routed to "
+        "FP32-state fallback instead of 4-bit BF16-SR Metal trunk; cast weights to "
+        "mx.bfloat16 (e.g. model.set_dtype(mx.bfloat16)) for 4-bit state.",
+        UserWarning,
+        stacklevel=3,
+    )
+
+
+@dataclasses.dataclass
+class _StepContext:
+    step_bc: int
+    sc: StepScalars
+    fp32_scalars: tuple[tuple[Any, ...], tuple[Any, ...]]
+    fp16_paths: list[str]
+    mx: Any
+    tree_unflatten: Any
 
 
 class ZipSRAdamW:
@@ -78,9 +150,13 @@ class ZipSRAdamW:
     Evaluates and updates each parameter immediately (chunked ``mx.eval`` + per-leaf
     ``model.update``) so Apple Silicon unified memory stays near ``peak/active ~= 1.01x``.
 
-    Note: ``v0.1.0`` does not inherit from ``mlx.optimizers.Optimizer`` and cannot be
-    passed directly into ``mlx_lm.tuner.trainer.train()`` (which wraps updates in
-    ``mx.compile``). LR callables follow MLX's ``0``-based step convention.
+    ``cautious_max_scale`` defaults to ``None`` (0-bit v0.1.0 parity); pass ``4.0``
+    (exact ``2^-2``, healthy ``p=0.50`` clip rate ``2.08e-9``; ``8.0`` optional; avoid
+    ``2.0``) for sparse/RL/noisy fine-tuning. ``m_nf4_sr`` defaults to ``False``.
+
+    Note: ``v0.1.x`` does not inherit from ``mlx.optimizers.Optimizer`` and cannot be
+    passed directly into ``mlx_lm.tuner.trainer.train()``. LR callables follow MLX's
+    ``0``-based step convention.
     """
 
     def __init__(
@@ -94,10 +170,14 @@ class ZipSRAdamW:
         m_nf4_sr: bool = False,
         n_rounds: int = 7,
         seed: int = 42,
+        cautious_max_scale: float | None = None,
+        fp32_island_fn: FP32IslandFn | None = None,
     ) -> None:
         self._lr_source = learning_rate
         base_lr = 0.0 if callable(learning_rate) else float(learning_rate)
         self._last_lr = base_lr
+        self._fp32_island_fn = fp32_island_fn
+        self._warned_fp16 = False
         self.config = ZipSRConfig(
             learning_rate=base_lr,
             beta1=float(betas[0]),
@@ -108,6 +188,7 @@ class ZipSRAdamW:
             m_nf4_sr=bool(m_nf4_sr),
             n_rounds=int(n_rounds),
             seed=int(seed),
+            cautious_max_scale=cautious_max_scale,
         )
         self.step_num = 0
         self.q_state: dict[str, tuple[Any, Any, Any, Any]] = {}
@@ -140,7 +221,7 @@ class ZipSRAdamW:
         seed = _stable_param_seed(self.config.seed, name)
         out = launch_adamw_block128(
             p.reshape((-1,)).view(mx.uint16),
-            g.reshape((-1,)).astype(mx.float32),
+            g.reshape((-1,)),
             self._acquire_q_state(name, int(p.size), mx),
             numel=int(p.size),
             scalars=scalars,
@@ -167,8 +248,9 @@ class ZipSRAdamW:
             mx.zeros((nb,), dtype=mx.float32),
         )
 
-    def _step_fp32_param(self, name: str, p: Any, g: Any, sc: StepScalars) -> Any:
-        mx, _, _ = _import_mlx_utils()
+    def _step_fp32_param(
+        self, name: str, p: Any, g: Any, scalar_tuple: tuple[Any, ...], mx: Any
+    ) -> Any:
         if name in self.fp32_state:
             w32, m32, v32 = self.fp32_state.pop(name)
         else:
@@ -177,66 +259,82 @@ class ZipSRAdamW:
             w32 = p.astype(mx.float32)
             m32 = mx.zeros_like(w32)
             v32 = mx.zeros_like(w32)
-        g32 = g.astype(mx.float32)
-        m32 = sc.beta1 * m32 + sc.one_m_beta1 * g32
-        v32 = sc.beta2 * v32 + sc.one_m_beta2 * (g32 * g32)
-        lr_wd = 0.0 if is_no_decay_param(name, tuple(p.shape)) else sc.lr_wd_host
-        w32 = (
-            w32
-            - lr_wd * w32
-            - sc.lr * (m32 * sc.inv_bc1) / (mx.sqrt(v32) * sc.inv_sqrt_bc2 + sc.eps)
-        )
-        p_new = w32.astype(p.dtype)
-        mx.eval(p_new, w32, m32, v32)
-        self.fp32_state[name] = (w32, m32, v32)
+        step_fn = _get_compiled_fp32_step(mx, p.dtype)
+        p_new, w32_new, m32_new, v32_new = step_fn(w32, m32, v32, g, *scalar_tuple)
+        del w32, m32, v32
+        mx.eval(p_new, w32_new, m32_new, v32_new)
+        self.fp32_state[name] = (w32_new, m32_new, v32_new)
         return p_new
 
-    def _update_single(
-        self, name: str, p: Any, g: Any, step_bc: int, sc: StepScalars, mx: Any
-    ) -> Any:
-        if (
-            is_fp32_island(name, tuple(p.shape), block_size=self.config.block_size)
-            or p.dtype != mx.bfloat16
-        ):
-            return self._step_fp32_param(name, p, g, sc)
-        if is_no_decay_param(name, tuple(p.shape)) and sc.lr_wd_host != 0.0:
+    def _update_single(self, paths: list[str], p: Any, g: Any, ctx: _StepContext) -> Any:
+        key, shape = paths[0], tuple(p.shape)
+        in_island = any(
+            is_fp32_island(
+                p_path,
+                shape,
+                block_size=self.config.block_size,
+                fp32_island_fn=self._fp32_island_fn,
+            )
+            for p_path in paths
+        )
+        no_decay = any(is_no_decay_param(p_path, shape) for p_path in paths)
+        fp16_dt = getattr(ctx.mx, "float16", None)
+        if not in_island and fp16_dt is not None and p.dtype == fp16_dt:
+            ctx.fp16_paths.append(key)
+        if in_island or p.dtype != ctx.mx.bfloat16:
+            scalars_t = ctx.fp32_scalars[1] if no_decay else ctx.fp32_scalars[0]
+            return self._step_fp32_param(key, p, g, scalars_t, ctx.mx)
+        sc = ctx.sc
+        if no_decay and sc.lr_wd_host != 0.0:
             sc = compute_step_scalars(
-                ZipSRConfig(**{**self.config.__dict__, "weight_decay": 0.0}),
-                step_bc,
+                dataclasses.replace(self.config, weight_decay=0.0),
+                ctx.step_bc,
                 lr_override=self._last_lr,
             )
-        return self._step_zipsr_param(name, p, g, step_bc, sc)
+        return self._step_zipsr_param(key, p, g, ctx.step_bc, sc)
 
     def _update_group(
-        self,
-        model: Any,
-        paths: list[str],
-        param: Any,
-        grad: Any,
-        step_bc: int,
-        sc: StepScalars,
-        mx: Any,
-        tree_unflatten: Any,
+        self, model: Any, paths: list[str], param: Any, grad: Any, ctx: _StepContext
     ) -> None:
-        p_new = self._update_single(paths[0], param, grad, step_bc, sc, mx)
-        model.update(tree_unflatten([(path, p_new) for path in paths]))
+        p_new = self._update_single(paths, param, grad, ctx)
+        model.update(ctx.tree_unflatten([(path, p_new) for path in paths]))
         del param, grad, p_new
 
     def step_model(self, model: Any, grads: Any, *, lr: float | None = None) -> float:
         """Apply one optimizer step updating each parameter leaf immediately to avoid CoW."""
         mx, tree_flatten, tree_unflatten = _import_mlx_utils()
         self._last_lr = self._current_lr(self.step_num) if lr is None else float(lr)
-        step_bc = self.step_num + 1
-        sc = compute_step_scalars(self.config, step_bc, lr_override=self._last_lr)
+        sc = compute_step_scalars(self.config, self.step_num + 1, lr_override=self._last_lr)
+        ctx = _StepContext(
+            step_bc=self.step_num + 1,
+            sc=sc,
+            fp32_scalars=_make_fp32_scalar_tuples(sc, mx),
+            fp16_paths=[],
+            mx=mx,
+            tree_unflatten=tree_unflatten,
+        )
         flat_g = dict(tree_flatten(grads))
         groups = _group_tied_params(list(tree_flatten(model.trainable_parameters())))
         while groups:
             paths, param = groups.pop(0)
-            if (grad := _sum_tied_grads(paths, flat_g)) is not None:
-                self._update_group(model, paths, param, grad, step_bc, sc, mx, tree_unflatten)
+            if (grad := _sum_tied_grads(paths, flat_g, mx)) is not None:
+                self._update_group(model, paths, param, grad, ctx)
             del param
-        self.step_num = step_bc
+        if ctx.fp16_paths and not self._warned_fp16:
+            self._warned_fp16 = True
+            _emit_fp16_warning(ctx.fp16_paths)
+        self.step_num = ctx.step_bc
         return self._last_lr
+
+    def state_dict(self) -> dict[str, Any]:
+        """Export Schema v1 pure-JSON metadata and flat MLX tensor dict (zero pickle)."""
+        mx, _, _ = _import_mlx_utils()
+        return export_state_dict(self, mx)
+
+    def load_state_dict(self, state: dict[str, Any], *, strict_config: bool = True) -> None:
+        """Validate and atomically restore Schema v1 optimizer state (fail-closed)."""
+        mx, _, _ = _import_mlx_utils()
+        import_state_dict(self, state, mx, strict_config=strict_config)
 
     def memory_summary(self) -> dict[str, int]:
         """Return parameter and tensor counts partitioned by 4-bit trunk vs FP32 island."""

@@ -21,7 +21,7 @@ import inspect
 import re
 from typing import Any
 
-from ..core.policy import StepScalars, ZipSRConfig
+from ..core.policy import StepScalars, ZipSRConfig, compute_cautious_min_phi
 
 _KERNEL_CACHE: dict[str, Any] = {}
 
@@ -176,21 +176,23 @@ def get_muon_kernel() -> Any:
     )
 
 
-def get_adamw_kernel() -> Any:
-    """Compile and cache block-128 NF4/Dyn4 ZipSR-AdamW Metal kernel."""
+def get_adamw_kernel(*, bf16_grad: bool = False) -> Any:
+    """Compile and cache block-128 NF4/Dyn4 ZipSR-AdamW Metal kernel (f32 or bf16 grad)."""
     _, raw = _load_metal_parts()
+    cache_key = "zipsr_adamw_nf4_dyn4_v4_bf16g" if bf16_grad else "zipsr_adamw_nf4_dyn4_v4_f32g"
     body = (
         "uint numel = dims[0];\n"
         "float lr = fparams[0], beta1 = fparams[1], beta2 = fparams[2], eps = fparams[3];\n"
         "float weight_decay = fparams[4], inv_bc1 = fparams[5], inv_sqrt_bc2 = fparams[6];\n"
         "float one_m_beta1 = fparams[7], one_m_beta2 = fparams[8], lr_wd_host = fparams[9];\n"
+        "float cautious_min_phi = fparams[10];\n"
         "uint seed_lo = uparams[0], seed_hi = uparams[1], step_lo = uparams[2], step_hi = uparams[3];\n"
         "uint is_first = uparams[4], use_cautious = uparams[5], m_nf4_sr = uparams[6], n_rounds = uparams[7];\n"
         "uint blk_id = threadgroup_position_in_grid.x; uint tid = thread_index_in_threadgroup;\n"
         + _extract_body(raw, "zipsr_adamw_nf4_dyn4_step_kernel")
     )
     return _compile_cached(
-        "zipsr_adamw_nf4_dyn4_v3",
+        cache_key,
         ["p_in", "g_in", "mq_in", "ms_in", "vq_in", "vs_in", "dims", "fparams", "uparams"],
         ["p_out", "mq_out", "ms_out", "vq_out", "vs_out"],
         body,
@@ -206,24 +208,16 @@ def _validate_adamw_inputs(p_u16: Any, q_state: tuple[Any, ...], numel: int, mx:
         raise TypeError(f"p_u16 must have dtype mx.uint16, got {getattr(p_u16, 'dtype', None)}")
 
 
-def launch_adamw_block128(
-    p_u16: Any,
-    g_f32: Any,
-    q_state: tuple[Any, Any, Any, Any],
-    *,
-    numel: int,
+def _pack_adamw_params(
     scalars: StepScalars,
     seed: int,
     step: int,
     is_first: bool,
     cfg: ZipSRConfig,
-) -> tuple[Any, Any, Any, Any, Any]:
-    """Launch one block-128 ZipSR-AdamW step on Apple Silicon Metal."""
-    mx = _import_mlx()
-    _validate_adamw_inputs(p_u16, q_state, numel, mx)
-    nb = numel // 128
-    mq_in, ms_in, vq_in, vs_in = q_state
-    fparams = mx.array(scalars.as_fparams_list(), dtype=mx.float32)
+    mx: Any,
+) -> tuple[Any, Any]:
+    min_phi = compute_cautious_min_phi(cfg.cautious_max_scale, cfg.block_size)
+    fparams = mx.array([*scalars.as_fparams_list(), min_phi], dtype=mx.float32)
     uparams = mx.array(
         [
             seed & 0xFFFFFFFF,
@@ -237,14 +231,40 @@ def launch_adamw_block128(
         ],
         dtype=mx.uint32,
     )
-    return get_adamw_kernel()(
+    return fparams, uparams
+
+
+def launch_adamw_block128(
+    p_u16: Any,
+    g_f32: Any,
+    q_state: tuple[Any, Any, Any, Any],
+    *,
+    numel: int,
+    scalars: StepScalars,
+    seed: int,
+    step: int,
+    is_first: bool,
+    cfg: ZipSRConfig,
+) -> tuple[Any, Any, Any, Any, Any]:
+    """Launch one block-128 ZipSR-AdamW step on Apple Silicon Metal (native BF16 or FP32 grad)."""
+    mx = _import_mlx()
+    _validate_adamw_inputs(p_u16, q_state, numel, mx)
+    is_bf16_g = getattr(g_f32, "dtype", None) == mx.bfloat16
+    g_buf = (
+        g_f32.reshape((-1,)).view(mx.uint16)
+        if is_bf16_g
+        else g_f32.reshape((-1,)).astype(mx.float32)
+    )
+    fparams, uparams = _pack_adamw_params(scalars, seed, step, is_first, cfg, mx)
+    nb = numel // 128
+    return get_adamw_kernel(bf16_grad=is_bf16_g)(
         inputs=[
             p_u16,
-            g_f32.astype(mx.float32),
-            mq_in,
-            ms_in,
-            vq_in,
-            vs_in,
+            g_buf,
+            q_state[0],
+            q_state[1],
+            q_state[2],
+            q_state[3],
             mx.array([numel], dtype=mx.uint32),
             fparams,
             uparams,

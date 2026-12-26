@@ -2,6 +2,15 @@
 
 All notable changes to `zipsr-mlx` are documented in this file.
 
+## [Unreleased] - v0.1.1 draft (pending Apple M4 hardware verification)
+
+### Added & Hardened
+- Compiled FP32-island AdamW step (`mx.compile(..., shapeless=True)` with step-shared 0-D `mx.float32` scalar arrays and explicit pre-`mx.eval` buffer deletion, compatible with MLX `0.29.3` and `0.33+`).
+- Native BF16 gradient input (`ushort* g_in`) for Metal Kernel 3 (`10.125 -> 8.125 B/p` per-step kernel traffic, zero-copy `view(mx.uint16)` with separate `v4_f32g` / `v4_bf16g` kernel cache keys preventing MLX `0.29.3` library thrashing) plus `step_adamw_bf16g_cpu_ref`.
+- 3D/4D `SwitchLinear` MoE support with per-expert block-128 alignment invariant (`math.prod(shape[1:]) % block_size == 0`), 3D/4D convolution path blacklist, MoE `.bias`/`.scales`/`.biases` and 2D `gate` router protection, tightened final `"output"` head matching, and `fp32_island_fn` callback override.
+- On-demand FP32 tied-gradient accumulation (`len(present_grads) > 1` only) and full-path union `is_fp32_island`/`is_no_decay_param` checks across tied weights.
+- Opt-in `cautious_max_scale: float | None = None` (`4.0` recommended for sparse/RL/noisy fine-tuning; `None` default preserves `v0.1.0` 0-bit golden parity), single-shot `mx.float16` fallback `UserWarning`, and fail-closed Schema v1 `state_dict()` / `load_state_dict()` (zero `pickle`, `safetensors`-ready).
+
 ## [0.1.0.post1] - 2026-12-26
 
 ### Changed (Metadata & Documentation Refresh Only)

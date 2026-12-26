@@ -116,6 +116,9 @@ inline float bf16_u16_to_fp32(ushort b) {
     return as_type<float>(uint(b) << 16u);
 }
 
+inline float load_grad_f32(float v) { return v; }
+inline float load_grad_f32(ushort v) { return bf16_u16_to_fp32(v); }
+
 inline float ties_to_even_rint(float x) {
     float f = floor(x);
     float diff = x - f;
@@ -404,6 +407,7 @@ kernel void zipsr_adamw_nf4_dyn4_step_kernel(
     constant uint& use_cautious [[buffer(27)]],
     constant uint& m_nf4_sr     [[buffer(28)]],
     constant uint& n_rounds     [[buffer(29)]],
+    constant float& cautious_min_phi [[buffer(30)]],
     uint blk_id                 [[threadgroup_position_in_grid]],
     uint tid                    [[thread_index_in_threadgroup]]
 ) {
@@ -423,7 +427,7 @@ kernel void zipsr_adamw_nf4_dyn4_step_kernel(
 
     // Load all inputs into registers before any output store (race-free when in == out).
     float w_f32 = valid ? bf16_u16_to_fp32(p_in[idx]) : 0.0f;
-    float g_f32 = valid ? g_in[idx] : 0.0f;
+    float g_f32 = valid ? load_grad_f32(g_in[idx]) : 0.0f;
 
     float m_prev = 0.0f;
     float v_prev = 0.0f;
@@ -455,7 +459,7 @@ kernel void zipsr_adamw_nf4_dyn4_step_kernel(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        float phi = max(s_m[0] * (1.0f / 128.0f), 1.0f / 128.0f);
+        float phi = max(s_m[0] * (1.0f / 128.0f), cautious_min_phi);
         upd = aligned ? (upd / phi) : 0.0f;
     }
 
