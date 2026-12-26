@@ -1,4 +1,4 @@
-// Copyright 2026 ZipSR-AdamW Authors (Apache-2.0).
+// Copyright 2026 A2O Labs (Apache-2.0).
 // Metal 3.1 compute shaders for ZipSR-MLX Stage-0 (Mac mini M4 16GB, macOS 14+).
 // Matches canonical reference semantics bit-for-bit:
 //   - Random123 Philox-4x32-7 using native <metal_integer> mulhi(uint, uint)
@@ -22,6 +22,7 @@ constant float E8M0_MIN_SCALE = 5.877471754111438e-39f;    // 2^-127 (UE8M0 byte
 constant float F32_POW2_127   = 1.7014118346046923e38f;    // 2^+127 (FTZ-safe inverse of 2^-127)
 constant float GUARDED_ABSMAX_EPS = 1e-12f;
 constant float FP32_MAX_VAL = 3.4028234663852886e38f;
+constant float MUON_NORMAL_AMAX_THRESH = 7.464389127721526e-37f;  // 127 * 2^-127
 
 constant float NF4_LEVELS[16] = {
     -1.0f, -0.6961928f, -0.5250731f, -0.3949175f,
@@ -86,17 +87,18 @@ inline ushort fp32_to_bf16_sr_u16(float x_f32, uint r16) {
     uint bits = as_type<uint>(x_f32);
     uint exp_bits = (bits >> 23u) & 0xFFu;
     bool is_special = (exp_bits == 255u);
+    if (is_special) {
+        bool is_nan = ((bits & 0x007FFFFFu) != 0u);
+        uint top16 = (bits >> 16u) & 0xFFFFu;
+        return ushort(is_nan ? (top16 | 0x0040u) : top16);
+    }
     uint mag_bits = bits & 0x7FFFFFFFu;
-    bool can_add = (!is_special) && (mag_bits < 0x7F7F0000u);
+    bool can_add = (mag_bits < 0x7F7F0000u);
     uint noise = r16 & 0xFFFFu;
     uint added = can_add ? (bits + noise) : bits;
-    uint trunc = is_special ? bits : (added & 0xFFFF0000u);
+    uint trunc = added & 0xFFFF0000u;
     float rounded = as_type<float>(trunc);
-    // Extract exact top 16 bits preserving +-0, subnormals, +-Inf, quiet NaN.
     uint final_bits = as_type<uint>(rounded);
-    if (is_special) {
-        return ushort((bits >> 16u) & 0xFFFFu);
-    }
     return ushort((final_bits >> 16u) & 0xFFFFu);
 }
 
@@ -119,6 +121,18 @@ inline float ties_to_even_rint(float x) {
     float diff = x - f;
     bool is_odd = ((int(f) & 1) != 0);
     return ((diff > 0.5f) || ((diff == 0.5f) && is_odd)) ? (f + 1.0f) : f;
+}
+
+inline float f32_from_bits_scaled24(uint bits) {
+    uint abs_bits = bits & 0x7FFFFFFFu;
+    if (abs_bits == 0u) {
+        return 0.0f;
+    }
+    if (abs_bits < 0x00800000u) {
+        float sign = ((bits & 0x80000000u) != 0u) ? -1.0f : 1.0f;
+        return sign * float(abs_bits) * exp2(-125.0f);  // 2^24 * 2^-149
+    }
+    return as_type<float>(bits) * 16777216.0f;
 }
 
 inline uint quantize_nf4_rtn_code(float x, float inv_scale) {
@@ -213,18 +227,22 @@ kernel void zipsr_philox4x32_7_bf16_sr_kernel(
 }
 
 // Kernel 2: Block-128 row-wise symmetric INT8-RTN (ties-to-even) + UE8M0 scale.
-// One threadgroup of 128 threads handles one (row, block_col) 128-element tile.
+// Separate read-only inputs (mq_in/ms_in) and outputs (mq_out/ms_out/upd_bf16_out)
+// eliminate fragile source rewriting and support future in-place buffer donation.
 kernel void zipsr_muon_int8_ue8m0_kernel(
     device const float* g_in    [[buffer(0)]],
-    device char* m_q            [[buffer(1)]],
-    device uchar* m_scale_e8m0  [[buffer(2)]],
-    device ushort* out_bf16     [[buffer(3)]],
-    constant uint& rows         [[buffer(4)]],
-    constant uint& cols         [[buffer(5)]],
-    constant uint& n_blk        [[buffer(6)]],
-    constant float& beta        [[buffer(7)]],
-    constant uint& is_first     [[buffer(8)]],
-    constant uint& nesterov     [[buffer(9)]],
+    device const char* mq_in    [[buffer(1)]],
+    device const uchar* ms_in   [[buffer(2)]],
+    device char* mq_out         [[buffer(3)]],
+    device uchar* ms_out        [[buffer(4)]],
+    device ushort* upd_bf16_out [[buffer(5)]],
+    constant uint& rows         [[buffer(6)]],
+    constant uint& cols         [[buffer(7)]],
+    constant uint& n_blk        [[buffer(8)]],
+    constant float& beta        [[buffer(9)]],
+    constant float& one_m_beta  [[buffer(10)]],
+    constant uint& is_first     [[buffer(11)]],
+    constant uint& nesterov     [[buffer(12)]],
     uint2 tgid                  [[threadgroup_position_in_grid]],
     uint tid                    [[thread_index_in_threadgroup]]
 ) {
@@ -238,23 +256,51 @@ kernel void zipsr_muon_int8_ue8m0_kernel(
     uint idx = r * cols + c;
     uint s_idx = r * n_blk + bc;
 
-    float g_val = valid ? g_in[idx] : 0.0f;
     uint g_in_bits = valid ? as_type<uint>(g_in[idx]) : 0u;
+    uint g_abs_bits = g_in_bits & 0x7FFFFFFFu;
+    float g_val = valid ? as_type<float>(g_in_bits) : 0.0f;
+    uint ms_prev_u = ((is_first == 0u) && valid) ? uint(ms_in[s_idx]) : 127u;
+    int mq_prev_i = ((is_first == 0u) && valid) ? int(mq_in[idx]) : 0;
+
+    bool direct_g = (is_first != 0u) && (beta == 0.0f);
+    bool t_near_sub = valid && (!direct_g) && (
+        ((g_abs_bits > 0u) && (g_abs_bits < 0x0D800000u)) ||
+        ((is_first == 0u) && (ms_prev_u < 27u))
+    );
+    bool t_large = valid && (!direct_g) && (
+        (g_abs_bits >= 0x71800000u) || ((is_first == 0u) && (ms_prev_u >= 227u))
+    );
+    threadgroup uint s_flags[128];
+    s_flags[tid] = (t_near_sub ? 1u : 0u) | (t_large ? 2u : 0u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_flags[tid] |= s_flags[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    bool use_shift24 = ((s_flags[0] & 1u) != 0u) && ((s_flags[0] & 2u) == 0u);
+
     float m_prev = 0.0f;
+    float g_eff = g_val;
     if (is_first == 0u && valid) {
-        int exp_i = int(m_scale_e8m0[s_idx]);
-        float mq_prev = float(int(m_q[idx]));
-        if (exp_i == 0) {
-            m_prev = (mq_prev * F32_MIN_NORMAL) * 0.5f;
+        if (ms_prev_u == 255u) {
+            m_prev = NAN;
+        } else if (use_shift24) {
+            m_prev = float(mq_prev_i) * exp2(float(int(ms_prev_u) - 127 + 24));
+        } else if (ms_prev_u == 0u) {
+            m_prev = (float(mq_prev_i) * F32_MIN_NORMAL) * 0.5f;
         } else {
-            m_prev = mq_prev * exp2(float(exp_i - 127));
+            m_prev = float(mq_prev_i) * exp2(float(int(ms_prev_u) - 127));
         }
     }
-    float one_m_beta = 1.0f - beta;
-    bool direct_g = (is_first != 0u) && (beta == 0.0f);
-    float m_new = direct_g ? g_val : (beta * m_prev + one_m_beta * g_val);
-    uint g_bits = direct_g ? g_in_bits : as_type<uint>(m_new);
-    uint abs_bits = g_bits & 0x7FFFFFFFu;
+    if (use_shift24 && valid) {
+        g_eff = f32_from_bits_scaled24(g_in_bits);
+    }
+    float m_new_eff = direct_g ? g_val : (beta * m_prev + one_m_beta * g_eff);
+    uint m_bits = direct_g ? g_in_bits : as_type<uint>(m_new_eff);
+    uint abs_bits = m_bits & 0x7FFFFFFFu;
+
     threadgroup uint s_abs_bits[128];
     s_abs_bits[tid] = valid ? abs_bits : 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -265,45 +311,61 @@ kernel void zipsr_muon_int8_ue8m0_kernel(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     uint amax_bits = s_abs_bits[0];
+    bool is_nonfinite = (amax_bits >= 0x7F800000u);
     bool is_zero = (amax_bits == 0u);
-    bool is_sub = (!is_zero) && (amax_bits < 0x00800000u);
+    bool is_sub = (!is_zero) && (!is_nonfinite) && (!use_shift24) && (amax_bits < 0x00800000u);
+
     int exp_i = 127;
     float s_safe = 1.0f;
-    if (!is_zero) {
+    if (is_nonfinite) {
+        exp_i = 255;
+        s_safe = 1.0f;
+    } else if (!is_zero) {
         if (is_sub) {
             exp_i = 0;
             s_safe = 1.0f;
         } else {
             float amax = as_type<float>(amax_bits);
-            float raw_s = amax / 127.0f;
-            float s_normal = max(raw_s, F32_MIN_NORMAL);
-            float exp_normal = clamp(ceil(log2(s_normal)) + 127.0f, 0.0f, 254.0f);
-            float exp_b = (raw_s <= E8M0_MIN_SCALE) ? 0.0f : exp_normal;
-            exp_i = int(exp_b);
-            s_safe = (exp_i == 0) ? 1.0f : exp2(float(exp_i - 127));
+            float thresh = use_shift24 ? (MUON_NORMAL_AMAX_THRESH * 16777216.0f) : MUON_NORMAL_AMAX_THRESH;
+            if (amax <= thresh) {
+                exp_i = 0;
+                s_safe = 1.0f;
+            } else {
+                float bias = use_shift24 ? 95.0f : 119.0f;
+                exp_i = int(clamp(ceil(log2(amax * (256.0f / 127.0f))) + bias, 0.0f, 254.0f));
+                int eff_exp = use_shift24 ? (exp_i - 127 + 24) : (exp_i - 127);
+                s_safe = exp2(float(eff_exp));
+            }
         }
     }
 
+    // Ensure all threads finish reading ms_in/mq_in before any aliased writes.
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     if (tid == 0u) {
-        m_scale_e8m0[s_idx] = uchar(exp_i & 0xFF);
+        ms_out[s_idx] = uchar(exp_i & 0xFF);
     }
     if (valid) {
-        float raw_scaled = 0.0f;
-        if (exp_i == 0) {
-            if ((abs_bits > 0u) && (abs_bits < 0x00800000u)) {
-                float sign = ((g_bits & 0x80000000u) != 0u) ? -1.0f : 1.0f;
-                raw_scaled = sign * float(abs_bits) * exp2(-22.0f);
-            } else {
-                raw_scaled = m_new * F32_POW2_127;
-            }
+        float m_unscaled = use_shift24 ? (m_new_eff * exp2(-24.0f)) : m_new_eff;
+        float upd_in = (nesterov != 0u) ? (one_m_beta * g_val + beta * m_unscaled) : m_unscaled;
+        if (is_nonfinite) {
+            mq_out[idx] = char(0);
         } else {
-            raw_scaled = m_new / s_safe;
+            float raw_scaled = 0.0f;
+            if (exp_i == 0) {
+                if ((!use_shift24) && (abs_bits > 0u) && (abs_bits < 0x00800000u)) {
+                    float sign = ((m_bits & 0x80000000u) != 0u) ? -1.0f : 1.0f;
+                    raw_scaled = sign * float(abs_bits) * exp2(-22.0f);
+                } else {
+                    raw_scaled = use_shift24 ? (m_new_eff * exp2(103.0f)) : (m_new_eff * F32_POW2_127);
+                }
+            } else {
+                raw_scaled = m_new_eff / s_safe;
+            }
+            float scaled = clamp(raw_scaled, -127.0f, 127.0f);
+            float rounded = clamp(ties_to_even_rint(scaled), -127.0f, 127.0f);
+            mq_out[idx] = char(int(rounded));
         }
-        float scaled = clamp(raw_scaled, -127.0f, 127.0f);
-        float rounded = clamp(ties_to_even_rint(scaled), -127.0f, 127.0f);
-        m_q[idx] = char(int(rounded));
-        float upd_in = (nesterov != 0u) ? (one_m_beta * g_val + beta * m_new) : m_new;
-        out_bf16[idx] = fp32_to_bf16_rtn_u16(upd_in);
+        upd_bf16_out[idx] = fp32_to_bf16_rtn_u16(upd_in);
     }
 }
 
@@ -333,7 +395,7 @@ kernel void zipsr_adamw_nf4_dyn4_step_kernel(
     constant float& inv_sqrt_bc2 [[buffer(18)]],
     constant float& one_m_beta1 [[buffer(19)]],
     constant float& one_m_beta2 [[buffer(20)]],
-    constant float& decay_host  [[buffer(21)]],
+    constant float& lr_wd_host  [[buffer(21)]],
     constant uint& seed_lo      [[buffer(22)]],
     constant uint& seed_hi      [[buffer(23)]],
     constant uint& step_lo      [[buffer(24)]],
@@ -350,20 +412,22 @@ kernel void zipsr_adamw_nf4_dyn4_step_kernel(
     threadgroup uint s_qm[128];
     threadgroup uint s_qv[128];
 
-    uint idx = blk_id * 128u + tid;
-    if (idx >= numel) {
+    // Threadgroup-uniform guard so all 128 threads reach every barrier together.
+    if (blk_id * 128u >= numel) {
         return;
     }
+    uint idx = blk_id * 128u + tid;
+    bool valid = (idx < numel);
     uint pair_idx = idx >> 1u;
     uint is_hi = idx & 1u;
 
     // Load all inputs into registers before any output store (race-free when in == out).
-    float w_f32 = bf16_u16_to_fp32(p_in[idx]);
-    float g_f32 = g_in[idx];
+    float w_f32 = valid ? bf16_u16_to_fp32(p_in[idx]) : 0.0f;
+    float g_f32 = valid ? g_in[idx] : 0.0f;
 
     float m_prev = 0.0f;
     float v_prev = 0.0f;
-    if (is_first == 0u) {
+    if (is_first == 0u && valid) {
         uint mp = uint(mq_in[pair_idx]);
         uint vp = uint(vq_in[pair_idx]);
         uint mq_code = is_hi ? ((mp >> 4u) & 0xFu) : (mp & 0xFu);
@@ -381,7 +445,7 @@ kernel void zipsr_adamw_nf4_dyn4_step_kernel(
     float upd = (m_new * inv_bc1) * inv_den;
 
     // Optional Cautious Block-128 sign mask (matches apply_cautious_block128).
-    bool aligned = (m_new * g_f32) > 0.0f;
+    bool aligned = valid && ((m_new * g_f32) > 0.0f);
     s_m[tid] = aligned ? 1.0f : 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (use_cautious != 0u) {
@@ -397,13 +461,13 @@ kernel void zipsr_adamw_nf4_dyn4_step_kernel(
 
     uint4 r = philox4x32_7(seed_lo, seed_hi, pair_idx, 0u, step_lo, step_hi, n_rounds);
     uint r16 = is_hi ? ((r.x >> 16u) & 0xFFFFu) : (r.x & 0xFFFFu);
-    float w_dec = w_f32 * decay_host;
+    float w_dec = w_f32 - lr_wd_host * w_f32;
     float w_ideal = (lr != 0.0f) ? (w_dec - lr * upd) : w_dec;
 
     // Finish reading all threadgroup inputs (including odd/even neighbor mq_in/vq_in & ms_in/vs_in)
     // before writing back to potentially aliased output buffers.
-    s_m[tid] = fabs(m_new);
-    s_v[tid] = v_pos;
+    s_m[tid] = valid ? fabs(m_new) : 0.0f;
+    s_v[tid] = valid ? v_pos : 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint stride = 64u; stride > 0u; stride >>= 1u) {
         if (tid < stride) {
@@ -433,16 +497,18 @@ kernel void zipsr_adamw_nf4_dyn4_step_kernel(
         v_pos, sqrt_v_bc2, inv_den, v_sc_new, inv_v_sc,
         scale_sqrt_bc2, inv_scale_sqrt_bc2, eps, uv
     );
-    s_qm[tid] = qm & 0xFu;
-    s_qv[tid] = qv & 0xFu;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    s_qm[tid] = valid ? (qm & 0xFu) : 0u;
+    s_qv[tid] = valid ? (qv & 0xFu) : 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
 
-    p_out[idx] = fp32_to_bf16_sr_u16(w_ideal, r16);
+    if (valid) {
+        p_out[idx] = fp32_to_bf16_sr_u16(w_ideal, r16);
+    }
     if (tid == 0u) {
         ms_out[blk_id] = m_sc_new;
         vs_out[blk_id] = v_sc_new;
     }
-    if (is_hi == 0u) {
+    if (is_hi == 0u && valid) {
         mq_out[pair_idx] = uchar(s_qm[tid] | (s_qm[tid + 1u] << 4u));
         vq_out[pair_idx] = uchar(s_qv[tid] | (s_qv[tid + 1u] << 4u));
     }

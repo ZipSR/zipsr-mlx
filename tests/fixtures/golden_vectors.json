@@ -131,6 +131,28 @@
       130
     ]
   },
+  "muon_step1_3x200": {
+    "beta": 0.95,
+    "is_first": true,
+    "nesterov": true,
+    "rng_seed": 777,
+    "sha256_grouped": "c01a3fbac33a5a38:4a98a0201149af21:0910246fe13c98e0:bc84ecb6666ca446",
+    "shape": [
+      3,
+      200
+    ]
+  },
+  "muon_step2_3x200": {
+    "beta": 0.95,
+    "is_first": false,
+    "nesterov": true,
+    "rng_seed": 777,
+    "sha256_grouped": "50faae742acb1d70:1cd918bd3be13c8f:14e9851a4834e5dd:9f6d327aa905cbf9",
+    "shape": [
+      3,
+      200
+    ]
+  },
   "philox4x32_7": {
     "ctr0": [
       1762236917,

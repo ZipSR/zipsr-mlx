@@ -1,4 +1,4 @@
-// Copyright 2026 ZipSR-AdamW Authors (Apache-2.0).
+// Copyright 2026 A2O Labs (Apache-2.0).
 // Minimal C++ MLX Primitive skeleton solving ml-explore/mlx#2547 CoW doubling.
 // Directly checks is_donatable() and calls copy_shared_buffer() inside eval_gpu()
 // for zero-CoW in-place parameter and optimizer-state updates on Apple Unified Memory.
@@ -22,6 +22,9 @@ struct StepHyperParams {
   float weight_decay = 0.0f;
   float inv_bc1 = 1.0f;
   float inv_sqrt_bc2 = 1.0f;
+  float one_m_beta1 = 0.1f;
+  float one_m_beta2 = 0.001f;
+  float lr_wd_host = 0.0f;
   uint32_t seed_lo = 0u;
   uint32_t seed_hi = 0u;
   uint32_t step_lo = 1u;

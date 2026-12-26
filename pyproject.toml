@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -47,7 +47,7 @@ dependencies = [
 Homepage = "https://github.com/a2o-labs/zipsr-mlx"
 Repository = "https://github.com/a2o-labs/zipsr-mlx"
 Related = "https://github.com/a2o-labs/zipsr-adamw"
-Paper = "https://arxiv.org/abs/2612.32866v2"
+Paper = "https://arxiv.org/abs/2612.32866"
 Issues = "https://github.com/a2o-labs/zipsr-mlx/issues"
 
 [project.scripts]
@@ -60,6 +60,7 @@ lm = [
 dev = [
     "pytest>=8.0",
     "ruff>=0.6",
+    "tomli>=2.0; python_version < '3.11'",
 ]
 
 [tool.setuptools]
@@ -69,6 +70,7 @@ include-package-data = true
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["zipsr_mlx*"]
+exclude = ["zipsr_mlx.staging*"]
 
 [tool.setuptools.package-data]
 zipsr_mlx = ["py.typed", "kernels/*.metal"]

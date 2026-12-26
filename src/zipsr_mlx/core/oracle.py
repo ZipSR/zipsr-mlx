@@ -11,12 +11,12 @@ import numpy as np
 
 from .constants import (
     DYN4_LEVELS,
-    E8M0_MIN_SCALE,
-    F32_MIN_NORMAL,
     F32_POW2_127,
     FP32_MAX_VAL,
     GUARDED_ABSMAX_EPS,
     INV_DSQRT_DYN4,
+    MUON_NORMAL_AMAX_THRESH,
+    MUON_UE8M0_NAN_INF,
     NF4_LEVELS,
     NF4_MIDPOINTS,
     SQRT_DYN4_LEVELS,
@@ -230,7 +230,7 @@ def _adamw_update_vec(
     upd = ((m_new * np.float32(sc.inv_bc1)) * inv_den).astype(np.float32)
     if use_cautious:
         upd = _apply_cautious_mask(m_new, g_flat, upd)
-    w_dec = (w_flat * np.float32(sc.decay_host)).astype(np.float32)
+    w_dec = (w_flat - np.float32(sc.lr_wd_host) * w_flat).astype(np.float32)
     w_ideal = (w_dec - np.float32(sc.lr) * upd).astype(np.float32) if sc.lr != 0.0 else w_dec
     return w_ideal, m_new, v_pos, sqrt_v_bc2, inv_den
 
@@ -250,6 +250,10 @@ def step_adamw_cpu_ref(
     c = ZipSRConfig(learning_rate=1e-3, weight_decay=0.0, seed=20261226) if cfg is None else cfg
     sc = compute_step_scalars(c, step)
     w_flat = bf16_u16_to_fp32_np(p_bf16_u16.reshape(-1))
+    if w_flat.size <= 0 or (w_flat.size % 128) != 0:
+        raise ValueError(
+            f"step_adamw_cpu_ref requires positive numel % 128 == 0, got {w_flat.size}"
+        )
     g_flat = np.asarray(g_f32, dtype=np.float32).reshape(-1)
     prev = _dequant_adamw_prev(w_flat.size, step, m_q_packed, m_scale, v_q_packed, v_scale)
     res = _adamw_update_vec(w_flat, g_flat, prev, sc, c.use_cautious)
@@ -286,29 +290,52 @@ def _pad_to_blocks(mat: np.ndarray, block_size: int) -> tuple[np.ndarray, int]:
     return (np.pad(mat, ((0, 0), (0, pad))) * mask).reshape(mat.shape[0], n_blk, block_size), n_blk
 
 
+def _muon_ue8m0_scales(
+    m_blk: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    is_nonfinite = np.any(~np.isfinite(m_blk), axis=-1)
+    amax = np.max(np.where(np.isfinite(m_blk), np.abs(m_blk), np.float32(0.0)), axis=-1).astype(
+        np.float32
+    )
+    is_zero = (~is_nonfinite) & (amax == np.float32(0.0))
+    is_sub = (~is_nonfinite) & (~is_zero) & (amax <= MUON_NORMAL_AMAX_THRESH)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        exp_n = np.clip(
+            np.ceil(np.log2(np.maximum(amax, MUON_NORMAL_AMAX_THRESH) * np.float32(256.0 / 127.0)))
+            + np.float32(119.0),
+            0.0,
+            254.0,
+        ).astype(np.uint8)
+    exp_u8 = np.where(
+        is_nonfinite,
+        MUON_UE8M0_NAN_INF,
+        np.where(is_zero, np.uint8(127), np.where(is_sub, 0, exp_n)),
+    ).astype(np.uint8)
+    safe_exp = np.where(is_nonfinite | is_zero | (exp_u8 == 0), 0, exp_u8.astype(np.int32) - 127)
+    s_eff = np.where(
+        is_nonfinite | is_zero | (exp_u8 == 0),
+        np.float32(1.0),
+        np.ldexp(np.ones_like(amax), safe_exp),
+    ).astype(np.float32)
+    return is_nonfinite, exp_u8, s_eff
+
+
 def _quantize_muon_blocks(
     m_new: np.ndarray, cols: int, block_size: int
 ) -> tuple[np.ndarray, np.ndarray]:
     m_blk, n_blk = _pad_to_blocks(m_new, block_size)
-    amax = np.max(np.abs(m_blk), axis=-1).astype(np.float32)
-    is_zero = amax == np.float32(0.0)
-    raw_s = (amax / np.float32(127.0)).astype(np.float32)
-    exp_n = np.clip(
-        np.ceil(np.log2(np.maximum(raw_s, F32_MIN_NORMAL))) + np.float32(127.0), 0.0, 254.0
-    )
-    exp_u8 = np.where(
-        is_zero,
-        np.uint8(127),
-        np.where(raw_s <= E8M0_MIN_SCALE, np.float32(0.0), exp_n).astype(np.uint8),
-    )
-    s_eff = np.where(
-        is_zero, np.float32(1.0), np.ldexp(np.ones_like(amax), exp_u8.astype(np.int32) - 127)
-    ).astype(np.float32)
+    is_nonfinite, exp_u8, s_eff = _muon_ue8m0_scales(m_blk)
     with np.errstate(over="ignore", invalid="ignore"):
-        scaled = np.clip(
-            np.where((exp_u8 == 0)[:, :, None], m_blk * F32_POW2_127, m_blk / s_eff[:, :, None]),
-            np.float32(-127.0),
-            np.float32(127.0),
+        scaled = np.where(
+            is_nonfinite[:, :, None],
+            np.float32(0.0),
+            np.clip(
+                np.where(
+                    (exp_u8 == 0)[:, :, None], m_blk * F32_POW2_127, m_blk / s_eff[:, :, None]
+                ),
+                np.float32(-127.0),
+                np.float32(127.0),
+            ),
         )
     return _round_ties_even_i8(scaled).reshape(m_new.shape[0], n_blk * block_size)[:, :cols], exp_u8
 
@@ -324,8 +351,13 @@ def _dequant_muon_prev(
     if is_first:
         return np.zeros((rows, cols), dtype=np.float32)
     mq_blk, n_blk = _pad_to_blocks(m_q_prev.astype(np.float32), block_size)
-    s_prev = np.ldexp(
-        np.ones_like(m_scale_prev_u8, dtype=np.float32), m_scale_prev_u8.astype(np.int32) - 127
+    is_nan_blk = m_scale_prev_u8 == MUON_UE8M0_NAN_INF
+    s_prev = np.where(
+        is_nan_blk,
+        np.float32(np.nan),
+        np.ldexp(
+            np.ones_like(m_scale_prev_u8, dtype=np.float32), m_scale_prev_u8.astype(np.int32) - 127
+        ),
     )
     return (mq_blk * s_prev[:, :, None]).reshape(rows, n_blk * block_size)[:, :cols]
 
@@ -342,6 +374,8 @@ def step_muon_int8_cpu_ref(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Bit-exact NumPy CPU reference for block-128 symmetric INT8-RTN + UE8M0 Muon momentum."""
     g = np.asarray(g_f32, dtype=np.float32)
+    if g.ndim != 2 or g.shape[0] <= 0 or g.shape[1] <= 0:
+        raise ValueError(f"step_muon_int8_cpu_ref requires 2D non-empty array, got {g.shape}")
     m_prev = _dequant_muon_prev(
         g.shape[0], g.shape[1], m_q_prev, m_scale_prev_u8, is_first, block_size
     )
@@ -358,8 +392,13 @@ def check_metal_source(metal_path: Path) -> dict[str, Any]:
     bad_lits = re.findall(r"(?<![.\w])[01]f\b", code_only)
     if bad_lits:
         raise ValueError(f"Invalid Metal float literals found: {bad_lits}")
-    if not ("s_abs_bits" in src and "0x00800000u" in src and "exp2(-22.0f)" in src):
-        raise ValueError("Missing FTZ-immune integer-bit subnormal fix in Kernel 2")
+    if not (
+        "s_abs_bits" in src
+        and "0x00800000u" in src
+        and "exp2(-22.0f)" in src
+        and "7.464389127721526e-37f" in src
+    ):
+        raise ValueError("Missing FTZ-immune integer-bit or normal-threshold fix in Kernel 2")
     expected_luts = {
         "NF4_LEVELS": NF4_LEVELS,
         "NF4_MIDPOINTS": NF4_MIDPOINTS,

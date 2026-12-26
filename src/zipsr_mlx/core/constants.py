@@ -16,6 +16,8 @@ U32_MASK = 0xFFFFFFFF
 
 F32_MIN_NORMAL = np.float32(1.1754943508222875e-38)
 E8M0_MIN_SCALE = np.float32(5.877471754111438e-39)
+MUON_NORMAL_AMAX_THRESH = np.float32(7.464389127721526e-37)
+MUON_UE8M0_NAN_INF = np.uint8(255)
 F32_POW2_127 = np.float32(1.7014118346046923e38)
 GUARDED_ABSMAX_EPS = np.float32(1e-12)
 FP32_MAX_VAL = np.float32(3.4028234663852886e38)
@@ -124,15 +126,18 @@ def philox4x32_np(
 
 
 def fp32_to_bf16_sr_u16_np(x_f32: np.ndarray, r16: np.ndarray) -> np.ndarray:
-    """Stochastically round FP32 to BF16 bit pattern, preserving +-0, +-Inf, NaN."""
+    """Stochastically round FP32 to BF16 bit pattern, preserving +-0, +-Inf, quiet NaN."""
     x = np.asarray(x_f32, dtype=np.float32)
     bits = x.view(np.uint32)
     is_special = ((bits >> np.uint32(23)) & np.uint32(0xFF)) == np.uint32(255)
+    is_nan = is_special & ((bits & np.uint32(0x007FFFFF)) != np.uint32(0))
     can_add = (~is_special) & ((bits & np.uint32(0x7FFFFFFF)) < np.uint32(0x7F7F0000))
     noise = np.asarray(r16, dtype=np.uint32).reshape(x.shape) & np.uint32(0xFFFF)
     added = np.where(can_add, (bits + noise).astype(np.uint32), bits)
     trunc = np.where(is_special, bits, added & np.uint32(0xFFFF0000))
-    return (trunc >> np.uint32(16)).astype(np.uint16)
+    out = (trunc >> np.uint32(16)).astype(np.uint16)
+    nan_q = ((bits >> np.uint32(16)) | np.uint32(0x0040)).astype(np.uint16)
+    return np.where(is_nan, nan_q, out)
 
 
 def fp32_to_bf16_rtn_u16_np(x_f32: np.ndarray) -> np.ndarray:

@@ -1,9 +1,10 @@
-// Copyright 2026 ZipSR-AdamW Authors (Apache-2.0).
+// Copyright 2026 A2O Labs (Apache-2.0).
 // Implementation of ZipSRInplaceStepPrimitive with true zero-CoW buffer donation.
 // Addresses ml-explore/mlx#2547 (custom_kernel.cpp unconditional malloc).
 
 #include "zipsr_mlx_primitive.hpp"
 
+#include <cstring>
 #include <stdexcept>
 
 #include "mlx/allocator.h"
@@ -13,6 +14,14 @@
 namespace zipsr_mlx {
 
 namespace {
+
+inline bool float_bits_eq(float a, float b) {
+  uint32_t ua = 0u;
+  uint32_t ub = 0u;
+  std::memcpy(&ua, &a, sizeof(ua));
+  std::memcpy(&ub, &b, sizeof(ub));
+  return ua == ub;
+}
 
 inline void donate_or_copy(
     const mlx::core::array& in_arr,
@@ -37,7 +46,7 @@ void ZipSRInplaceStepPrimitive::eval_cpu(
   (void)outputs;
   throw std::runtime_error(
       "ZipSRInplaceStepPrimitive::eval_cpu is intentionally unimplemented; "
-      "use oracle_cpu_ref.py on CPU or run eval_gpu on Apple Metal.");
+      "use zipsr_mlx.core.oracle on CPU or run eval_gpu on Apple Metal.");
 }
 
 void ZipSRInplaceStepPrimitive::eval_gpu(
@@ -85,6 +94,7 @@ void ZipSRInplaceStepPrimitive::eval_gpu(
   enc.set_output_array(outputs[3], 9);
   enc.set_output_array(outputs[4], 10);
 
+  // Exact 30-buffer ABI matching zipsr_metal.metal:314-345 (buffers 11..29).
   enc.set_bytes(numel, 11);
   enc.set_bytes(hp_.lr, 12);
   enc.set_bytes(hp_.beta1, 13);
@@ -93,14 +103,17 @@ void ZipSRInplaceStepPrimitive::eval_gpu(
   enc.set_bytes(hp_.weight_decay, 16);
   enc.set_bytes(hp_.inv_bc1, 17);
   enc.set_bytes(hp_.inv_sqrt_bc2, 18);
-  enc.set_bytes(hp_.seed_lo, 19);
-  enc.set_bytes(hp_.seed_hi, 20);
-  enc.set_bytes(hp_.step_lo, 21);
-  enc.set_bytes(hp_.step_hi, 22);
-  enc.set_bytes(hp_.is_first, 23);
-  enc.set_bytes(hp_.use_cautious, 24);
-  enc.set_bytes(hp_.m_nf4_sr, 25);
-  enc.set_bytes(hp_.n_rounds, 26);
+  enc.set_bytes(hp_.one_m_beta1, 19);
+  enc.set_bytes(hp_.one_m_beta2, 20);
+  enc.set_bytes(hp_.lr_wd_host, 21);
+  enc.set_bytes(hp_.seed_lo, 22);
+  enc.set_bytes(hp_.seed_hi, 23);
+  enc.set_bytes(hp_.step_lo, 24);
+  enc.set_bytes(hp_.step_hi, 25);
+  enc.set_bytes(hp_.is_first, 26);
+  enc.set_bytes(hp_.use_cautious, 27);
+  enc.set_bytes(hp_.m_nf4_sr, 28);
+  enc.set_bytes(hp_.n_rounds, 29);
 
   const size_t n_blocks = static_cast<size_t>(numel / 128u);
   enc.dispatch_threadgroups(MTL::Size(n_blocks, 1, 1), MTL::Size(128, 1, 1));
@@ -112,7 +125,17 @@ bool ZipSRInplaceStepPrimitive::is_equivalent(
   if (o == nullptr) {
     return false;
   }
-  return hp_.is_first == o->hp_.is_first &&
+  return float_bits_eq(hp_.lr, o->hp_.lr) &&
+         float_bits_eq(hp_.beta1, o->hp_.beta1) &&
+         float_bits_eq(hp_.beta2, o->hp_.beta2) &&
+         float_bits_eq(hp_.eps, o->hp_.eps) &&
+         float_bits_eq(hp_.weight_decay, o->hp_.weight_decay) &&
+         float_bits_eq(hp_.inv_bc1, o->hp_.inv_bc1) &&
+         float_bits_eq(hp_.inv_sqrt_bc2, o->hp_.inv_sqrt_bc2) &&
+         float_bits_eq(hp_.one_m_beta1, o->hp_.one_m_beta1) &&
+         float_bits_eq(hp_.one_m_beta2, o->hp_.one_m_beta2) &&
+         float_bits_eq(hp_.lr_wd_host, o->hp_.lr_wd_host) &&
+         hp_.is_first == o->hp_.is_first &&
          hp_.use_cautious == o->hp_.use_cautious &&
          hp_.m_nf4_sr == o->hp_.m_nf4_sr &&
          hp_.n_rounds == o->hp_.n_rounds &&

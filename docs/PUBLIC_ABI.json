@@ -75,6 +75,12 @@
           "has_default": false,
           "kind": "POSITIONAL_OR_KEYWORD",
           "name": "decay_host"
+        },
+        {
+          "default_canonical": "0.0",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "lr_wd_host"
         }
       ]
     },

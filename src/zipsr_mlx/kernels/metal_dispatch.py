@@ -3,14 +3,14 @@
 
 from __future__ import annotations
 
+import importlib.resources
 import importlib.util
 import inspect
-from pathlib import Path
+import re
 from typing import Any
 
 from ..core.policy import StepScalars, ZipSRConfig
 
-_METAL_PATH = Path(__file__).resolve().parent / "zipsr_metal.metal"
 _KERNEL_CACHE: dict[str, Any] = {}
 
 
@@ -20,7 +20,9 @@ def metal_kernels_available() -> bool:
         return False
     import mlx.core as mx
 
-    return bool(getattr(mx.metal, "is_available", lambda: False)())
+    metal_mod = getattr(mx, "metal", None)
+    is_avail = getattr(metal_mod, "is_available", None)
+    return bool(is_avail()) if callable(is_avail) else False
 
 
 def _import_mlx() -> Any:
@@ -29,32 +31,58 @@ def _import_mlx() -> Any:
     return mx
 
 
+def _read_metal_source() -> str:
+    return (
+        importlib.resources.files("zipsr_mlx.kernels")
+        .joinpath("zipsr_metal.metal")
+        .read_text(encoding="utf-8")
+    )
+
+
+def _strip_line_comments(src: str) -> str:
+    return "\n".join(re.sub(r"//.*$", "", ln) for ln in src.splitlines())
+
+
 def _extract_body(src: str, fn_name: str) -> str:
-    idx = src.find(f"kernel void {fn_name}(")
-    if idx < 0:
-        raise ValueError(f"Kernel {fn_name!r} not found in {_METAL_PATH}")
-    start = src.find(") {", idx)
+    clean = _strip_line_comments(src)
+    match = re.search(rf"kernel\s+void\s+{re.escape(fn_name)}\s*\(", clean)
+    if match is None:
+        raise ValueError(f"Kernel {fn_name!r} not found in zipsr_metal.metal")
+    start = clean.find(") {", match.start())
     if start < 0:
         raise ValueError(f"Malformed kernel signature for {fn_name!r}")
     i = start + 3
     depth = 1
-    while i < len(src) and depth > 0:
-        depth += 1 if src[i] == "{" else (-1 if src[i] == "}" else 0)
+    while i < len(clean) and depth > 0:
+        ch = clean[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
         i += 1
-    return src[start + 3 : i - 1]
+    if depth != 0:
+        raise ValueError(f"Unbalanced braces in kernel {fn_name!r}")
+    body = clean[start + 3 : i - 1].strip()
+    if not body:
+        raise ValueError(f"Extracted empty body for kernel {fn_name!r}")
+    return body + "\n"
 
 
 def _load_metal_parts() -> tuple[str, str]:
-    raw = _METAL_PATH.read_text(encoding="utf-8")
-    return raw.split("// Kernel 1:", 1)[0], raw
+    raw = _read_metal_source()
+    marker = "kernel void "
+    idx = raw.find(marker)
+    if idx < 0:
+        raise ValueError("No kernel definition found in zipsr_metal.metal")
+    return raw[:idx], raw
 
 
-def _supports_math_mode(mx: Any) -> bool:
+def _supports_compile_options(mx: Any) -> bool:
     fn = mx.fast.metal_kernel
     try:
-        return "math_mode" in inspect.signature(fn).parameters
+        return "compile_options" in inspect.signature(fn).parameters
     except (TypeError, ValueError):
-        return "math_mode" in (getattr(fn, "__doc__", None) or "")
+        return "compile_options" in (getattr(fn, "__doc__", None) or "")
 
 
 def _compile_cached(
@@ -75,23 +103,25 @@ def _compile_cached(
         "source": source,
         "ensure_row_contiguous": True,
     }
-    if _supports_math_mode(mx):
-        kwargs["math_mode"] = "precise"
-    compiled = mx.fast.metal_kernel(**kwargs)
+    if _supports_compile_options(mx):
+        try:
+            compiled = mx.fast.metal_kernel(**kwargs, compile_options={"math_mode": "safe"})
+        except (TypeError, ValueError):
+            compiled = mx.fast.metal_kernel(**kwargs)
+    else:
+        compiled = mx.fast.metal_kernel(**kwargs)
     _KERNEL_CACHE[cache_key] = compiled
     return compiled
 
 
 def get_philox_kernel() -> Any:
     """Compile and cache Philox-4x32 test kernel."""
-    _, raw = _load_metal_parts()
     body = (
         "uint tid = thread_position_in_grid.x; uint n = dims[0];\n"
         "if (tid >= n) return;\n"
         "uint4 r = philox4x32_7(up[0], up[1], offs_lo[tid], offs_hi[tid], up[2], up[3], up[4]);\n"
         "o0[tid] = r.x; o1[tid] = r.y; o2[tid] = r.z; o3[tid] = r.w;\n"
     )
-    _ = raw
     return _compile_cached(
         "zipsr_philox4x32_v1",
         ["offs_lo", "offs_hi", "dims", "up"],
@@ -115,21 +145,6 @@ def get_bf16_sr_kernel() -> Any:
     )
 
 
-def _muon_kernel_body(raw: str) -> str:
-    body = _extract_body(raw, "zipsr_muon_int8_ue8m0_kernel")
-    replacements = (
-        ("float one_m_beta = 1.0f - beta;", ""),
-        ("int(m_scale_e8m0[s_idx])", "int(ms_in[s_idx])"),
-        ("int(m_q[idx])", "int(mq_in[idx])"),
-        ("m_scale_e8m0[s_idx] =", "ms_out[s_idx] ="),
-        ("m_q[idx] =", "mq_out[idx] ="),
-        ("out_bf16[idx] =", "upd_bf16_out[idx] ="),
-    )
-    for old, new in replacements:
-        body = body.replace(old, new)
-    return body
-
-
 def get_muon_kernel() -> Any:
     """Compile and cache FTZ-safe INT8-RTN + UE8M0 Muon momentum Metal kernel."""
     _, raw = _load_metal_parts()
@@ -138,10 +153,11 @@ def get_muon_kernel() -> Any:
         "float beta = fparams[0], one_m_beta = fparams[1];\n"
         "uint is_first = uparams[0], nesterov = uparams[1];\n"
         "uint2 tgid = uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y);\n"
-        "uint tid = thread_index_in_threadgroup;\n" + _muon_kernel_body(raw)
+        "uint tid = thread_index_in_threadgroup;\n"
+        + _extract_body(raw, "zipsr_muon_int8_ue8m0_kernel")
     )
     return _compile_cached(
-        "zipsr_muon_int8_ue8m0_v2",
+        "zipsr_muon_int8_ue8m0_v3",
         ["g_in", "mq_in", "ms_in", "dims", "fparams", "uparams"],
         ["mq_out", "ms_out", "upd_bf16_out"],
         body,
@@ -155,18 +171,27 @@ def get_adamw_kernel() -> Any:
         "uint numel = dims[0];\n"
         "float lr = fparams[0], beta1 = fparams[1], beta2 = fparams[2], eps = fparams[3];\n"
         "float weight_decay = fparams[4], inv_bc1 = fparams[5], inv_sqrt_bc2 = fparams[6];\n"
-        "float one_m_beta1 = fparams[7], one_m_beta2 = fparams[8], decay_host = fparams[9];\n"
+        "float one_m_beta1 = fparams[7], one_m_beta2 = fparams[8], lr_wd_host = fparams[9];\n"
         "uint seed_lo = uparams[0], seed_hi = uparams[1], step_lo = uparams[2], step_hi = uparams[3];\n"
         "uint is_first = uparams[4], use_cautious = uparams[5], m_nf4_sr = uparams[6], n_rounds = uparams[7];\n"
         "uint blk_id = threadgroup_position_in_grid.x; uint tid = thread_index_in_threadgroup;\n"
         + _extract_body(raw, "zipsr_adamw_nf4_dyn4_step_kernel")
     )
     return _compile_cached(
-        "zipsr_adamw_nf4_dyn4_v2",
+        "zipsr_adamw_nf4_dyn4_v3",
         ["p_in", "g_in", "mq_in", "ms_in", "vq_in", "vs_in", "dims", "fparams", "uparams"],
         ["p_out", "mq_out", "ms_out", "vq_out", "vs_out"],
         body,
     )
+
+
+def _validate_adamw_inputs(p_u16: Any, q_state: tuple[Any, ...], numel: int, mx: Any) -> None:
+    if numel <= 0 or (numel % 128) != 0:
+        raise ValueError(f"launch_adamw_block128 requires positive numel % 128 == 0, got {numel}")
+    if len(q_state) != 4:
+        raise ValueError(f"q_state must be a 4-tuple, got length {len(q_state)}")
+    if getattr(p_u16, "dtype", None) != mx.uint16:
+        raise TypeError(f"p_u16 must have dtype mx.uint16, got {getattr(p_u16, 'dtype', None)}")
 
 
 def launch_adamw_block128(
@@ -183,6 +208,7 @@ def launch_adamw_block128(
 ) -> tuple[Any, Any, Any, Any, Any]:
     """Launch one block-128 ZipSR-AdamW step on Apple Silicon Metal."""
     mx = _import_mlx()
+    _validate_adamw_inputs(p_u16, q_state, numel, mx)
     nb = numel // 128
     mq_in, ms_in, vq_in, vs_in = q_state
     fparams = mx.array(scalars.as_fparams_list(), dtype=mx.float32)
@@ -202,7 +228,7 @@ def launch_adamw_block128(
     return get_adamw_kernel()(
         inputs=[
             p_u16,
-            g_f32,
+            g_f32.astype(mx.float32),
             mq_in,
             ms_in,
             vq_in,
@@ -228,14 +254,18 @@ def launch_muon_int8(
     nesterov: bool = True,
 ) -> tuple[Any, Any, Any]:
     """Launch one FTZ-safe INT8-RTN + UE8M0 Muon momentum prepare step on Metal."""
-    mx = _import_mlx()
+    if len(g_f32.shape) != 2:
+        raise ValueError(f"launch_muon_int8 expects 2D gradient, got shape {g_f32.shape}")
     rows, cols = int(g_f32.shape[0]), int(g_f32.shape[1])
+    if rows <= 0 or cols <= 0:
+        raise ValueError(f"launch_muon_int8 requires positive dimensions, got ({rows}, {cols})")
+    mx = _import_mlx()
     n_blk = (cols + 127) // 128
     dims = mx.array([rows, cols, n_blk], dtype=mx.uint32)
-    fparams = mx.array([beta, 1.0 - beta], dtype=mx.float32)
+    fparams = mx.array([float(beta), 1.0 - float(beta)], dtype=mx.float32)
     uparams = mx.array([1 if is_first else 0, 1 if nesterov else 0], dtype=mx.uint32)
     return get_muon_kernel()(
-        inputs=[g_f32, mq_in, ms_in, dims, fparams, uparams],
+        inputs=[g_f32.astype(mx.float32), mq_in, ms_in, dims, fparams, uparams],
         output_shapes=[(rows, cols), (rows, n_blk), (rows, cols)],
         output_dtypes=[mx.int8, mx.uint8, mx.uint16],
         grid=(n_blk * 128, rows, 1),

@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 360" width="880" height="360">
+  <style>
+    text { font-variant-numeric: tabular-nums; }
+    .sans { font-family: 'Inter', 'Noto Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+    .mono { font-family: 'JetBrains Mono', 'Noto Sans Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, monospace; }
+  </style>
+  <rect x="2" y="2" width="876" height="356" rx="10" fill="#F5F5F3" stroke="#C5C2BA" stroke-width="1.5"/>
+  <rect x="2" y="2" width="876" height="44" rx="10" fill="#E7E6E3"/>
+  <rect x="2" y="36" width="876" height="10" fill="#E7E6E3"/>
+  <line x1="2" y1="46" x2="878" y2="46" stroke="#C5C2BA" stroke-width="1"/>
+
+  <text class="mono" x="24" y="28" font-size="12" font-weight="700" fill="#181A1F">[ A2O LABS · ZIPSR-MLX v0.1.0 ]  M4 16GB MEASURED (2026-12-26)</text>
+  <text class="mono" x="856" y="28" text-anchor="end" font-size="11.5" font-weight="700" fill="#047857">[ 0 PYTORCH · PURE METAL · &lt;1,500 LOC ]</text>
+
+  <!-- Left Panel: 16 GB Unified Memory Horizontal Red Line -->
+  <text class="mono" x="32" y="74" font-size="12" font-weight="700" fill="#181A1F">1. 1.5B FULL-PARAM PEAK MEMORY vs 16GB CEILING</text>
+  <line x1="32" y1="252" x2="412" y2="252" stroke="#8C8A82" stroke-width="1.4"/>
+  <rect x="86" y="113.4" width="84" height="138.6" rx="3" fill="#FEE2E2" stroke="#DC2626" stroke-width="1.5"/>
+  <rect x="248" y="190.2" width="84" height="61.8" rx="3" fill="#D1FAE5" stroke="#059669" stroke-width="1.5"/>
+
+  <line x1="32" y1="152.8" x2="412" y2="152.8" stroke="#DC2626" stroke-width="2" stroke-dasharray="6 4"/>
+  <rect x="252" y="132" width="158" height="18" rx="2" fill="#DC2626"/>
+  <text class="mono" x="331" y="141" text-anchor="middle" dominant-baseline="central" font-size="10" font-weight="700" fill="#FFFFFF">16.0 GB UNIFIED LIMIT</text>
+
+  <text class="mono" x="128" y="102" text-anchor="middle" font-size="12" font-weight="700" fill="#B91C1C">22.35 GB [OOM]</text>
+  <text class="mono" x="290" y="172" text-anchor="middle" font-size="12" font-weight="700" fill="#047857">9.96 GB PASS</text>
+  <text class="mono" x="290" y="185" text-anchor="middle" font-size="10" font-weight="600" fill="#065F46">[1.009x ACTIVE · 420.6ms]</text>
+
+  <text class="sans" x="128" y="272" text-anchor="middle" font-size="12.5" font-weight="600" fill="#3E4149">FP32 AdamW (1.5B)</text>
+  <text class="sans" x="290" y="272" text-anchor="middle" font-size="12.5" font-weight="700" fill="#181A1F">ZipSR-MLX (1.5B)</text>
+
+  <!-- Center Blueprint Divider -->
+  <line x1="440" y1="62" x2="440" y2="280" stroke="#B8B5AC" stroke-width="1.2" stroke-dasharray="4 4"/>
+
+  <!-- Right Panel: 500M Swap Cliff 74.6x Collapse -->
+  <text class="mono" x="468" y="74" font-size="12" font-weight="700" fill="#181A1F">2. 500M STEP LATENCY: AVOIDING THE SWAP CLIFF</text>
+  <line x1="468" y1="252" x2="848" y2="252" stroke="#8C8A82" stroke-width="1.4"/>
+  <rect x="522" y="112" width="84" height="140" rx="3" fill="#FEE2E2" stroke="#DC2626" stroke-width="1.5"/>
+  <rect x="692" y="248.5" width="84" height="3.5" rx="1.5" fill="#059669"/>
+
+  <text class="mono" x="564" y="95" text-anchor="middle" font-size="12" font-weight="700" fill="#B91C1C">10,847.2 ms</text>
+  <text class="mono" x="564" y="108" text-anchor="middle" font-size="10" fill="#991B1B">(14.26 GB · macOS Swap)</text>
+
+  <rect x="668" y="176" width="132" height="24" rx="4" fill="#059669"/>
+  <text class="mono" x="734" y="188" text-anchor="middle" dominant-baseline="central" font-size="11.5" font-weight="700" fill="#FFFFFF">[ 74.6x FASTER ]</text>
+  <text class="mono" x="734" y="218" text-anchor="middle" font-size="12" font-weight="700" fill="#047857">145.4 ms</text>
+  <text class="mono" x="734" y="234" text-anchor="middle" font-size="10" font-weight="600" fill="#065F46">(3.33 GB · 4.28x lower)</text>
+
+  <text class="sans" x="564" y="272" text-anchor="middle" font-size="12.5" font-weight="600" fill="#3E4149">FP32 AdamW (500M)</text>
+  <text class="sans" x="734" y="272" text-anchor="middle" font-size="12.5" font-weight="700" fill="#181A1F">ZipSR-MLX (500M)</text>
+
+  <!-- Bottom Archival Telemetry Footer -->
+  <rect x="24" y="290" width="832" height="54" rx="6" fill="#E7E6E3" stroke="#C5C2BA" stroke-width="1" stroke-dasharray="3 2"/>
+  <text class="mono" x="36" y="311" font-size="10.5" font-weight="600" fill="#181A1F">
+    124M: 167.8-&gt;43.0ms (3.90x), 3.90-&gt;0.84GB (4.65x)  |  4/4 SHA-256 EXACT: Philox-4x32-7 · BF16-SR · Muon · NF4/Dyn4
+  </text>
+  <text class="mono" x="36" y="331" font-size="10.5" fill="#575A62">
+    [PROJECTED / OPEN FOR PR]  64GB M4 Pro -&gt; 7B  ·  128GB M4 Max -&gt; 14B  ·  256GB -&gt; 32B  ·  512GB M3 Ultra -&gt; 70B
+  </text>
+</svg>

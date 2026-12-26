@@ -14,28 +14,39 @@ from typing import Any
 
 import numpy as np
 
+from .. import __version__
 from ..core.oracle import check_metal_source, step_adamw_cpu_ref
 from ..core.policy import ZipSRConfig
 
 _METAL_FILE = Path(__file__).resolve().parents[1] / "kernels" / "zipsr_metal.metal"
+# Standard transformer block (q/k/v/o + SwiGLU gate/up/down); all dims divisible by 128.
 _SCALE_PRESETS: dict[str, tuple[int, int, int]] = {
-    "124m": (12, 768, 3072),
-    "500m": (24, 1024, 4096),
-    "1.5b": (28, 1536, 8960),
-    "7b": (28, 3584, 18944),
-    "14b": (48, 5120, 13824),
-    "32b": (64, 5120, 27648),
+    "124m": (15, 768, 2560),  # 123.9M params
+    "500m": (30, 1024, 4096),  # 503.3M params
+    "1.5b": (28, 1536, 8960),  # 1420.3M params
+    "7b": (28, 3584, 18944),  # 7141.9M params
+    "14b": (44, 5120, 13824),  # 13956.5M params
+    "32b": (60, 5120, 27648),  # 31771.9M params
 }
 
 
 def _machine_info() -> dict[str, Any]:
-    info: dict[str, Any] = {
+    mlx_ver: str | None = None
+    try:
+        import mlx.core as mx
+
+        mlx_ver = getattr(mx, "__version__", None)
+    except ImportError:
+        mlx_ver = None
+    return {
         "platform": platform.platform(),
         "machine": platform.machine(),
+        "python_version": platform.python_version(),
+        "zipsr_mlx_version": __version__,
+        "mlx_version": mlx_ver,
         "chip": _sysctl_str("machdep.cpu.brand_string"),
         "ram_gb": _sysctl_ram_gb(),
     }
-    return info
 
 
 def _sysctl_str(key: str) -> str:
@@ -77,7 +88,9 @@ def _run_cpu_selftest() -> dict[str, Any]:
 
 
 def _clear_mlx_cache(mx: Any) -> None:
-    fn = getattr(mx, "clear_cache", None) or getattr(mx.metal, "clear_cache", None)
+    fn = getattr(mx, "clear_cache", None) or getattr(
+        getattr(mx, "metal", None), "clear_cache", None
+    )
     if callable(fn):
         fn()
 
@@ -101,11 +114,22 @@ def _timed_step_ms(opt: Any, model: Any, grads: Any) -> float:
 
 def _preset_shapes(scale: str) -> list[tuple[str, tuple[int, int]]]:
     nl, h, ffn = _SCALE_PRESETS[scale]
-    return [
-        (f"l{i}_p{j}", sh)
-        for i in range(nl)
-        for j, sh in enumerate(((h, ffn), (ffn, h), (h, h), (h, h)))
-    ]
+    block_shapes = (
+        ("q", (h, h)),
+        ("k", (h, h)),
+        ("v", (h, h)),
+        ("o", (h, h)),
+        ("gate", (h, ffn)),
+        ("up", (h, ffn)),
+        ("down", (ffn, h)),
+    )
+    return [(f"l{i}_{tag}", sh) for i in range(nl) for tag, sh in block_shapes]
+
+
+def _estimate_scale_gb(scale: str) -> float:
+    total_params = sum(r * c for _, (r, c) in _preset_shapes(scale))
+    # 3.0625 B/p persistent + 2.0 B/p BF16 gradient buffer
+    return total_params * 5.0625 / (1024.0**3)
 
 
 def _build_synth_pair(scale: str, mx: Any, nn: Any) -> tuple[Any, dict[str, Any]]:
@@ -118,7 +142,14 @@ def _build_synth_pair(scale: str, mx: Any, nn: Any) -> tuple[Any, dict[str, Any]
     return model, grads
 
 
-def _bench_synthetic_scale(scale: str) -> dict[str, Any]:
+def _ram_warning(scale: str, ram_gb: float | None) -> str | None:
+    est_gb = _estimate_scale_gb(scale)
+    if ram_gb is not None and est_gb > ram_gb * 0.9:
+        return f"Estimated {est_gb:.1f} GB exceeds RAM ({ram_gb:.1f} GB); swap thrashing likely."
+    return None
+
+
+def _bench_synthetic_scale(scale: str, ram_gb: float | None) -> dict[str, Any]:
     import mlx.core as mx
     import mlx.nn as nn
 
@@ -127,21 +158,34 @@ def _bench_synthetic_scale(scale: str) -> dict[str, Any]:
     _clear_mlx_cache(mx)
     model, grads = _build_synth_pair(scale, mx, nn)
     opt = ZipSRAdamW(learning_rate=1e-4)
+    # Warm up Metal JIT compilation and state allocation before measuring steady-state peak.
+    opt.step_model(model, grads)
     _reset_mlx_peak(mx)
-    times_ms = [_timed_step_ms(opt, model, grads) for _ in range(3)]
+    times_ms = [_timed_step_ms(opt, model, grads) for _ in range(5)]
     active, peak = _mlx_mem_gb(mx, "active"), _mlx_mem_gb(mx, "peak")
-    params_m = round(opt.zipsr_params / 1e6, 1)
-    del model, grads, opt
-    gc.collect()
-    _clear_mlx_cache(mx)
-    return {
+    row: dict[str, Any] = {
         "scale": scale,
-        "params_m": params_m,
+        "params_m": round(opt.zipsr_params / 1e6, 1),
         "active_gb": round(active, 3),
         "peak_gb": round(peak, 3),
         "peak_over_active": round(peak / max(active, 1e-6), 3),
         "median_step_ms": round(float(np.median(times_ms)), 2),
     }
+    del model, grads, opt
+    gc.collect()
+    _clear_mlx_cache(mx)
+    if (warning := _ram_warning(scale, ram_gb)) is not None:
+        row["warning"] = warning
+    return row
+
+
+def _parse_scales(raw: str) -> list[str]:
+    items = [s.strip().lower() for s in raw.split(",") if s.strip()]
+    bad = [s for s in items if s not in _SCALE_PRESETS]
+    if bad:
+        valid = ", ".join(_SCALE_PRESETS)
+        raise SystemExit(f"Invalid scale(s): {bad}. Valid presets: {valid}")
+    return items
 
 
 def _emit_leaderboard_row(row: dict[str, Any], info: dict[str, Any]) -> str:
@@ -167,9 +211,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cpu_selftest or not args.scales:
         payload["cpu_selftest"] = _run_cpu_selftest()
     if args.scales:
-        rows = [
-            _bench_synthetic_scale(s.strip().lower()) for s in args.scales.split(",") if s.strip()
-        ]
+        scales = _parse_scales(args.scales)
+        rows = [_bench_synthetic_scale(s, payload["machine"]["ram_gb"]) for s in scales]
         payload["scales"] = rows
         if args.emit_leaderboard_row:
             payload["leaderboard_markdown"] = [

@@ -7,7 +7,10 @@ body:
     attributes:
       value: |
         Thank you for benchmarking **ZipSR-MLX** on Apple Silicon!
-        Run: `zipsr-mlx-bench --scales 124m,500m,1.5b,7b --emit-leaderboard-row`
+        Run: `zipsr-mlx-bench --cpu-selftest --scales 124m,500m,1.5b --emit-leaderboard-row`
+        (Add `7b`, `14b`, or `32b` if your Mac has >= 32 GB / 64 GB / 128 GB unified memory.)
+
+        **Privacy note:** `zipsr-mlx-bench` records only OS platform, CPU model, RAM total, and Python/MLX versions — no hostnames, usernames, or paths. Please strip any local terminal prompt or home path before pasting extra logs.
   - type: input
     id: chip
     attributes:
@@ -19,7 +22,7 @@ body:
     id: env
     attributes:
       label: macOS / Python / MLX versions
-      placeholder: "e.g., macOS 15.3 / Python 3.12 / MLX 0.30"
+      placeholder: "e.g., macOS 15.3 / Python 3.12 / MLX 0.33"
     validations:
       required: true
   - type: textarea

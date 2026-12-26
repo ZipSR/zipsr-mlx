@@ -1,4 +1,4 @@
-// Copyright 2026 ZipSR-AdamW Authors (Apache-2.0).
+// Copyright 2026 A2O Labs (Apache-2.0).
 // nanobind Python bindings for ZipSRInplaceStepPrimitive.
 
 #include <nanobind/nanobind.h>
@@ -26,6 +26,9 @@ NB_MODULE(zipsr_mlx_ext, m) {
          float weight_decay,
          float inv_bc1,
          float inv_sqrt_bc2,
+         float one_m_beta1,
+         float one_m_beta2,
+         float lr_wd_host,
          uint32_t seed_lo,
          uint32_t seed_hi,
          uint32_t step_lo,
@@ -42,6 +45,9 @@ NB_MODULE(zipsr_mlx_ext, m) {
         hp.weight_decay = weight_decay;
         hp.inv_bc1 = inv_bc1;
         hp.inv_sqrt_bc2 = inv_sqrt_bc2;
+        hp.one_m_beta1 = one_m_beta1;
+        hp.one_m_beta2 = one_m_beta2;
+        hp.lr_wd_host = lr_wd_host;
         hp.seed_lo = seed_lo;
         hp.seed_hi = seed_hi;
         hp.step_lo = step_lo;
@@ -66,6 +72,9 @@ NB_MODULE(zipsr_mlx_ext, m) {
       nb::arg("weight_decay") = 0.0f,
       nb::arg("inv_bc1") = 1.0f,
       nb::arg("inv_sqrt_bc2") = 1.0f,
+      nb::arg("one_m_beta1") = 0.1f,
+      nb::arg("one_m_beta2") = 0.001f,
+      nb::arg("lr_wd_host") = 0.0f,
       nb::arg("seed_lo") = 0u,
       nb::arg("seed_hi") = 0u,
       nb::arg("step_lo") = 1u,

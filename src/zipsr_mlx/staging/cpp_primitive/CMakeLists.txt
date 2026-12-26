@@ -20,7 +20,7 @@ target_link_libraries(zipsr_mlx_ext PRIVATE mlx)
 
 # Compile Metal 3.1 shader library alongside the Python extension on macOS.
 if(APPLE)
-  set(METAL_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../kernels/zipsr_metal.metal")
+  set(METAL_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../../kernels/zipsr_metal.metal")
   set(METAL_AIR "${CMAKE_CURRENT_BINARY_DIR}/zipsr_metal.air")
   set(METAL_LIB "${CMAKE_CURRENT_BINARY_DIR}/zipsr_metal.metallib")
   add_custom_command(
