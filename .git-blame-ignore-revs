@@ -1,0 +1,5 @@
+# Commits ignored by `git blame` (configure locally via:
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+# GitHub automatically honors this file once committed on `main`).
+#
+# Append full 40-character commit SHAs for purely mechanical formatting sweeps below.

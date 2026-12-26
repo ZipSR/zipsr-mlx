@@ -1,0 +1,107 @@
+name: CI (Package)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  merge_group:
+
+permissions: {}
+
+concurrency:
+  group: "ci-pkg-${{ github.ref == 'refs/heads/main' && github.run_number || github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  package-smoke:
+    name: package-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Build wheel and sdist
+        run: uv build --wheel --sdist --out-dir dist/
+
+      - name: Validate distributions with twine check --strict and wheel hygiene
+        run: |
+          set -euo pipefail
+          uv venv "${RUNNER_TEMP}/venv-twine"
+          uv pip install --python "${RUNNER_TEMP}/venv-twine/bin/python" "twine>=6.0"
+          "${RUNNER_TEMP}/venv-twine/bin/twine" check --strict dist/*
+          "${RUNNER_TEMP}/venv-twine/bin/python" - <<'PY'
+          import glob
+          import zipfile
+
+          whls = glob.glob("dist/zipsr_mlx-*.whl")
+          assert len(whls) == 1, whls
+          with zipfile.ZipFile(whls[0]) as zf:
+              names = zf.namelist()
+          assert any(n.endswith("kernels/zipsr_metal.metal") for n in names), names
+          assert any(n.endswith("py.typed") for n in names), names
+          forbidden = [
+              n
+              for n in names
+              if "staging/" in n
+              or n.endswith((".cpp", ".hpp", "setup.py", "CMakeLists.txt"))
+          ]
+          assert not forbidden, f"Forbidden files in wheel: {forbidden}"
+          print("WHEEL_HYGIENE_OK", len(names))
+          PY
+
+      - name: Clean-venv -I -B smoke install for wheel and sdist (zero mlx/torch)
+        run: |
+          set -euo pipefail
+          WHL="$(cd dist && ls zipsr_mlx-*.whl)"
+          SDIST="$(cd dist && ls zipsr_mlx-*.tar.gz)"
+          WHL_PATH="${PWD}/dist/${WHL}"
+          SDIST_PATH="${PWD}/dist/${SDIST}"
+          ABI_PATH="${PWD}/docs/PUBLIC_ABI.json"
+
+          for LABEL in whl sdist; do
+            ART="${WHL_PATH}"
+            if [ "${LABEL}" = "sdist" ]; then
+              ART="${SDIST_PATH}"
+            fi
+            VENV="${RUNNER_TEMP}/clean-venv-${LABEL}"
+            uv venv "${VENV}"
+            uv pip install --python "${VENV}/bin/python" "${ART}"
+
+            (
+              cd "${RUNNER_TEMP}"
+              ABI_JSON="${ABI_PATH}" "${VENV}/bin/python" -I -B - <<'PY'
+          import importlib.resources as ir
+          import json
+          import os
+          import sys
+
+          import zipsr_mlx
+
+          assert zipsr_mlx.__version__ == "0.1.0", zipsr_mlx.__version__
+          assert "mlx" not in sys.modules, "Unexpected mlx import"
+          assert "torch" not in sys.modules, "Unexpected torch import"
+          assert ir.files("zipsr_mlx").joinpath("py.typed").is_file()
+          assert ir.files("zipsr_mlx.kernels").joinpath("zipsr_metal.metal").is_file()
+          abi = json.loads(open(os.environ["ABI_JSON"], encoding="utf-8").read())
+          assert sorted(zipsr_mlx.__all__) == abi["top_level_all"], zipsr_mlx.__all__
+          for sym in abi["top_level_all"]:
+              assert hasattr(zipsr_mlx, sym), sym
+          assert zipsr_mlx.metal_kernels_available() is False
+          print("PACKAGE_SMOKE_OK", zipsr_mlx.__version__, len(zipsr_mlx.__all__))
+          PY
+              "${VENV}/bin/zipsr-mlx-bench" --cpu-selftest | "${VENV}/bin/python" -c 'import json, sys; d = json.load(sys.stdin); assert d["cpu_selftest"]["ok"] is True, d; print("CLI_SMOKE_OK")'
+            )
+          done

@@ -1,0 +1,36 @@
+cff-version: 1.2.0
+message: "If you use zipsr-mlx in research or engineering, please cite it as below."
+title: "zipsr-mlx: Masterless BF16 + 4-bit Stochastic-Rounded AdamW and INT8-UE8M0 Muon for Apple Silicon MLX"
+version: "0.1.0"
+date-released: "2026-12-26"
+license: Apache-2.0
+repository-code: "https://github.com/a2o-labs/zipsr-mlx"
+url: "https://github.com/a2o-labs/zipsr-mlx"
+identifiers:
+  - type: other
+    value: "arXiv:2612.32866"
+authors:
+  - name: "ZipSR-MLX Authors (A2O Labs)"
+preferred-citation:
+  type: article
+  title: "ZipSRAdamW: Masterless 4-Bit AdamW via Emb32/LN32 Protection, Zero-Division Preconditioner-Space Stochastic Rounding, and Single-Pass Fused Triton Kernels"
+  authors:
+    - family-names: "Kyo"
+      given-names: "Lngel"
+  year: 2026
+  url: "https://arxiv.org/abs/2612.32866"
+  identifiers:
+    - type: other
+      value: "arXiv:2612.32866"
+keywords:
+  - mlx
+  - apple-silicon
+  - metal
+  - optimizer
+  - adamw
+  - muon
+  - 4-bit
+  - bfloat16
+  - stochastic-rounding
+  - low-precision
+  - fine-tuning

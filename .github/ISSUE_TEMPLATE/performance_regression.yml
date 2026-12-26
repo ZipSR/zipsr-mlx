@@ -1,0 +1,34 @@
+name: Performance Regression
+description: Report a Metal 3.1 step latency, peak/active unified-memory ratio, or swap-pressure regression.
+labels: ["perf-regression"]
+body:
+  - type: input
+    id: versions
+    attributes:
+      label: Good vs Regressed versions / SHAs
+      placeholder: "good=v0.1.0, bad=<sha>"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Apple Silicon chip, unified RAM, macOS, MLX, Python
+      placeholder: "Apple M4 16 GB / M4 Max 128 GB, macOS 15.3.2, mlx 0.29.3, python 3.11"
+    validations:
+      required: true
+  - type: textarea
+    id: metrics
+    attributes:
+      label: Before / after metrics (JSON or table)
+      description: Include `active_gb`, `peak_gb`, `peak_over_active`, and `median_step_ms` from `zipsr-mlx-bench`.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction command
+      render: shell
+      placeholder: "zipsr-mlx-bench --scales 124m,500m,1.5b --emit-leaderboard-row"
+    validations:
+      required: true

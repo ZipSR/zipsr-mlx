@@ -1,0 +1,55 @@
+name: Bug Report
+description: Report a numerical parity, Metal 3.1 shader, crash, or MLX compatibility bug in zipsr-mlx.
+labels: ["bug"]
+body:
+  - type: input
+    id: zipsr_version
+    attributes:
+      label: zipsr-mlx version
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: env_versions
+    attributes:
+      label: Environment (macOS / Apple Silicon / MLX / Python)
+      placeholder: "macOS 15.3.2, Apple M4 16 GB, mlx 0.29.3, python 3.11"
+    validations:
+      required: true
+  - type: dropdown
+    id: target
+    attributes:
+      label: Execution path
+      options:
+        - Metal 3.1 (Apple Silicon GPU)
+        - NumPy CPU Oracle / Contract Tests
+        - zipsr-mlx-bench CLI
+        - Staging C++ Primitive
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - ZipSRAdamW (block-128 NF4/Dyn4)
+        - Muon INT8-RTN + UE8M0 primitive kernel
+        - Emb32/LN32 FP32 island policy
+        - CLI / Packaging / CI
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproducer
+      render: python
+      placeholder: "Paste a minimal self-contained snippet reproducing the bug."
+    validations:
+      required: true
+  - type: textarea
+    id: traceback
+    attributes:
+      label: Error output / traceback
+      render: shell
+    validations:
+      required: true

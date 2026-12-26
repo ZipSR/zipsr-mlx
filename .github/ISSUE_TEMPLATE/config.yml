@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Advisory)
+    url: https://github.com/a2o-labs/zipsr-mlx/security/advisories/new
+    about: Please report security issues privately via GitHub Security Advisories (do not open a public issue).
+  - name: Apple Silicon Community Leaderboard (Discussion #1)
+    url: https://github.com/a2o-labs/zipsr-mlx/discussions/1
+    about: Share your 64–512 GB M3/M4 Pro/Max/Ultra zipsr-mlx-bench rows in the community leaderboard thread.
+  - name: Documentation & Benchmarks (README)
+    url: https://github.com/a2o-labs/zipsr-mlx#readme
+    about: Read installation guidance, verified M4 benchmark tables, and v0.1.0 vs v0.2 boundaries before filing a question.

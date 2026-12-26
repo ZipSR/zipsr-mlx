@@ -1,0 +1,55 @@
+"area:core":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/zipsr_mlx/core/**"
+          - "tests/cpu/core/**"
+
+"area:kernels":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/zipsr_mlx/kernels/**"
+          - "tests/metal/**"
+
+"area:optim":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/zipsr_mlx/optim/**"
+
+"area:cli-bench":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/zipsr_mlx/cli/**"
+
+"area:staging":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/zipsr_mlx/staging/**"
+
+"area:ci":
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/**"
+          - ".pre-commit-config.yaml"
+          - "scripts/check_github_actions_pins.py"
+          - "scripts/configure_github_rulesets.sh"
+          - "scripts/a2o_checkpatch.py"
+          - ".a2o-checkpatch.toml"
+
+"area:docs":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/**"
+          - "assets/**"
+          - "*.md"
+          - "llms.txt"
+          - "CITATION.cff"
+
+"area:security":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "SECURITY.md"
+          - "DCO"
+          - "CODEOWNERS"
+          - "AI_POLICY.md"
+          - "docs/PUBLIC_ABI.json"
+          - "tests/fixtures/**"

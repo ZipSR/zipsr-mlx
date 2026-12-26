@@ -1,0 +1,34 @@
+# ZipSR-MLX
+
+> Masterless BF16 + 4-bit stochastic-rounded AdamW (`NF4` first moment + preconditioner-space `Dyn4` second moment, block-128 scaling) and FTZ-safe INT8-RTN + UE8M0 Muon primitive Metal 3.1 kernels for Apple Silicon MLX (`>=0.29`, Python `>=3.9`). Apache-2.0 licensed; zero `torch` dependency (`numpy>=1.24`, plus `mlx>=0.29` gated strictly to `darwin`/`arm64`).
+
+## Links
+- GitHub Repository: https://github.com/a2o-labs/zipsr-mlx
+- Release `v0.1.0` (wheel + sdist): https://github.com/a2o-labs/zipsr-mlx/releases/tag/v0.1.0
+- Apple Silicon Community Leaderboard Discussion (`#1`): https://github.com/a2o-labs/zipsr-mlx/discussions/1
+- Companion CUDA/ROCm Triton Repo: https://github.com/a2o-labs/zipsr-adamw
+- Paper (`arXiv:2612.32866`): https://arxiv.org/abs/2612.32866
+- License: Apache-2.0
+
+## Install
+- Pre-PyPI `v0.1.0` Release wheel: `pip install https://github.com/a2o-labs/zipsr-mlx/releases/download/v0.1.0/zipsr_mlx-0.1.0-py3-none-any.whl`
+- Source checkout: `git clone https://github.com/a2o-labs/zipsr-mlx.git && cd zipsr-mlx && pip install .` (add `pip install ".[lm]"` for `mlx-lm`)
+- CPU oracle & contract verification (Linux/x86_64, zero `mlx`/`torch`): `pip install -e ".[dev]" && pytest tests/cpu/ -v`
+
+## Key Facts (Verified on Apple Mac mini M4, 16 GB, macOS 15.3.2, Python 3.9.6, MLX 0.29.3)
+- **Footprint vs per-step traffic**: `3.0625 B/p` persistent 2D trunk footprint (`2.0 B` BF16 weight + `0.5 B` NF4 `m` + `0.5 B` Dyn4 `v` + `0.0625 B` FP32 block-128 scales); `10.125 B/p` per-step kernel read/write traffic (`8.125 B/p` with BF16 gradients). Embeddings, norms, routers, non-2D, and unaligned tensors stay protected on an FP32 island.
+- **Live Metal 3.1 bit-exactness (`6/6` 0-bit SHA-256)**: `4/4` Metal test functions pass with `0` bit mismatches against `tests/fixtures/golden_vectors.json` (`philox4x32_7`, `bf16_sr_special`, `muon_int8_ue8m0_edges`, `adamw_block128_nf4_dyn4`, `muon_step1_3x200`, `muon_step2_3x200`), plus FTZ `1e-36`/`1e-37`, `NaN/Inf -> 255`, low-payload NaN (`0x7FC0`/`0xFFC0`), and sub-ULP `lr=2e-6, wd=0.01` checks.
+- **Production `zipsr-mlx-bench` CLI scaling (`r2`)**:
+  - `124m` (`123.9M`): `0.586 GB` active / `0.599 GB` peak (**`1.022x`**), `119.73 ms` median step
+  - `500m` (`503.3M`): `2.373 GB` active / `2.401 GB` peak (**`1.012x`**), `320.62 ms` median step
+  - `1.5b` (`1420.3M`): `6.700 GB` active / `6.791 GB` peak (**`1.014x`**), `628.16 ms` median step
+- **Stage-0 synthetic chunked `mx.eval` vs stock FP32 AdamW**: `124M` **`3.90x`** in-RAM speedup (`167.8 -> 43.037 ms`, `3.902 -> 0.84 GB` peak); `500M` **`74.6x`** swap-cliff avoidance speedup (`10847.246 -> 145.41 ms`); `1.5B` `9.957 GB` peak (`1.009x`) where FP32 AdamW (`~22.352 GB` est.) OOMs.
+- **Real `mlx-lm` `Qwen2.5-0.5B` leak-free fair 4-arm SFT (`r2`, 100 steps, `seq_len=128`, `0.000 GB` baseline, `0` NaN/Inf)**:
+  - vs `stock_adamw_fp32`: **`49.3%`** lower active (`2.800 vs 5.521 GB`), **`16.5%`** lower peak (`6.763 vs 8.096 GB`), **`1.19x–1.22x`** faster (`708.4–724.7 vs 862.6–863.1 ms/step`).
+  - Honest vs `stock_adamw_bf16_rtn` (`2.761 GB` active, `4.084 GB` peak, `504.3 ms/step`): `+65.6%` peak and `+40.5%–43.7%` step latency at `0.5B` due to the `27.6%` FP32 embedding island (`136.2M` params) and `290` per-leaf `mx.eval()` syncs.
+- **Real `mlx-lm` `Qwen2.5-1.5B` leak-free 20-step fit proof (`r2`, `seq_len=64`, `lr=2e-5`, `0` NaN/Inf)**:
+  - **`21.4%` (`1.842 GB`) lower steady-state active memory than `stock_adamw_bf16_rtn`** (`6.784 vs 8.626 GB`; `zipsr_mlx_cautious` lowest step-20 loss `1.9092` vs `2.4205`), while full-loop peak reaches `14.876 GB` (`7815.1–8328.8 ms/step` under 16 GB wired-memory pressure) vs `11.921 GB` (`1404.4 ms/step`) for `bf16_rtn`; stock FP32 AdamW (`~17.25–23.00 GB`) cannot fit on 16 GB.
+
+## Honest `v0.1.0` vs `v0.2` Boundaries
+- **Shipped in `v0.1.0`**: custom-loop `ZipSRAdamW.step_model()` (does not yet subclass `mlx.optimizers.Optimizer` and cannot be passed into `mlx_lm.tuner.trainer.train()`), primitive Muon Metal/CPU kernels (`launch_muon_int8` / `step_muon_int8_cpu_ref`), `zipsr-mlx-bench` CLI, locked `docs/PUBLIC_ABI.json`, `a2o_checkpatch.py --strict` `total=0`, wheel excluding `staging/`.
+- **Planned for `v0.2`**: native `mlx.optimizers.Optimizer` subclass, optimizer `state_dict()` / `load_state_dict()` checkpointing, compiled C++ MLX `Primitive` (`is_donatable()` + `copy_shared_buffer()`) zero-CoW donation path, full `ZipSRMuon` optimizer wrapper with Newton-Schulz orthogonalization, and `64–512 GB` Max/Ultra `7B–32B` community benchmarks.
