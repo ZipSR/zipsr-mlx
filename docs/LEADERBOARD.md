@@ -1,31 +1,32 @@
 # Apple Silicon Community Benchmark Leaderboard
 
-`zipsr-mlx` verifies masterless 4-bit AdamW scaling (**`3.0625 B/p`** persistent 2D trunk footprint; **`10.125 B/p`** per-step kernel traffic) across Apple Silicon unified-memory tiers.
+`zipsr-mlx` verifies masterless 4-bit AdamW scaling (**`3.0625 B/p`** persistent 2D trunk footprint; **`8.125 B/p`** per-step kernel traffic with native BF16 gradients) across Apple Silicon unified-memory tiers.
 Submissions from **64 GB, 128 GB, 192 GB, 256 GB, and 512 GB** Macs are welcome!
+
+> **IMPORTANT — Isolated 2D Trunk Micro-Benchmark vs End-to-End `mlx-lm` Full-Loop Training**:
+> `zipsr-mlx-bench` measures **isolated 2D transformer-trunk optimizer steps only** (no `233.5M`-param FP32 embedding island and no forward/backward activation graphs). End-to-end `mlx-lm` full-parameter training peaks and step latencies are higher than these micro-benchmark rows (for example, on `16 GB` M4 `Qwen2.5-1.5B` `seq_len=64`, `v0.1.3` full-loop reaches `10.262 GiB` peak / `1055–1094 ms/step` with `consume_grads=True` and `cache_limit=512 MiB`, vs `6.884 GiB` / `397.09 ms` in the isolated `1.5b` trunk sweep below). See [`README.md`](../README.md) Sections 2–3 for real end-to-end `mlx-lm` comparisons.
 
 ## How to Submit a Verified Row
 
-1. Install `zipsr-mlx` from a GitHub Release wheel or source checkout on macOS (Apple Silicon, MLX `>=0.29`, Python `>=3.9`):
+1. Install `zipsr-mlx` from PyPI, a GitHub Release wheel, or source checkout on macOS (Apple Silicon, MLX `>=0.29`, Python `>=3.9`):
 
    ```bash
-   git clone https://github.com/a2o-labs/zipsr-mlx.git
-   cd zipsr-mlx
-   pip install .
-   zipsr-mlx-bench --cpu-selftest --scales 124m,500m,1.5b --emit-leaderboard-row
+   pip install zipsr-mlx
+   zipsr-mlx-bench --cpu-selftest --scales 124m,500m,1.5b --cache-limit-mb 512 --emit-leaderboard-row
    # Add 7b, 14b, or 32b on >=32 GB / 64 GB / 128 GB unified-memory Macs
    ```
 
 2. Open a [Benchmark Submission issue](https://github.com/a2o-labs/zipsr-mlx/issues/new?template=benchmark_submission.yml) with the emitted Markdown row and JSON output.
 
-## Verified Baseline — `zipsr-mlx-bench` CLI (`v0.1.0`, `r2`)
+## Verified Baseline — `zipsr-mlx-bench` CLI (`v0.1.3`, `--cache-limit-mb 512`)
 
-Measured on an **Apple Mac mini M4 (16.0 GB)** (`macOS 15.3.2`, `Python 3.9.6`, `MLX 0.29.3`) with `zipsr-mlx-bench --cpu-selftest --scales 124m,500m,1.5b --emit-leaderboard-row` (standard transformer-block presets `q/k/v/o` + SwiGLU `gate/up/down`, per-leaf `model.update` + `groups.pop(0)` + `del param`):
+Measured on an **Apple Mac mini M4 (16.0 GiB)** (`macOS 15.3.2`, `Python 3.9.6`, `MLX 0.29.3`, `wired_limit` unmodified) with `zipsr-mlx-bench --cpu-selftest --scales 124m,500m,1.5b --cache-limit-mb 512 --emit-leaderboard-row` (isolated 2D transformer-block presets `q/k/v/o` + SwiGLU `gate/up/down`, `eval_chunk_size=8` with per-chunk `model.update`):
 
-| Hardware (RAM) | Scale | Params | Active | Peak | Peak / Active | Median Step |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `Apple M4` (16.0 GB) | `124m` | 123.9M | 0.586 GB | 0.599 GB | 1.022x | 119.73 ms |
-| `Apple M4` (16.0 GB) | `500m` | 503.3M | 2.373 GB | 2.401 GB | 1.012x | 320.62 ms |
-| `Apple M4` (16.0 GB) | `1.5b` | 1420.3M | 6.700 GB | 6.791 GB | 1.014x | 628.16 ms |
+| Hardware (RAM) | Scale | Params | Active (GiB) | Peak (GiB) | Cache (GiB) | Peak / Active | Median Step (`v0.1.3`) | `v0.1.2` Step | `v0.1.0` Step |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Apple M4` (16.0 GB) | `124m` | 123.9M | 0.586 | 0.615 | 0.308 | 1.050x | **106.94 ms** | 124.32 ms | 119.73 ms |
+| `Apple M4` (16.0 GB) | `500m` | 503.3M | 2.373 | 2.433 | 0.451 | 1.025x | **249.47 ms** | 286.01 ms | 320.62 ms |
+| `Apple M4` (16.0 GB) | `1.5b` | 1420.3M | 6.700 | 6.884 | 0.482 | 1.027x | **397.09 ms** | 428.92 ms | 628.16 ms |
 
 ## Reference Baseline — Stage-0 Chunked `mx.eval` Scaling (Apple M4 16 GB, MLX 0.29.3)
 

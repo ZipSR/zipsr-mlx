@@ -109,8 +109,24 @@ def _clear_mlx_cache(mx: Any) -> None:
 
 def _mlx_mem_gb(mx: Any, kind: str) -> float:
     fn = getattr(mx, f"get_{kind}_memory", None)
-    val = fn() if callable(fn) else getattr(mx.metal, f"get_{kind}_memory")()
-    return float(val) / (1024.0**3)
+    if callable(fn):
+        return float(fn()) / (1024.0**3)
+    metal_fn = getattr(getattr(mx, "metal", None), f"get_{kind}_memory", None)
+    return float(metal_fn()) / (1024.0**3) if callable(metal_fn) else 0.0
+
+
+def _set_mlx_cache_limit(mx: Any, cache_limit_mb: int | None) -> int | None:
+    if cache_limit_mb is None:
+        return None
+    if cache_limit_mb < 0:
+        raise SystemExit(f"Invalid --cache-limit-mb: {cache_limit_mb} (must be >= 0)")
+    limit_bytes = int(cache_limit_mb) * 1024 * 1024
+    fn = getattr(mx, "set_cache_limit", None) or getattr(
+        getattr(mx, "metal", None), "set_cache_limit", None
+    )
+    if callable(fn):
+        fn(limit_bytes)
+    return limit_bytes
 
 
 def _reset_mlx_peak(mx: Any) -> None:
@@ -161,12 +177,15 @@ def _ram_warning(scale: str, ram_gb: float | None) -> str | None:
     return None
 
 
-def _bench_synthetic_scale(scale: str, ram_gb: float | None) -> dict[str, Any]:
+def _bench_synthetic_scale(
+    scale: str, ram_gb: float | None, *, cache_limit_mb: int | None = None
+) -> dict[str, Any]:
     import mlx.core as mx
     import mlx.nn as nn
 
     from ..optim.adamw import ZipSRAdamW
 
+    _set_mlx_cache_limit(mx, cache_limit_mb)
     _clear_mlx_cache(mx)
     model, grads = _build_synth_pair(scale, mx, nn)
     opt = ZipSRAdamW(learning_rate=1e-4)
@@ -174,10 +193,17 @@ def _bench_synthetic_scale(scale: str, ram_gb: float | None) -> dict[str, Any]:
     opt.step_model(model, grads)
     _reset_mlx_peak(mx)
     times_ms = [_timed_step_ms(opt, model, grads) for _ in range(5)]
-    active, peak = _mlx_mem_gb(mx, "active"), _mlx_mem_gb(mx, "peak")
+    active, peak, cache = (
+        _mlx_mem_gb(mx, "active"),
+        _mlx_mem_gb(mx, "peak"),
+        _mlx_mem_gb(mx, "cache"),
+    )
     row: dict[str, Any] = {
         "scale": scale,
         "params_m": round(opt.zipsr_params / 1e6, 1),
+        "active_gib": round(active, 3),
+        "peak_gib": round(peak, 3),
+        "cache_gib": round(cache, 3),
         "active_gb": round(active, 3),
         "peak_gb": round(peak, 3),
         "peak_over_active": round(peak / max(active, 1e-6), 3),
@@ -215,16 +241,26 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Benchmark ZipSR-MLX on Apple Silicon or CPU.")
     ap.add_argument("--cpu-selftest", action="store_true")
     ap.add_argument("--scales", default="")
+    ap.add_argument("--cache-limit-mb", type=int, default=None)
     ap.add_argument("--emit-leaderboard-row", action="store_true")
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args(argv)
+    if args.cache_limit_mb is not None and args.cache_limit_mb < 0:
+        raise SystemExit(f"Invalid --cache-limit-mb: {args.cache_limit_mb} (must be >= 0)")
 
     payload: dict[str, Any] = {"machine": _machine_info()}
+    if args.cache_limit_mb is not None:
+        payload["cache_limit_mb"] = int(args.cache_limit_mb)
     if args.cpu_selftest or not args.scales:
         payload["cpu_selftest"] = _run_cpu_selftest()
     if args.scales:
         scales = _parse_scales(args.scales)
-        rows = [_bench_synthetic_scale(s, payload["machine"]["ram_gb"]) for s in scales]
+        rows = [
+            _bench_synthetic_scale(
+                s, payload["machine"]["ram_gb"], cache_limit_mb=args.cache_limit_mb
+            )
+            for s in scales
+        ]
         payload["scales"] = rows
         if args.emit_leaderboard_row:
             payload["leaderboard_markdown"] = [

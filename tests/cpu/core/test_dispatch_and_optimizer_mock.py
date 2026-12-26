@@ -3,16 +3,25 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import types
+import weakref
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
 
+from zipsr_mlx.cli import bench as bench_mod
 from zipsr_mlx.cli.bench import _SCALE_PRESETS, _parse_scales
 from zipsr_mlx.kernels import metal_dispatch as md
-from zipsr_mlx.optim.adamw import ZipSRAdamW, _fnv1a_64, _group_tied_params
+from zipsr_mlx.optim.adamw import (
+    ZipSRAdamW,
+    _fnv1a_64,
+    _get_compiled_fp32_step,
+    _group_tied_params,
+)
 
 
 class _FakeArray:
@@ -79,12 +88,20 @@ def _install_fake_mlx(monkeypatch: pytest.MonkeyPatch) -> None:
 
     def _flatten(tree: Any, prefix: str = "") -> list[tuple[str, Any]]:
         out: list[tuple[str, Any]] = []
-        for k, v in tree.items():
-            key = f"{prefix}.{k}" if prefix else k
-            if isinstance(v, dict):
-                out.extend(_flatten(v, key))
-            else:
-                out.append((key, v))
+        if isinstance(tree, dict):
+            for k, v in tree.items():
+                key = f"{prefix}.{k}" if prefix else k
+                if isinstance(v, (dict, list)):
+                    out.extend(_flatten(v, key))
+                else:
+                    out.append((key, v))
+        elif isinstance(tree, list):
+            for idx, v in enumerate(tree):
+                key = f"{prefix}.{idx}" if prefix else str(idx)
+                if isinstance(v, (dict, list)):
+                    out.extend(_flatten(v, key))
+                else:
+                    out.append((key, v))
         return out
 
     def _unflatten(items: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -195,7 +212,7 @@ def test_optimizer_per_leaf_update_tied_weights_and_lr0(
         seen_steps.append(step0)
         return 1e-3 if step0 == 0 else 5e-4
 
-    opt = ZipSRAdamW(learning_rate=_sched, weight_decay=0.05)
+    opt = ZipSRAdamW(learning_rate=_sched, weight_decay=0.05, eval_chunk_size=1)
     model = _FakeModel()
     grads = {
         "embed_tokens": _FakeArray(np.ones((2, 128), dtype=np.float32)),
@@ -224,24 +241,34 @@ def test_optimizer_per_leaf_update_tied_weights_and_lr0(
 def test_step_model_island_ordering_hoisted_fparams_and_static_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify trunk-first island-ascending order, 2 fparams/step, and static cache reuse."""
+    """Verify trunk-first island-ascending order, 2 fparams & 2 step_u/step, and static cache reuse."""
     _install_fake_mlx(monkeypatch)
     fp_calls: list[Any] = []
+    step_u_calls: list[Any] = []
     seen_dims: list[Any] = []
     seen_fp_ids: list[int] = []
+    seen_step_u_ids: list[int] = []
     orig_build_fp = md.build_adamw_fparams
+    orig_build_su = md.build_adamw_step_u
 
     def _spy_build_fp(scalars: Any, cfg: Any, mx: Any) -> Any:
         out = orig_build_fp(scalars, cfg, mx)
         fp_calls.append(out)
         return out
 
+    def _spy_build_su(step: int, is_first: bool, mx: Any) -> Any:
+        out = orig_build_su(step, is_first, mx)
+        step_u_calls.append(out)
+        return out
+
     def _spy_launch(p: Any, g: Any, state: Any, **kwargs: Any) -> tuple[Any, ...]:
         seen_fp_ids.append(id(kwargs["fparams"]))
-        seen_dims.append(kwargs["static_cache"][0])
+        seen_dims.append(kwargs["dims_seed_flags"])
+        seen_step_u_ids.append(id(kwargs["step_u"]))
         return (p, *state)
 
     monkeypatch.setattr("zipsr_mlx.optim.adamw.build_adamw_fparams", _spy_build_fp)
+    monkeypatch.setattr("zipsr_mlx.optim.adamw.build_adamw_step_u", _spy_build_su)
     monkeypatch.setattr("zipsr_mlx.optim.adamw.launch_adamw_block128", _spy_launch)
 
     class _OrderModel:
@@ -262,9 +289,10 @@ def test_step_model_island_ordering_hoisted_fparams_and_static_cache(
 
     model = _OrderModel()
     grads = {k: _FakeArray(np.ones(v.shape, dtype=np.float32)) for k, v in model.params.items()}
-    opt = ZipSRAdamW(learning_rate=1e-3, weight_decay=0.05)
+    opt = ZipSRAdamW(learning_rate=1e-3, weight_decay=0.05, eval_chunk_size=1)
     opt.step_model(model, grads)
     assert len(fp_calls) == 2
+    assert len(step_u_calls) == 2
     assert [next(iter(u.keys())) for u in model.update_calls] == [
         "proj",
         "layer.bias",
@@ -272,10 +300,15 @@ def test_step_model_island_ordering_hoisted_fparams_and_static_cache(
         "embed_tokens",
     ]
     assert seen_fp_ids[0] != seen_fp_ids[1]
+    assert seen_step_u_ids[0] == seen_step_u_ids[1]
+    assert seen_dims[0].shape == (6,)
     opt.step_model(model, grads)
     assert len(fp_calls) == 4
+    assert len(step_u_calls) == 4
     assert seen_dims[0] is seen_dims[2]
     assert seen_dims[1] is seen_dims[3]
+    assert seen_step_u_ids[2] == seen_step_u_ids[3]
+    assert seen_step_u_ids[0] != seen_step_u_ids[2]
 
 
 def test_launch_adamw_dispatches_64t_grid_and_threadgroup(
@@ -338,3 +371,254 @@ def test_metal_kernels_available_returns_false_without_mlx(monkeypatch: pytest.M
     """Verify metal_kernels_available() does not raise ModuleNotFoundError when mlx is absent."""
     monkeypatch.setattr(md.importlib.util, "find_spec", lambda name: None)
     assert md.metal_kernels_available() is False
+
+
+def test_fp32_core_return_order_places_fp32_states_before_bf16_weight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify T1-0 return tuple order (w32, m32, v32, p_new) aligns FP32 itemsize for donation."""
+    _install_fake_mlx(monkeypatch)
+    mx = sys.modules["mlx.core"]
+    fn = _get_compiled_fp32_step(mx, "bfloat16")
+    w32 = _FakeArray(np.ones((4,), dtype=np.float32), "float32")
+    m32 = _FakeArray(np.zeros((4,), dtype=np.float32), "float32")
+    v32 = _FakeArray(np.zeros((4,), dtype=np.float32), "float32")
+    g = _FakeArray(np.full((4,), 0.1, dtype=np.float32), "bfloat16")
+    out = fn(w32, m32, v32, g, 0.9, 0.1, 0.999, 0.001, 10.0, 31.62, 1e-8, 1e-3, 1e-5)
+    assert len(out) == 4
+    assert [x.dtype for x in out] == ["float32", "float32", "float32", "bfloat16"]
+
+
+def test_consume_grads_nested_dict_list_and_zero_ulp_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify consume_grads=True clears nested dict/list grads before islands and matches 0-ULP."""
+    _install_fake_mlx(monkeypatch)
+    mx = sys.modules["mlx.core"]
+    trunk_refs: list[weakref.ref[Any]] = []
+    trunk_dead_before_island_eval: list[bool] = []
+
+    def _hook_eval(*args: Any) -> None:
+        if trunk_refs and len(args) == 8:
+            trunk_dead_before_island_eval.append(all(r() is None for r in trunk_refs))
+
+    monkeypatch.setattr(mx, "eval", _hook_eval)
+
+    def _det_launch(p: Any, g: Any, state: Any, **kwargs: Any) -> tuple[Any, ...]:
+        upd = _FakeArray(p.arr - kwargs["scalars"].lr * g.arr, "uint16")
+        return (upd, *state)
+
+    monkeypatch.setattr("zipsr_mlx.optim.adamw.launch_adamw_block128", _det_launch)
+
+    class _NestedModel:
+        def __init__(self, tree: dict[str, Any]) -> None:
+            self.tree = tree
+            self.flat_updated: dict[str, np.ndarray] = {}
+
+        def trainable_parameters(self) -> dict[str, Any]:
+            return self.tree
+
+        def update(self, upd: dict[str, Any]) -> None:
+            for k, v in upd.items():
+                self.flat_updated[k] = v.arr.copy()
+
+    def _make_pair() -> tuple[_NestedModel, dict[str, Any]]:
+        rng = np.random.default_rng(123)
+        p_tree = {
+            "model": {
+                "layers": [
+                    {
+                        "q_proj": _FakeArray(
+                            rng.standard_normal((2, 128)).astype(np.float32), "bfloat16"
+                        ),
+                        "k_proj": _FakeArray(
+                            rng.standard_normal((2, 128)).astype(np.float32), "bfloat16"
+                        ),
+                    },
+                    {"ln": _FakeArray(rng.standard_normal((128,)).astype(np.float32), "bfloat16")},
+                ],
+                "embed_tokens": _FakeArray(
+                    rng.standard_normal((4, 128)).astype(np.float32), "bfloat16"
+                ),
+            },
+            "list_trunk": [
+                _FakeArray(rng.standard_normal((2, 128)).astype(np.float32), "bfloat16")
+            ],
+            "flat.dotted": _FakeArray(rng.standard_normal((2, 128)).astype(np.float32), "bfloat16"),
+        }
+        g_tree = {
+            "model": {
+                "layers": [
+                    {
+                        "q_proj": _FakeArray(
+                            rng.standard_normal((2, 128)).astype(np.float32), "bfloat16"
+                        ),
+                        "k_proj": _FakeArray(
+                            rng.standard_normal((2, 128)).astype(np.float32), "bfloat16"
+                        ),
+                    },
+                    {"ln": _FakeArray(rng.standard_normal((128,)).astype(np.float32), "bfloat16")},
+                ],
+                "embed_tokens": _FakeArray(
+                    rng.standard_normal((4, 128)).astype(np.float32), "bfloat16"
+                ),
+            },
+            "list_trunk": [
+                _FakeArray(rng.standard_normal((2, 128)).astype(np.float32), "bfloat16")
+            ],
+            "flat.dotted": _FakeArray(rng.standard_normal((2, 128)).astype(np.float32), "bfloat16"),
+        }
+        return _NestedModel(p_tree), g_tree
+
+    m_keep, g_keep = _make_pair()
+    m_drop, g_drop = _make_pair()
+    opt_keep = ZipSRAdamW(learning_rate=1e-3, eval_chunk_size=1)
+    opt_drop = ZipSRAdamW(learning_rate=1e-3, eval_chunk_size=8)
+    opt_keep.step_model(m_keep, g_keep, consume_grads=False)
+    trunk_refs.extend(
+        [
+            weakref.ref(g_drop["model"]["layers"][0]["q_proj"]),
+            weakref.ref(g_drop["model"]["layers"][0]["k_proj"]),
+            weakref.ref(g_drop["list_trunk"][0]),
+            weakref.ref(g_drop["flat.dotted"]),
+        ]
+    )
+    opt_drop.step_model(m_drop, g_drop, consume_grads=True)
+
+    assert "q_proj" in g_keep["model"]["layers"][0]
+    assert g_keep["list_trunk"][0] is not None
+    assert "flat.dotted" in g_keep
+    assert g_drop["model"]["layers"][0] == {}
+    assert g_drop["model"]["layers"][1] == {}
+    assert g_drop["list_trunk"] == [None]
+    assert "embed_tokens" not in g_drop["model"]
+    assert "flat.dotted" not in g_drop
+    assert trunk_dead_before_island_eval == [True]
+    assert set(m_keep.flat_updated) == set(m_drop.flat_updated)
+    for k in m_keep.flat_updated:
+        assert np.array_equal(m_keep.flat_updated[k], m_drop.flat_updated[k])
+
+
+def test_chunked_eval_per_chunk_update_small_coalesce_and_giant_k1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify trunk K-chunking updates per chunk, small islands coalesce to 1, giant islands stay K=1."""
+    _install_fake_mlx(monkeypatch)
+    mx = sys.modules["mlx.core"]
+    eval_counts: list[int] = []
+    monkeypatch.setattr(mx, "eval", lambda *args: eval_counts.append(len(args)))
+    monkeypatch.setattr(
+        "zipsr_mlx.optim.adamw.launch_adamw_block128", lambda p, g, st, **_kw: (p, *st)
+    )
+
+    class _SizedFake(_FakeArray):
+        def __init__(self, arr: np.ndarray, dtype: str, logical_size: int) -> None:
+            super().__init__(arr, dtype)
+            self.size = logical_size
+
+    params: dict[str, Any] = {}
+    grads: dict[str, Any] = {}
+    for i in range(10):
+        k = f"layers.{i}.proj.weight"
+        params[k] = _FakeArray(np.ones((2, 128), dtype=np.float32), "bfloat16")
+        grads[k] = _FakeArray(np.full((2, 128), 0.1, dtype=np.float32), "bfloat16")
+    for i in range(5):
+        k = f"layers.{i}.ln.weight"
+        params[k] = _FakeArray(np.ones((128,), dtype=np.float32), "bfloat16")
+        grads[k] = _FakeArray(np.full((128,), 0.1, dtype=np.float32), "bfloat16")
+    params["embed_tokens.weight"] = _SizedFake(
+        np.ones((4, 128), dtype=np.float32), "bfloat16", 2_000_000
+    )
+    grads["embed_tokens.weight"] = _SizedFake(
+        np.full((4, 128), 0.1, dtype=np.float32), "bfloat16", 2_000_000
+    )
+    params["lm_head.weight"] = _SizedFake(
+        np.ones((4, 128), dtype=np.float32), "bfloat16", 3_000_000
+    )
+    grads["lm_head.weight"] = _SizedFake(
+        np.full((4, 128), 0.1, dtype=np.float32), "bfloat16", 3_000_000
+    )
+
+    class _TrackModel:
+        def __init__(self) -> None:
+            self.update_calls: list[list[str]] = []
+
+        def trainable_parameters(self) -> dict[str, Any]:
+            return params
+
+        def update(self, upd: dict[str, Any]) -> None:
+            self.update_calls.append(sorted(upd.keys()))
+
+    model = _TrackModel()
+    opt = ZipSRAdamW(learning_rate=1e-3, eval_chunk_size=8)
+    opt.step_model(model, grads)
+    # 10 trunk leaves -> [8, 2]; 5 small islands -> [5]; 2 giant islands -> [1], [1].
+    assert [len(c) for c in model.update_calls] == [8, 2, 5, 1, 1]
+    assert model.update_calls[-2] == ["embed_tokens.weight"]
+    assert model.update_calls[-1] == ["lm_head.weight"]
+    assert eval_counts == [40, 10, 20, 4, 4]
+    for bad in (0, -2, True, False):
+        with pytest.raises(ValueError, match="eval_chunk_size"):
+            ZipSRAdamW(eval_chunk_size=bad)
+
+
+def test_bench_cli_cache_limit_and_three_memory_metrics(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify --cache-limit-mb calls set_cache_limit and emits active_gib, peak_gib, cache_gib."""
+    seen: dict[str, Any] = {"cache_limits": [], "resets": 0}
+    mx = types.SimpleNamespace(
+        bfloat16="bfloat16",
+        float32="float32",
+        uint16="uint16",
+        uint8="uint8",
+        uint32="uint32",
+        __version__="0.29.3",
+        set_cache_limit=lambda lim: seen["cache_limits"].append(lim),
+        clear_cache=lambda: None,
+        reset_peak_memory=lambda: seen.__setitem__("resets", seen["resets"] + 1),
+        get_active_memory=lambda: int(1.5 * 1024**3),
+        get_peak_memory=lambda: int(1.6 * 1024**3),
+        get_cache_memory=lambda: int(0.25 * 1024**3),
+        eval=lambda *args: None,
+        random=types.SimpleNamespace(
+            normal=lambda shape: _FakeArray(np.zeros(shape, dtype=np.float32), "float32")
+        ),
+    )
+
+    class _FakeMod:
+        def parameters(self) -> dict[str, Any]:
+            return self.__dict__
+
+    nn = types.SimpleNamespace(Module=_FakeMod)
+    root = types.ModuleType("mlx")
+    root.core = mx  # type: ignore[attr-defined]
+    root.nn = nn  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mlx", root)
+    monkeypatch.setitem(sys.modules, "mlx.core", mx)
+    monkeypatch.setitem(sys.modules, "mlx.nn", nn)
+    monkeypatch.setattr(bench_mod, "_preset_shapes", lambda _s: [("l0_q", (2, 128))])
+
+    class _FakeOpt:
+        def __init__(self, learning_rate: float = 1e-4) -> None:
+            self.zipsr_params = 256
+
+        def step_model(self, _model: Any, _grads: Any) -> float:
+            return 1e-4
+
+    monkeypatch.setattr("zipsr_mlx.optim.adamw.ZipSRAdamW", _FakeOpt)
+    out_file = tmp_path / "bench.json"
+    rc = bench_mod.main(["--scales", "124m", "--cache-limit-mb", "512", "--out", str(out_file)])
+    assert rc == 0
+    assert seen["cache_limits"] == [512 * 1024 * 1024]
+    assert seen["resets"] == 1
+    doc = json.loads(out_file.read_text(encoding="utf-8"))
+    assert doc["cache_limit_mb"] == 512
+    row = doc["scales"][0]
+    assert row["active_gib"] == 1.5
+    assert row["peak_gib"] == 1.6
+    assert row["cache_gib"] == 0.25
+    assert row["active_gb"] == 1.5
+    assert row["peak_gb"] == 1.6
+    with pytest.raises(SystemExit, match="--cache-limit-mb"):
+        bench_mod.main(["--cache-limit-mb", "-1"])

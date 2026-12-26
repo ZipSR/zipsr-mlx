@@ -203,13 +203,13 @@ def get_adamw_kernel(*, bf16_grad: bool = False) -> Any:
     _, raw = _load_metal_parts()
     cache_key = "zipsr_adamw_nf4_dyn4_v5_bf16g" if bf16_grad else "zipsr_adamw_nf4_dyn4_v5_f32g"
     body = (
-        "uint numel = dims[0];\n"
+        "uint numel = dims[0], seed_lo = dims[1], seed_hi = dims[2];\n"
+        "uint use_cautious = dims[3], m_nf4_sr = dims[4], n_rounds = dims[5];\n"
         "float lr = fparams[0], beta1 = fparams[1], beta2 = fparams[2], eps = fparams[3];\n"
         "float weight_decay = fparams[4], inv_bc1 = fparams[5], inv_sqrt_bc2 = fparams[6];\n"
         "float one_m_beta1 = fparams[7], one_m_beta2 = fparams[8], lr_wd_host = fparams[9];\n"
         "float cautious_min_phi = fparams[10];\n"
-        "uint seed_lo = uparams[0], seed_hi = uparams[1], step_lo = uparams[2], step_hi = uparams[3];\n"
-        "uint is_first = uparams[4], use_cautious = uparams[5], m_nf4_sr = uparams[6], n_rounds = uparams[7];\n"
+        "uint step_lo = uparams[0], step_hi = uparams[1], is_first = uparams[2];\n"
         "uint blk_id = threadgroup_position_in_grid.x; uint tid = thread_index_in_threadgroup;\n"
         + _extract_body(raw, "zipsr_adamw_nf4_dyn4_step_kernel")
     )
@@ -264,32 +264,29 @@ def build_adamw_fparams(scalars: StepScalars, cfg: ZipSRConfig, mx: Any) -> Any:
     return arr_fn(vals, dtype=mx.float32) if callable(arr_fn) else vals
 
 
-def build_adamw_dims_seed(numel: int, seed: int, mx: Any) -> tuple[Any, int, int]:
-    """Build cached static (dims_array, seed_lo, seed_hi) tuple for a parameter."""
-    arr_fn = getattr(mx, "array", None)
-    dims = arr_fn([numel], dtype=mx.uint32) if callable(arr_fn) else [numel]
-    return dims, seed & 0xFFFFFFFF, (seed >> 32) & 0xFFFFFFFF
-
-
-def _pack_adamw_uparams(
-    seed_lo: int,
-    seed_hi: int,
-    step: int,
-    is_first: bool,
-    cfg: ZipSRConfig,
-    mx: Any,
-) -> Any:
+def build_adamw_dims_seed_flags(numel: int, seed: int, cfg: ZipSRConfig, mx: Any) -> Any:
+    """Build cached 6-element uint32 static metadata array for a parameter."""
     vals = [
-        seed_lo,
-        seed_hi,
-        step & 0xFFFFFFFF,
-        (step >> 32) & 0xFFFFFFFF,
-        1 if is_first else 0,
+        numel,
+        seed & 0xFFFFFFFF,
+        (seed >> 32) & 0xFFFFFFFF,
         1 if cfg.use_cautious else 0,
         1 if cfg.m_nf4_sr else 0,
         cfg.n_rounds,
     ]
-    return mx.array(vals, dtype=mx.uint32)
+    arr_fn = getattr(mx, "array", None)
+    return arr_fn(vals, dtype=mx.uint32) if callable(arr_fn) else vals
+
+
+def build_adamw_step_u(step: int, is_first: bool, mx: Any) -> Any:
+    """Build reusable 3-element uint32 step-counter vector shared across all trunk leaves."""
+    vals = [
+        step & 0xFFFFFFFF,
+        (step >> 32) & 0xFFFFFFFF,
+        1 if is_first else 0,
+    ]
+    arr_fn = getattr(mx, "array", None)
+    return arr_fn(vals, dtype=mx.uint32) if callable(arr_fn) else vals
 
 
 def launch_adamw_block128(
@@ -304,7 +301,8 @@ def launch_adamw_block128(
     is_first: bool,
     cfg: ZipSRConfig,
     fparams: Any | None = None,
-    static_cache: tuple[Any, int, int] | None = None,
+    dims_seed_flags: Any | None = None,
+    step_u: Any | None = None,
 ) -> tuple[Any, Any, Any, Any, Any]:
     """Launch one 64t block-128 ZipSR-AdamW step on Metal (native BF16 or FP32 grad)."""
     mx = _import_mlx()
@@ -316,13 +314,15 @@ def launch_adamw_block128(
     )
     _validate_adamw_inputs(p_u16, g_buf, q_state, numel, mx)
     fp_arr = build_adamw_fparams(scalars, cfg, mx) if fparams is None else fparams
-    dims_arr, seed_lo, seed_hi = (
-        build_adamw_dims_seed(numel, seed, mx) if static_cache is None else static_cache
+    dims_arr = (
+        build_adamw_dims_seed_flags(numel, seed, cfg, mx)
+        if dims_seed_flags is None
+        else dims_seed_flags
     )
-    uparams = _pack_adamw_uparams(seed_lo, seed_hi, step, is_first, cfg, mx)
+    step_arr = build_adamw_step_u(step, is_first, mx) if step_u is None else step_u
     nb = numel // 128
     return get_adamw_kernel(bf16_grad=is_bf16_g)(
-        inputs=[p_u16, g_buf, *q_state, dims_arr, fp_arr, uparams],
+        inputs=[p_u16, g_buf, *q_state, dims_arr, fp_arr, step_arr],
         output_shapes=[(numel,), (numel // 2,), (nb,), (numel // 2,), (nb,)],
         output_dtypes=[mx.uint16, mx.uint8, mx.float32, mx.uint8, mx.float32],
         grid=(numel // 2, 1, 1),

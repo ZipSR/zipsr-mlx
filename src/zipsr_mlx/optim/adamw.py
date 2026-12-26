@@ -28,15 +28,17 @@ from ..core.policy import (
     is_no_decay_param,
 )
 from ..kernels.metal_dispatch import (
-    build_adamw_dims_seed,
+    build_adamw_dims_seed_flags,
     build_adamw_fparams,
+    build_adamw_step_u,
     launch_adamw_block128,
 )
 from .checkpoint import export_state_dict, import_state_dict
 
 LrOrSchedule = Union[float, Callable[[int], float]]
 
-_FP32_STEP_CACHE: dict[tuple[int, str], Any] = {}
+_FP32_STEP_CACHE: dict[tuple[int, str, bool], Any] = {}
+_SMALL_ISLAND_MAX_NUMEL = 1_000_000
 
 
 def _import_mlx_utils() -> tuple[Any, Any, Any]:
@@ -77,8 +79,8 @@ def _make_fp32_scalar_tuples(sc: StepScalars, mx: Any) -> tuple[tuple[Any, ...],
     return (*base, _as_f32_scalar(sc.lr_wd_host, mx)), (*base, _as_f32_scalar(0.0, mx))
 
 
-def _get_compiled_fp32_step(mx: Any, out_dtype: Any) -> Any:
-    key = (id(mx), str(out_dtype))
+def _get_compiled_fp32_step(mx: Any, out_dtype: Any, *, shapeless: bool = True) -> Any:
+    key = (id(mx), str(out_dtype), bool(shapeless))
     fn = _FP32_STEP_CACHE.get(key)
     if fn is not None:
         return fn
@@ -88,10 +90,10 @@ def _get_compiled_fp32_step(mx: Any, out_dtype: Any) -> Any:
         m_new = b1 * m32 + omb1 * g32
         v_new = b2 * v32 + omb2 * (g32 * g32)
         w_new = w32 - lr_wd * w32 - lr * (m_new * ibc1) / (mx.sqrt(v_new) * isbc2 + eps)
-        return w_new.astype(out_dtype), w_new, m_new, v_new
+        return w_new, m_new, v_new, w_new.astype(out_dtype)
 
     compile_fn = getattr(mx, "compile", None)
-    fn = compile_fn(_core, shapeless=True) if callable(compile_fn) else _core
+    fn = compile_fn(_core, shapeless=shapeless) if callable(compile_fn) else _core
     _FP32_STEP_CACHE[key] = fn
     return fn
 
@@ -124,6 +126,67 @@ def _sum_tied_grads(paths: list[str], flat_g: dict[str, Any], mx: Any) -> Any | 
             promoted = True
         acc = acc + g.astype(mx.float32)
     return acc
+
+
+def _clear_grad_dict(node: dict[Any, Any], path: str) -> bool:
+    if path in node:
+        del node[path]
+        return True
+    dot = path.find(".")
+    while dot >= 0:
+        head = path[:dot]
+        if head in node and _clear_grad_path(node[head], path[dot + 1 :]):
+            return True
+        dot = path.find(".", dot + 1)
+    return False
+
+
+def _clear_grad_path(node: Any, path: str) -> bool:
+    if isinstance(node, dict):
+        return _clear_grad_dict(node, path)
+    if not isinstance(node, list):
+        return False
+    head, sep, tail = path.partition(".")
+    if not head.isdigit():
+        return False
+    idx = int(head)
+    if idx < 0 or idx >= len(node):
+        return False
+    if not sep:
+        node[idx] = None
+        return True
+    return _clear_grad_path(node[idx], tail)
+
+
+def _clear_group_grads(paths: list[str], grads: Any) -> None:
+    for path in paths:
+        _clear_grad_path(grads, path)
+
+
+def _group_no_decay(paths: list[str], shape: tuple[int, ...]) -> bool:
+    return any(is_no_decay_param(p_path, shape) for p_path in paths)
+
+
+def _append_updates(updates: list[tuple[str, Any]], paths: list[str], val: Any) -> None:
+    for path in paths:
+        updates.append((path, val))
+
+
+def _pop_chunk_with_grads(
+    groups: list[tuple[list[str], Any]],
+    limit: int,
+    flat_g: dict[str, Any],
+    mx: Any,
+) -> list[tuple[list[str], Any, Any]]:
+    batch: list[tuple[list[str], Any, Any]] = []
+    while groups and len(batch) < limit:
+        paths, param = groups.pop(0)
+        grad = _sum_tied_grads(paths, flat_g, mx)
+        if grad is not None:
+            batch.append((paths, param, grad))
+        else:
+            del param
+    return batch
 
 
 def _emit_fp16_warning(fp16_paths: list[str]) -> None:
@@ -183,6 +246,7 @@ class _StepContext:
     sc_nodecay: StepScalars
     fparams_decay: Any
     fparams_nodecay: Any
+    step_u_pair: tuple[Any, Any]
     fp32_scalars: tuple[tuple[Any, ...], tuple[Any, ...]]
     fp16_paths: list[str]
     mx: Any
@@ -193,8 +257,15 @@ class ZipSRAdamW:
     """Masterless BF16-SR + block-128 NF4/Dyn4 AdamW with FP32 Emb32/LN32 islands.
 
     Designed for explicit custom MLX / ``mlx-lm`` training loops via ``step_model()``.
-    Evaluates and updates each parameter immediately (chunked ``mx.eval`` + per-leaf
-    ``model.update``) so Apple Silicon unified memory stays near ``peak/active ~= 1.01x``.
+    Evaluates and updates trunk parameters in configurable ``eval_chunk_size`` chunks
+    (default ``8``; set ``1`` for per-leaf eval), coalesces small FP32 islands
+    (``< 1M`` elements), and updates giant FP32 islands (``>= 1M``, e.g. embeddings)
+    individually with compiled in-place FP32 buffer donation. Pass
+    ``consume_grads=True`` to ``step_model()`` to release trunk gradients before
+    large FP32 islands and allow gradient buffer donation into the updated weight.
+    Isolated 2D trunk benchmarks stay near ``peak/active ~= 1.01x``; end-to-end
+    ``mlx-lm`` peak memory additionally reflects activations, live gradients, and
+    FP32 island working memory.
 
     ``cautious_max_scale`` defaults to ``None`` (0-bit v0.1.0 parity); pass ``4.0``
     (exact ``2^-2``, healthy ``p=0.50`` clip rate ``2.08e-9``; ``8.0`` optional; avoid
@@ -218,12 +289,20 @@ class ZipSRAdamW:
         seed: int = 42,
         cautious_max_scale: float | None = None,
         fp32_island_fn: FP32IslandFn | None = None,
+        eval_chunk_size: int = 8,
     ) -> None:
+        if (
+            isinstance(eval_chunk_size, bool)
+            or not isinstance(eval_chunk_size, int)
+            or eval_chunk_size < 1
+        ):
+            raise ValueError(f"eval_chunk_size must be an int >= 1, got {eval_chunk_size!r}")
         self._lr_source = learning_rate
         base_lr = 0.0 if callable(learning_rate) else float(learning_rate)
         self._last_lr = base_lr
         self._fp32_island_fn = fp32_island_fn
         self._warned_fp16 = False
+        self.eval_chunk_size = eval_chunk_size
         self.config = ZipSRConfig(
             learning_rate=base_lr,
             beta1=float(betas[0]),
@@ -243,7 +322,7 @@ class ZipSRAdamW:
         self.fp32_tensors = 0
         self.zipsr_params = 0
         self.fp32_params = 0
-        self._static_param_cache: dict[tuple[str, int, int], tuple[Any, int, int]] = {}
+        self._static_param_cache: dict[tuple[str, int, int], Any] = {}
 
     @property
     def learning_rate(self) -> float:
@@ -255,29 +334,39 @@ class ZipSRAdamW:
             return float(self._lr_source(step0))
         return float(self._lr_source)
 
-    def _step_zipsr_param(
+    def _get_dims_seed_flags(self, name: str, numel: int, mx: Any) -> Any:
+        cache_key = (name, numel, id(mx))
+        cached = self._static_param_cache.get(cache_key)
+        if cached is None:
+            seed = _stable_param_seed(self.config.seed, name)
+            cached = build_adamw_dims_seed_flags(numel, seed, self.config, mx)
+            self._static_param_cache[cache_key] = cached
+        return cached
+
+    def _validate_zipsr_leaf(self, name: str, p: Any, g: Any, mx: Any) -> int:
+        _validate_grad_shape(name, p, g)
+        numel = int(p.size)
+        if numel <= 0 or (numel % 128) != 0:
+            raise ValueError(f"Param {name!r} requires positive numel % 128 == 0, got {numel}")
+        if name in self.q_state:
+            _validate_cached_q_state(name, self.q_state[name], numel, mx)
+        return numel
+
+    def _launch_zipsr_leaf(
         self,
         name: str,
         p: Any,
         g: Any,
         step_bc: int,
         scalars: StepScalars,
+        mx: Any,
+        *,
         fparams: Any | None = None,
-    ) -> Any:
-        mx, _, _ = _import_mlx_utils()
-        _validate_grad_shape(name, p, g)
+        step_u: Any | None = None,
+    ) -> tuple[Any, tuple[Any, Any, Any, Any]]:
         numel = int(p.size)
-        if numel <= 0 or (numel % 128) != 0:
-            raise ValueError(f"Param {name!r} requires positive numel % 128 == 0, got {numel}")
         is_first = name not in self.q_state
-        if not is_first:
-            _validate_cached_q_state(name, self.q_state[name], numel, mx)
         seed = _stable_param_seed(self.config.seed, name)
-        cache_key = (name, numel, id(mx))
-        cached = self._static_param_cache.get(cache_key)
-        if cached is None:
-            cached = build_adamw_dims_seed(numel, seed, mx)
-            self._static_param_cache[cache_key] = cached
         out = launch_adamw_block128(
             p.reshape((-1,)).view(mx.uint16),
             g.reshape((-1,)),
@@ -289,11 +378,29 @@ class ZipSRAdamW:
             is_first=is_first,
             cfg=self.config,
             fparams=fparams,
-            static_cache=cached,
+            dims_seed_flags=self._get_dims_seed_flags(name, numel, mx),
+            step_u=step_u,
         )
         p_new = out[0].view(mx.bfloat16).reshape(p.shape)
-        mx.eval(p_new, *out[1:])
-        self.q_state[name] = (out[1], out[2], out[3], out[4])
+        return p_new, (out[1], out[2], out[3], out[4])
+
+    def _step_zipsr_param(
+        self,
+        name: str,
+        p: Any,
+        g: Any,
+        step_bc: int,
+        scalars: StepScalars,
+        fparams: Any | None = None,
+        step_u: Any | None = None,
+    ) -> Any:
+        mx, _, _ = _import_mlx_utils()
+        self._validate_zipsr_leaf(name, p, g, mx)
+        p_new, q_st = self._launch_zipsr_leaf(
+            name, p, g, step_bc, scalars, mx, fparams=fparams, step_u=step_u
+        )
+        mx.eval(p_new, *q_st)
+        self.q_state[name] = q_st
         return p_new
 
     def _acquire_q_state(self, name: str, numel: int, mx: Any) -> tuple[Any, Any, Any, Any]:
@@ -309,12 +416,15 @@ class ZipSRAdamW:
             mx.zeros((nb,), dtype=mx.float32),
         )
 
-    def _step_fp32_param(
-        self, name: str, p: Any, g: Any, scalar_tuple: tuple[Any, ...], mx: Any
-    ) -> Any:
+    def _validate_fp32_leaf(self, name: str, p: Any, g: Any, mx: Any) -> None:
         _validate_grad_shape(name, p, g)
         if name in self.fp32_state:
             _validate_cached_fp32_state(name, self.fp32_state[name], tuple(p.shape), mx)
+
+    def _launch_fp32_leaf(
+        self, name: str, p: Any, g: Any, scalar_tuple: tuple[Any, ...], mx: Any
+    ) -> tuple[Any, Any, Any, Any]:
+        if name in self.fp32_state:
             w32, m32, v32 = self.fp32_state.pop(name)
         else:
             self.fp32_tensors += 1
@@ -322,10 +432,20 @@ class ZipSRAdamW:
             w32 = p.astype(mx.float32)
             m32 = mx.zeros_like(w32)
             v32 = mx.zeros_like(w32)
-        step_fn = _get_compiled_fp32_step(mx, p.dtype)
-        p_new, w32_new, m32_new, v32_new = step_fn(w32, m32, v32, g, *scalar_tuple)
-        del w32, m32, v32
-        mx.eval(p_new, w32_new, m32_new, v32_new)
+        step_fn = _get_compiled_fp32_step(
+            mx, p.dtype, shapeless=int(p.size) < _SMALL_ISLAND_MAX_NUMEL
+        )
+        w32_new, m32_new, v32_new, p_new = step_fn(w32, m32, v32, g, *scalar_tuple)
+        del w32, m32, v32, g
+        return w32_new, m32_new, v32_new, p_new
+
+    def _step_fp32_param(
+        self, name: str, p: Any, g: Any, scalar_tuple: tuple[Any, ...], mx: Any
+    ) -> Any:
+        self._validate_fp32_leaf(name, p, g, mx)
+        w32_new, m32_new, v32_new, p_new = self._launch_fp32_leaf(name, p, g, scalar_tuple, mx)
+        del g
+        mx.eval(w32_new, m32_new, v32_new, p_new)
         self.fp32_state[name] = (w32_new, m32_new, v32_new)
         return p_new
 
@@ -343,8 +463,11 @@ class ZipSRAdamW:
             for p_path in paths
         )
 
-    def _update_single(self, paths: list[str], p: Any, g: Any, ctx: _StepContext) -> Any:
-        key, shape = paths[0], tuple(p.shape)
+    def _record_fp16_if_fallback(self, paths: list[str], p: Any, ctx: _StepContext) -> None:
+        fp16_dt = getattr(ctx.mx, "float16", None)
+        if fp16_dt is None or p.dtype != fp16_dt:
+            return
+        shape = tuple(p.shape)
         in_island = any(
             is_fp32_island(
                 p_path,
@@ -354,16 +477,20 @@ class ZipSRAdamW:
             )
             for p_path in paths
         )
+        if not in_island:
+            ctx.fp16_paths.append(paths[0])
+
+    def _update_single(self, paths: list[str], p: Any, g: Any, ctx: _StepContext) -> Any:
+        key, shape = paths[0], tuple(p.shape)
         no_decay = any(is_no_decay_param(p_path, shape) for p_path in paths)
-        fp16_dt = getattr(ctx.mx, "float16", None)
-        if not in_island and fp16_dt is not None and p.dtype == fp16_dt:
-            ctx.fp16_paths.append(key)
-        if in_island or p.dtype != ctx.mx.bfloat16:
+        self._record_fp16_if_fallback(paths, p, ctx)
+        if self._is_group_island(paths, p, ctx.mx):
             scalars_t = ctx.fp32_scalars[1] if no_decay else ctx.fp32_scalars[0]
             return self._step_fp32_param(key, p, g, scalars_t, ctx.mx)
         sc = ctx.sc_nodecay if no_decay else ctx.sc
         fp_arr = ctx.fparams_nodecay if no_decay else ctx.fparams_decay
-        return self._step_zipsr_param(key, p, g, ctx.step_bc, sc, fparams=fp_arr)
+        step_u = ctx.step_u_pair[1 if key not in self.q_state else 0]
+        return self._step_zipsr_param(key, p, g, ctx.step_bc, sc, fparams=fp_arr, step_u=step_u)
 
     def _update_group(
         self, model: Any, paths: list[str], param: Any, grad: Any, ctx: _StepContext
@@ -372,18 +499,98 @@ class ZipSRAdamW:
         model.update(ctx.tree_unflatten([(path, p_new) for path in paths]))
         del param, grad, p_new
 
+    def _split_groups(
+        self, groups: list[tuple[list[str], Any]], mx: Any
+    ) -> tuple[
+        list[tuple[list[str], Any]],
+        list[tuple[list[str], Any]],
+        list[tuple[list[str], Any]],
+    ]:
+        trunk_g: list[tuple[list[str], Any]] = []
+        small_g: list[tuple[list[str], Any]] = []
+        giant_g: list[tuple[list[str], Any]] = []
+        for paths, param in groups:
+            if not self._is_group_island(paths, param, mx):
+                trunk_g.append((paths, param))
+            elif int(param.size) < _SMALL_ISLAND_MAX_NUMEL:
+                small_g.append((paths, param))
+            else:
+                giant_g.append((paths, param))
+        small_g.sort(key=lambda item: int(item[1].size))
+        giant_g.sort(key=lambda item: int(item[1].size))
+        return trunk_g, small_g, giant_g
+
     def _partition_groups(
         self, groups: list[tuple[list[str], Any]], mx: Any
     ) -> list[tuple[list[str], Any]]:
-        trunk_groups: list[tuple[list[str], Any]] = []
-        island_groups: list[tuple[list[str], Any]] = []
-        for paths, param in groups:
-            if self._is_group_island(paths, param, mx):
-                island_groups.append((paths, param))
-            else:
-                trunk_groups.append((paths, param))
-        island_groups.sort(key=lambda item: int(item[1].size))
-        return trunk_groups + island_groups
+        trunk_g, small_g, giant_g = self._split_groups(groups, mx)
+        return trunk_g + small_g + giant_g
+
+    def _run_trunk_chunk(
+        self,
+        model: Any,
+        batch: list[tuple[list[str], Any, Any]],
+        grads: Any,
+        consume_grads: bool,
+        ctx: _StepContext,
+    ) -> None:
+        for paths, param, grad in batch:
+            self._validate_zipsr_leaf(paths[0], param, grad, ctx.mx)
+        eval_bufs: list[Any] = []
+        new_states: list[tuple[str, tuple[Any, Any, Any, Any]]] = []
+        updates: list[tuple[str, Any]] = []
+        while batch:
+            paths, param, grad = batch.pop(0)
+            if consume_grads:
+                _clear_group_grads(paths, grads)
+            no_decay = _group_no_decay(paths, tuple(param.shape))
+            p_new, q_st = self._launch_zipsr_leaf(
+                paths[0],
+                param,
+                grad,
+                ctx.step_bc,
+                ctx.sc_nodecay if no_decay else ctx.sc,
+                ctx.mx,
+                fparams=ctx.fparams_nodecay if no_decay else ctx.fparams_decay,
+                step_u=ctx.step_u_pair[1 if paths[0] not in self.q_state else 0],
+            )
+            eval_bufs.extend((p_new, *q_st))
+            new_states.append((paths[0], q_st))
+            _append_updates(updates, paths, p_new)
+            del param, grad, p_new, q_st
+        ctx.mx.eval(*eval_bufs)
+        self.q_state.update(new_states)
+        model.update(ctx.tree_unflatten(updates))
+        del eval_bufs, new_states, updates
+
+    def _run_island_chunk(
+        self,
+        model: Any,
+        batch: list[tuple[list[str], Any, Any]],
+        grads: Any,
+        consume_grads: bool,
+        ctx: _StepContext,
+    ) -> None:
+        for paths, param, grad in batch:
+            self._validate_fp32_leaf(paths[0], param, grad, ctx.mx)
+        eval_bufs: list[Any] = []
+        new_states: list[tuple[str, tuple[Any, Any, Any]]] = []
+        updates: list[tuple[str, Any]] = []
+        while batch:
+            paths, param, grad = batch.pop(0)
+            self._record_fp16_if_fallback(paths, param, ctx)
+            if consume_grads:
+                _clear_group_grads(paths, grads)
+            sc_t = ctx.fp32_scalars[1 if _group_no_decay(paths, tuple(param.shape)) else 0]
+            out = self._launch_fp32_leaf(paths[0], param, grad, sc_t, ctx.mx)
+            eval_bufs.extend(out)
+            new_states.append((paths[0], (out[0], out[1], out[2])))
+            _append_updates(updates, paths, out[3])
+            del param, grad, out
+        ctx.mx.eval(*eval_bufs)
+        self.fp32_state.update(new_states)
+        model.update(ctx.tree_unflatten(updates))
+        del eval_bufs, new_states, updates
 
     def _build_step_ctx(self, mx: Any, tree_unflatten: Any) -> _StepContext:
         step_bc = self.step_num + 1
@@ -399,26 +606,42 @@ class ZipSRAdamW:
             sc_nodecay=sc_nd,
             fparams_decay=build_adamw_fparams(sc, self.config, mx),
             fparams_nodecay=build_adamw_fparams(sc_nd, self.config, mx),
+            step_u_pair=(
+                build_adamw_step_u(step_bc, False, mx),
+                build_adamw_step_u(step_bc, True, mx),
+            ),
             fp32_scalars=_make_fp32_scalar_tuples(sc, mx),
             fp16_paths=[],
             mx=mx,
             tree_unflatten=tree_unflatten,
         )
 
-    def step_model(self, model: Any, grads: Any, *, lr: float | None = None) -> float:
-        """Apply one optimizer step updating trunk first, then FP32 islands by size."""
+    def step_model(
+        self,
+        model: Any,
+        grads: Any,
+        *,
+        lr: float | None = None,
+        consume_grads: bool = False,
+    ) -> float:
+        """Apply one optimizer step updating trunk chunks first, then small and giant FP32 islands."""
         mx, tree_flatten, tree_unflatten = _import_mlx_utils()
         self._last_lr = self._current_lr(self.step_num) if lr is None else float(lr)
         ctx = self._build_step_ctx(mx, tree_unflatten)
         flat_g = dict(tree_flatten(grads))
-        raw_groups = _group_tied_params(list(tree_flatten(model.trainable_parameters())))
-        groups = self._partition_groups(raw_groups, mx)
-        del raw_groups
-        while groups:
-            paths, param = groups.pop(0)
-            if (grad := _sum_tied_grads(paths, flat_g, mx)) is not None:
-                self._update_group(model, paths, param, grad, ctx)
-            del param
+        trunk_g, small_g, giant_g = self._split_groups(
+            _group_tied_params(list(tree_flatten(model.trainable_parameters()))), mx
+        )
+        while trunk_g:
+            if batch := _pop_chunk_with_grads(trunk_g, self.eval_chunk_size, flat_g, mx):
+                self._run_trunk_chunk(model, batch, grads, consume_grads, ctx)
+        small_k = len(small_g) if self.eval_chunk_size > 1 else 1
+        while small_g:
+            if batch := _pop_chunk_with_grads(small_g, small_k, flat_g, mx):
+                self._run_island_chunk(model, batch, grads, consume_grads, ctx)
+        while giant_g:
+            if batch := _pop_chunk_with_grads(giant_g, 1, flat_g, mx):
+                self._run_island_chunk(model, batch, grads, consume_grads, ctx)
         if ctx.fp16_paths and not self._warned_fp16:
             self._warned_fp16 = True
             _emit_fp16_warning(ctx.fp16_paths)

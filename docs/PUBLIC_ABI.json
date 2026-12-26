@@ -152,6 +152,12 @@
           "has_default": true,
           "kind": "KEYWORD_ONLY",
           "name": "fp32_island_fn"
+        },
+        {
+          "default_canonical": "8",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "eval_chunk_size"
         }
       ]
     },
