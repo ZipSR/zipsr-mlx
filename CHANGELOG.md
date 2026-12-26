@@ -2,6 +2,13 @@
 
 All notable changes to `zipsr-mlx` are documented in this file.
 
+## [0.1.0.post1] - 2026-12-26
+
+### Changed (Metadata & Documentation Refresh Only)
+- Removed the stale `Pre-PyPI` notice from `README.md` and `llms.txt` so the PyPI project landing page leads with `pip install zipsr-mlx` and `pip install "zipsr-mlx[lm]"`.
+- Switched `.github/workflows/ci-package.yml` clean-venv smoke assertion from a hardcoded `"0.1.0"` string to dynamic `importlib.metadata.version("zipsr-mlx")` matching.
+- Zero kernel, numerical, public ABI, or runtime-dependency changes vs `0.1.0`.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

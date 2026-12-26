@@ -83,6 +83,7 @@ jobs:
             (
               cd "${RUNNER_TEMP}"
               ABI_JSON="${ABI_PATH}" "${VENV}/bin/python" -I -B - <<'PY'
+          import importlib.metadata as im
           import importlib.resources as ir
           import json
           import os
@@ -90,7 +91,7 @@ jobs:
 
           import zipsr_mlx
 
-          assert zipsr_mlx.__version__ == "0.1.0", zipsr_mlx.__version__
+          assert zipsr_mlx.__version__ == im.version("zipsr-mlx"), zipsr_mlx.__version__
           assert "mlx" not in sys.modules, "Unexpected mlx import"
           assert "torch" not in sys.modules, "Unexpected torch import"
           assert ir.files("zipsr_mlx").joinpath("py.typed").is_file()
