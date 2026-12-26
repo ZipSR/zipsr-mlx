@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from .kernels.metal_dispatch import metal_kernels_available as metal_kernels_available
     from .optim.adamw import ZipSRAdamW as ZipSRAdamW
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 _PUBLIC_EXPORTS: dict[str, tuple[str, str]] = {
     "StepScalars": (".core.policy", "StepScalars"),

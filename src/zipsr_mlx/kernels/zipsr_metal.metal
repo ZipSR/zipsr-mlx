@@ -372,8 +372,9 @@ kernel void zipsr_muon_int8_ue8m0_kernel(
     }
 }
 
-// Kernel 3: Block-128 NF4 + Dyn4 division-free ZipSR-AdamW BF16-SR step.
-// One threadgroup of 128 threads handles one 128-element block (64 packed bytes).
+// Kernel 3: Block-128 NF4 + Dyn4 division-free ZipSR-AdamW BF16-SR step (64t x 2 elems).
+// One threadgroup of 64 threads (2 SIMD-32 groups) handles one 128-element block (64 pairs).
+// Scalar paired loads keep sliced unaligned buffers safe; ushort BF16 bit-ops avoid M3 bug.
 // Separate read-only input slots (0..5) and output slots (6..10) allow safe aliasing
 // (in == out via is_donatable() + copy_shared_buffer) AND safe non-donated fallback.
 kernel void zipsr_adamw_nf4_dyn4_step_kernel(
@@ -411,109 +412,164 @@ kernel void zipsr_adamw_nf4_dyn4_step_kernel(
     uint blk_id                 [[threadgroup_position_in_grid]],
     uint tid                    [[thread_index_in_threadgroup]]
 ) {
-    threadgroup float s_m[128];
-    threadgroup float s_v[128];
-    threadgroup uint s_qm[128];
-    threadgroup uint s_qv[128];
+    threadgroup float s_red[4];
+    threadgroup uint s_red_u[2];
 
-    // Threadgroup-uniform guard so all 128 threads reach every barrier together.
+    // Threadgroup-uniform guard (numel % 128 == 0 guarantees all 64 pairs are valid).
     if (blk_id * 128u >= numel) {
         return;
     }
-    uint idx = blk_id * 128u + tid;
-    bool valid = (idx < numel);
-    uint pair_idx = idx >> 1u;
-    uint is_hi = idx & 1u;
+    uint sg_id = tid >> 5u;
+    uint lane = tid & 31u;
+    uint pair_idx = blk_id * 64u + tid;
+    uint idx0 = blk_id * 128u + tid * 2u;
+    uint idx1 = idx0 + 1u;
 
-    // Load all inputs into registers before any output store (race-free when in == out).
-    float w_f32 = valid ? bf16_u16_to_fp32(p_in[idx]) : 0.0f;
-    float g_f32 = valid ? load_grad_f32(g_in[idx]) : 0.0f;
+    // Scalar paired loads (immune to non-4/8B-aligned sliced array offsets; race-free if in == out).
+    ushort p0_u = p_in[idx0];
+    ushort p1_u = p_in[idx1];
+    float g0 = load_grad_f32(g_in[idx0]);
+    float g1 = load_grad_f32(g_in[idx1]);
+    float ms_prev = (is_first == 0u) ? ms_in[blk_id] : 0.0f;
+    float vs_prev = (is_first == 0u) ? vs_in[blk_id] : 0.0f;
 
-    float m_prev = 0.0f;
-    float v_prev = 0.0f;
-    if (is_first == 0u && valid) {
+    bool nz_g = ((as_type<uint>(g0) & 0x7FFFFFFFu) != 0u) ||
+                ((as_type<uint>(g1) & 0x7FFFFFFFu) != 0u);
+    bool p_special = ((p0_u & 0x7F80u) == 0x7F80u) || ((p1_u & 0x7F80u) == 0x7F80u) ||
+                     (p0_u == 0x8000u) || (p1_u == 0x8000u);
+    bool state_zero = (is_first == 1u) || ((ms_prev == 0.0f) && (vs_prev == 0.0f));
+    bool cold_lane = (lr_wd_host == 0.0f) && !nz_g && !p_special && state_zero;
+
+    float m_prev0 = 0.0f;
+    float m_prev1 = 0.0f;
+    float v_prev0 = 0.0f;
+    float v_prev1 = 0.0f;
+    if (is_first == 0u) {
         uint mp = uint(mq_in[pair_idx]);
         uint vp = uint(vq_in[pair_idx]);
-        uint mq_code = is_hi ? ((mp >> 4u) & 0xFu) : (mp & 0xFu);
-        uint vq_code = is_hi ? ((vp >> 4u) & 0xFu) : (vp & 0xFu);
-        m_prev = NF4_LEVELS[mq_code] * ms_in[blk_id];
-        v_prev = DYN4_LEVELS[vq_code] * vs_in[blk_id];
+        m_prev0 = NF4_LEVELS[mp & 0xFu] * ms_prev;
+        m_prev1 = NF4_LEVELS[(mp >> 4u) & 0xFu] * ms_prev;
+        v_prev0 = DYN4_LEVELS[vp & 0xFu] * vs_prev;
+        v_prev1 = DYN4_LEVELS[(vp >> 4u) & 0xFu] * vs_prev;
     }
 
-    float m_new = beta1 * m_prev + one_m_beta1 * g_f32;
-    float v_new = beta2 * v_prev + one_m_beta2 * (g_f32 * g_f32);
-    float v_pos = max(v_new, 0.0f);
-    float sqrt_v_bc2 = sqrt(v_pos) * inv_sqrt_bc2;
-    float den = sqrt_v_bc2 + eps;
-    float inv_den = 1.0f / den;
-    float upd = (m_new * inv_bc1) * inv_den;
+    float m0 = beta1 * m_prev0 + one_m_beta1 * g0;
+    float m1 = beta1 * m_prev1 + one_m_beta1 * g1;
+    float v_raw0 = beta2 * v_prev0 + one_m_beta2 * (g0 * g0);
+    float v_raw1 = beta2 * v_prev1 + one_m_beta2 * (g1 * g1);
+    float v_pos0 = (v_raw0 != v_raw0) ? NAN : max(v_raw0, 0.0f);
+    float v_pos1 = (v_raw1 != v_raw1) ? NAN : max(v_raw1, 0.0f);
+    float sqrt_v0 = sqrt(v_pos0) * inv_sqrt_bc2;
+    float sqrt_v1 = sqrt(v_pos1) * inv_sqrt_bc2;
+    float inv_den0 = 1.0f / (sqrt_v0 + eps);
+    float inv_den1 = 1.0f / (sqrt_v1 + eps);
+    float upd0 = (m0 * inv_bc1) * inv_den0;
+    float upd1 = (m1 * inv_bc1) * inv_den1;
 
-    // Optional Cautious Block-128 sign mask (matches apply_cautious_block128).
-    bool aligned = valid && ((m_new * g_f32) > 0.0f);
-    s_m[tid] = aligned ? 1.0f : 0.0f;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (use_cautious != 0u) {
-        for (uint stride = 64u; stride > 0u; stride >>= 1u) {
-            if (tid < stride) {
-                s_m[tid] += s_m[tid + stride];
+    // Barrier 1: packed uint simd_sum(aligned) + simd_all(cold_lane) (zero extra barrier on hot).
+    bool aligned0 = (m0 * g0) > 0.0f;
+    bool aligned1 = (m1 * g1) > 0.0f;
+    if ((use_cautious != 0u) || (lr_wd_host == 0.0f)) {
+        uint sg_cnt = simd_sum(uint(aligned0) + uint(aligned1));
+        bool sg_cold = simd_all(cold_lane);
+        if (lane == 0u) {
+            s_red_u[sg_id] = sg_cnt | (sg_cold ? 256u : 0u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        uint r0 = s_red_u[0];
+        uint r1 = s_red_u[1];
+        if ((lr_wd_host == 0.0f) && ((r0 & r1 & 256u) != 0u)) {
+            // 0-bit exact cold block (wd == 0, all zero grad, zero prior state, finite weight).
+            p_out[idx0] = p0_u;
+            p_out[idx1] = p1_u;
+            mq_out[pair_idx] = uchar(0x77u);
+            vq_out[pair_idx] = uchar(0x00u);
+            if (tid == 0u) {
+                ms_out[blk_id] = GUARDED_ABSMAX_EPS;
+                vs_out[blk_id] = GUARDED_ABSMAX_EPS;
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            return;
         }
-        float phi = max(s_m[0] * (1.0f / 128.0f), cautious_min_phi);
-        upd = aligned ? (upd / phi) : 0.0f;
-    }
-
-    uint4 r = philox4x32_7(seed_lo, seed_hi, pair_idx, 0u, step_lo, step_hi, n_rounds);
-    uint r16 = is_hi ? ((r.x >> 16u) & 0xFFFFu) : (r.x & 0xFFFFu);
-    float w_dec = w_f32 - lr_wd_host * w_f32;
-    float w_ideal = (lr != 0.0f) ? (w_dec - lr * upd) : w_dec;
-
-    // Finish reading all threadgroup inputs (including odd/even neighbor mq_in/vq_in & ms_in/vs_in)
-    // before writing back to potentially aliased output buffers.
-    s_m[tid] = valid ? fabs(m_new) : 0.0f;
-    s_v[tid] = valid ? v_pos : 0.0f;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
-        if (tid < stride) {
-            s_m[tid] = max(s_m[tid], s_m[tid + stride]);
-            s_v[tid] = max(s_v[tid], s_v[tid + stride]);
+        if (use_cautious != 0u) {
+            float phi = max(float((r0 & 255u) + (r1 & 255u)) * (1.0f / 128.0f), cautious_min_phi);
+            upd0 = aligned0 ? (upd0 / phi) : 0.0f;
+            upd1 = aligned1 ? (upd1 / phi) : 0.0f;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    float m_sc_new = clamp(s_m[0], GUARDED_ABSMAX_EPS, FP32_MAX_VAL);
-    float v_sc_new = clamp(s_v[0], GUARDED_ABSMAX_EPS, FP32_MAX_VAL);
-    float inv_m_sc = 1.0f / m_sc_new;
-    float inv_v_sc = 1.0f / v_sc_new;
-    float scale_sqrt_bc2 = sqrt(v_sc_new) * inv_sqrt_bc2;
-    float inv_scale_sqrt_bc2 = 1.0f / max(scale_sqrt_bc2, 1e-30f);
-
-    uint qm = 0u;
-    if (m_nf4_sr != 0u) {
-        float um = float(is_hi ? ((r.w >> 16u) & 0xFFFFu) : (r.w & 0xFFFFu)) * 1.52587890625e-05f;
-        qm = quantize_nf4_sr_code(m_new, inv_m_sc, um);
-    } else {
-        qm = quantize_nf4_rtn_code(m_new, inv_m_sc);
+    // Barrier 2: NaN-guarded simd_max for amax(m) / amax(v) + mem_device aliasing fence.
+    float lm = ((m0 != m0) || (m1 != m1)) ? NAN : max(fabs(m0), fabs(m1));
+    float lv = ((v_pos0 != v_pos0) || (v_pos1 != v_pos1)) ? NAN : max(v_pos0, v_pos1);
+    float sg_m = simd_any(lm != lm) ? NAN : simd_max(lm);
+    float sg_v = simd_any(lv != lv) ? NAN : simd_max(lv);
+    if (lane == 0u) {
+        s_red[sg_id] = sg_m;
+        s_red[sg_id + 2u] = sg_v;
     }
-    uint rv = is_hi ? ((r.z >> 8u) & 0xFFFFFFu) : ((r.y >> 8u) & 0xFFFFFFu);
-    float uv = float(rv) * 5.960464477539063e-08f;
-    uint qv = dyn4_sr_quant_nodiv(
-        v_pos, sqrt_v_bc2, inv_den, v_sc_new, inv_v_sc,
-        scale_sqrt_bc2, inv_scale_sqrt_bc2, eps, uv
-    );
-    s_qm[tid] = valid ? (qm & 0xFu) : 0u;
-    s_qv[tid] = valid ? (qv & 0xFu) : 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
 
-    if (valid) {
-        p_out[idx] = fp32_to_bf16_sr_u16(w_ideal, r16);
+    float m_sc_new = 0.0f;
+    float v_sc_new = 0.0f;
+    float inv_m_sc = 0.0f;
+    float inv_v_sc = 0.0f;
+    float scale_sqrt_bc2 = 0.0f;
+    float inv_scale_sqrt_bc2 = 0.0f;
+    if (lane == 0u) {
+        float bm0 = s_red[0];
+        float bm1 = s_red[1];
+        float bv0 = s_red[2];
+        float bv1 = s_red[3];
+        float blk_m = ((bm0 != bm0) || (bm1 != bm1)) ? NAN : max(bm0, bm1);
+        float blk_v = ((bv0 != bv0) || (bv1 != bv1)) ? NAN : max(bv0, bv1);
+        m_sc_new = (blk_m != blk_m) ? NAN : clamp(blk_m, GUARDED_ABSMAX_EPS, FP32_MAX_VAL);
+        v_sc_new = (blk_v != blk_v) ? NAN : clamp(blk_v, GUARDED_ABSMAX_EPS, FP32_MAX_VAL);
+        inv_m_sc = 1.0f / m_sc_new;
+        inv_v_sc = 1.0f / v_sc_new;
+        scale_sqrt_bc2 = sqrt(v_sc_new) * inv_sqrt_bc2;
+        inv_scale_sqrt_bc2 = 1.0f / max(scale_sqrt_bc2, 1e-30f);
     }
+    m_sc_new = simd_broadcast_first(m_sc_new);
+    v_sc_new = simd_broadcast_first(v_sc_new);
+    inv_m_sc = simd_broadcast_first(inv_m_sc);
+    inv_v_sc = simd_broadcast_first(inv_v_sc);
+    scale_sqrt_bc2 = simd_broadcast_first(scale_sqrt_bc2);
+    inv_scale_sqrt_bc2 = simd_broadcast_first(inv_scale_sqrt_bc2);
+
+    // Single Philox-4x32-7 call per pair (ALU halved, 0-bit identical).
+    uint4 r = philox4x32_7(seed_lo, seed_hi, pair_idx, 0u, step_lo, step_hi, n_rounds);
+    float w0 = bf16_u16_to_fp32(p0_u);
+    float w1 = bf16_u16_to_fp32(p1_u);
+    float w0_dec = w0 - lr_wd_host * w0;
+    float w1_dec = w1 - lr_wd_host * w1;
+    float w0_ideal = (lr != 0.0f) ? (w0_dec - lr * upd0) : w0_dec;
+    float w1_ideal = (lr != 0.0f) ? (w1_dec - lr * upd1) : w1_dec;
+
+    uint qm0 = 0u;
+    uint qm1 = 0u;
+    if (m_nf4_sr != 0u) {
+        qm0 = quantize_nf4_sr_code(m0, inv_m_sc, float(r.w & 0xFFFFu) * 1.52587890625e-05f);
+        qm1 = quantize_nf4_sr_code(m1, inv_m_sc, float((r.w >> 16u) & 0xFFFFu) * 1.52587890625e-05f);
+    } else {
+        qm0 = quantize_nf4_rtn_code(m0, inv_m_sc);
+        qm1 = quantize_nf4_rtn_code(m1, inv_m_sc);
+    }
+    float uv0 = float((r.y >> 8u) & 0xFFFFFFu) * 5.960464477539063e-08f;
+    float uv1 = float((r.z >> 8u) & 0xFFFFFFu) * 5.960464477539063e-08f;
+    uint qv0 = dyn4_sr_quant_nodiv(
+        v_pos0, sqrt_v0, inv_den0, v_sc_new, inv_v_sc,
+        scale_sqrt_bc2, inv_scale_sqrt_bc2, eps, uv0
+    );
+    uint qv1 = dyn4_sr_quant_nodiv(
+        v_pos1, sqrt_v1, inv_den1, v_sc_new, inv_v_sc,
+        scale_sqrt_bc2, inv_scale_sqrt_bc2, eps, uv1
+    );
+
+    p_out[idx0] = fp32_to_bf16_sr_u16(w0_ideal, r.x & 0xFFFFu);
+    p_out[idx1] = fp32_to_bf16_sr_u16(w1_ideal, (r.x >> 16u) & 0xFFFFu);
+    mq_out[pair_idx] = uchar((qm0 & 0xFu) | ((qm1 & 0xFu) << 4u));
+    vq_out[pair_idx] = uchar((qv0 & 0xFu) | ((qv1 & 0xFu) << 4u));
     if (tid == 0u) {
         ms_out[blk_id] = m_sc_new;
         vs_out[blk_id] = v_sc_new;
-    }
-    if (is_hi == 0u && valid) {
-        mq_out[pair_idx] = uchar(s_qm[tid] | (s_qm[tid + 1u] << 4u));
-        vq_out[pair_idx] = uchar(s_qv[tid] | (s_qv[tid + 1u] << 4u));
     }
 }

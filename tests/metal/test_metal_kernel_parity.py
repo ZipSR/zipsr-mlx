@@ -252,3 +252,52 @@ def test_metal_bf16_sr_low_payload_nan_and_sub_ulp_wd() -> None:
     )
     mx.eval(*out_m)
     assert np.array_equal(np.array(out_m[0], dtype=np.uint16), ref[0])
+
+
+def test_metal_adamw_nan_neg0_and_cold_block_parity() -> None:
+    """Verify 64t Metal Kernel 3 matches CPU oracle 0-bit on NaN, -0.0f, and cold blocks."""
+    import mlx.core as mx
+
+    from zipsr_mlx.core.oracle import step_adamw_cpu_ref
+
+    z_q = np.zeros(64, dtype=np.uint8)
+    z_s = np.zeros(1, dtype=np.float32)
+    p_one = np.full(128, 0x3F80, dtype=np.uint16)
+    p_neg0 = np.full(128, 0x8000, dtype=np.uint16)
+    g_zero = np.zeros(128, dtype=np.float32)
+    g_neg0 = np.full(128, np.float32(-0.0), dtype=np.float32)
+    g_nan1 = np.zeros(128, dtype=np.float32)
+    g_nan1[17] = np.float32(np.nan)
+    g_nana = np.full(128, np.float32(np.nan), dtype=np.float32)
+    cfg0 = ZipSRConfig(learning_rate=1e-3, weight_decay=0.0, seed=7)
+    cfg0_nc = ZipSRConfig(learning_rate=1e-3, weight_decay=0.0, use_cautious=False, seed=7)
+    cfg_wd = ZipSRConfig(learning_rate=1e-2, weight_decay=0.1, seed=7)
+    cases = [
+        (p_one, g_nan1, cfg0),
+        (p_one, g_nan1, cfg0_nc),
+        (p_one, g_nana, cfg0),
+        (p_one, g_neg0, cfg0),
+        (p_neg0, g_zero, cfg0),
+        (p_one, g_zero, cfg_wd),
+    ]
+    dtypes = (np.uint16, np.uint8, np.float32, np.uint8, np.float32)
+    for p_arr, g_arr, cfg in cases:
+        ref = step_adamw_cpu_ref(p_arr, g_arr, z_q, z_s, z_q, z_s, step=1, cfg=cfg)
+        out_m = launch_adamw_block128(
+            mx.array(p_arr),
+            mx.array(g_arr),
+            (mx.array(z_q), mx.array(z_s), mx.array(z_q), mx.array(z_s)),
+            numel=128,
+            scalars=compute_step_scalars(cfg, step=1),
+            seed=cfg.seed,
+            step=1,
+            is_first=True,
+            cfg=cfg,
+        )
+        mx.eval(*out_m)
+        for got_mx, ref_np, dt in zip(out_m, ref, dtypes):
+            got_np = np.array(got_mx, dtype=dt)
+            if dt == np.float32:
+                assert np.array_equal(got_np, ref_np, equal_nan=True)
+            else:
+                assert np.array_equal(got_np, ref_np)

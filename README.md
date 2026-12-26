@@ -14,7 +14,7 @@ Apple Silicon Macs pair large unified memory (16–512 GB) with 120–800 GB/s s
   <img alt="ZipSR-MLX Apple M4 16 GB Stage-0 Scaling Overview" src="assets/hero-mechanism.svg" width="840">
 </p>
 
-*Code-size transparency: the `<1,500 LOC` badge in the `v0.1.0` Stage-0 overview figure above reflected the initial `v0.1.0` core Python library (`1,360` LOC). In `v0.1.1` (adding compiled FP32 islands, native BF16 gradients, 3D/4D MoE policy, bounded cautious scaling, and Schema v1 checkpointing), the core Python library is `1,995` physical LOC (`1,631` non-blank/non-comment LOC) across `src/zipsr_mlx/{__init__.py,core,kernels,optim}`. Full source totals: `2,254` shipped Python LOC (`1,816` non-blank/non-comment, `+259` physical LOC in `cli/`), `2,327` total `src/zipsr_mlx/**/*.py` LOC (`+73` physical LOC in wheel-excluded `staging/`), plus `519` LOC in `src/zipsr_mlx/kernels/zipsr_metal.metal`.*
+*Code-size transparency: the `<1,500 LOC` badge in the `v0.1.0` Stage-0 overview figure above reflected the initial `v0.1.0` core Python library (`1,360` LOC). In `v0.1.2` (building on `v0.1.1` with island-last scheduling, hoisted step `fparams`, unconditional MoE `.gate.` router protection, and the 64-thread SIMD Metal Kernel 3), the core Python library is `2,056` physical LOC (`1,685` non-blank/non-comment LOC) across `src/zipsr_mlx/{__init__.py,core,kernels,optim}`. Full source totals: `2,315` shipped Python LOC (`1,870` non-blank/non-comment, `+259` physical LOC in `cli/`), `2,388` total `src/zipsr_mlx/**/*.py` LOC (`+73` physical LOC in wheel-excluded `staging/`), plus `575` LOC in `src/zipsr_mlx/kernels/zipsr_metal.metal`.*
 
 ## Installation
 
@@ -29,8 +29,8 @@ pip install "zipsr-mlx[lm]"
 Secondary install options (GitHub Release wheel or local source checkout):
 
 ```bash
-# From the GitHub Release v0.1.1 wheel:
-pip install https://github.com/a2o-labs/zipsr-mlx/releases/download/v0.1.1/zipsr_mlx-0.1.1-py3-none-any.whl
+# From the GitHub Release v0.1.2 wheel:
+pip install https://github.com/a2o-labs/zipsr-mlx/releases/download/v0.1.2/zipsr_mlx-0.1.2-py3-none-any.whl
 
 # Or from a local source checkout:
 git clone https://github.com/a2o-labs/zipsr-mlx.git
@@ -66,9 +66,11 @@ print(opt.learning_rate, opt.memory_summary())
 #  "fp32_island_tensors": 142, "fp32_island_params": 233518592}
 ```
 
-### `v0.1.1` API Boundaries & `v0.2` Roadmap
+### `v0.1.2` API Boundaries, Memory Tuning & `v0.2` Roadmap
 
-- **Custom loop vs `mlx_lm.tuner.trainer.train()`**: `ZipSRAdamW` evaluates and updates each parameter leaf immediately (`mx.eval` + per-leaf `model.update` + `del param`) so isolated optimizer steps stay at `peak/active = 1.012x–1.022x` instead of doubling via whole-graph copy-on-write, while `v0.1.1` fuses FP32-island updates via `mx.compile(..., shapeless=True)` and accepts native BF16 gradients (`8.125 B/p` Metal traffic). In `v0.1.x`, `ZipSRAdamW` does **not** subclass `mlx.optimizers.Optimizer` and **cannot** be passed directly into `mlx_lm.tuner.trainer.train()` (which wraps `optimizer.update` inside `mx.compile`). Learning-rate callables follow MLX's `0`-based step convention (`step0 = 0, 1, ...`).
+- **`v0.1.2` runtime & kernel improvements**: `step_model` updates 4-bit BF16 trunk groups first and FP32 islands last (sorted ascending by `size`, preserving per-leaf `model.update` + immediate `del`); `fparams` are hoisted to `2` arrays per step (decay and no-decay) with per-parameter cached `(dims, seed_lo, seed_hi)`; exact `"gate"` routers under MoE contexts are protected unconditionally (`>256` experts) with a `min(shape) <= 512` non-MoE fallback; and Metal Kernel 3 runs `64` threads x `2` elements (`simd_sum(uint)`, `NaN`-guarded `simd_max`, `lane == 0u` + `simd_broadcast_first`, `2` barriers, `s_red[4]` / `s_red_u[2]`, exact `0-bit` cold-block skip only when `wd == 0`, finite non-`-0.0` weights, zero grad, and zero state).
+- **`16 GB` M4 anti-paging guidance**: Set `mx.set_cache_limit(256 * 1024 * 1024)` (up to `512 * 1024 * 1024`) to bound freed-buffer retention and keep `mx.set_wired_limit` at or below `0.75 * max_recommended_working_set_size` (`~8 GB` on a `16 GB` M4). Avoid raising `sysctl iogpu.wired_limit_mb` to `12288–14336`, which starves macOS page cache and triggers swap thrashing.
+- **Custom loop vs `mlx_lm.tuner.trainer.train()`**: `ZipSRAdamW` evaluates and updates each parameter leaf immediately (`mx.eval` + per-leaf `model.update` + `del param`) so isolated optimizer steps stay at `peak/active = 1.012x–1.022x` instead of doubling via whole-graph copy-on-write, while fusing FP32-island updates via `mx.compile(..., shapeless=True)` and accepting native BF16 gradients (`8.125 B/p` Metal traffic). In `v0.1.x`, `ZipSRAdamW` does **not** subclass `mlx.optimizers.Optimizer` and **cannot** be passed directly into `mlx_lm.tuner.trainer.train()` (which wraps `optimizer.update` inside `mx.compile`). Learning-rate callables follow MLX's `0`-based step convention (`step0 = 0, 1, ...`).
 - **Automatic protections & 3D/4D MoE support**: 2D trunk weights and 3D/4D `SwitchLinear` MoE weights whose per-expert slice is block-128 aligned (`math.prod(shape[1:]) % 128 == 0`) use 4-bit ZipSR state; embeddings, final output heads, norms, MoE routers (`gate` / `shared_expert_gate`) / `.bias` / `.scales` / `.biases`, 3D/4D convolution paths, non-`bfloat16` weights (with a single-shot `float16` fallback warning), and unaligned tensors stay on a compiled FP32 island. Callers can customize routing via `fp32_island_fn` (hard alignment invariants remain enforced) and opt into bounded cautious scaling via `cautious_max_scale` (`None` default preserves `v0.1.0` 0-bit parity; `4.0` recommended for sparse/RL/noisy fine-tuning). 1D norms/biases skip weight decay; tied weights are deduplicated by object identity (`id(p)`) with on-demand FP32 summed gradients and unioned path protections; per-tensor Philox seeds use 64-bit FNV-1a.
 - **Muon primitive kernel (not a full optimizer wrapper)**: `v0.1.x` ships the FTZ-safe INT8-RTN + UE8M0 Metal 3.1 kernel (`launch_muon_int8`) and CPU reference (`step_muon_int8_cpu_ref`), not a full `ZipSRMuon` optimizer class with Newton-Schulz orthogonalization.
 - **Checkpointing (shipped in `v0.1.1`)**: fail-closed Schema v1 `state_dict()` / `load_state_dict()` returning pure JSON metadata (`meta`) and a flat MLX tensor dictionary (`tensors`, ready for `mx.save_safetensors` / `mx.load`, zero `pickle`), with atomic restore and pre-step shape/size/dtype validation.

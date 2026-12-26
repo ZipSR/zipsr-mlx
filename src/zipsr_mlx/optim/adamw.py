@@ -27,7 +27,11 @@ from ..core.policy import (
     is_fp32_island,
     is_no_decay_param,
 )
-from ..kernels.metal_dispatch import launch_adamw_block128
+from ..kernels.metal_dispatch import (
+    build_adamw_dims_seed,
+    build_adamw_fparams,
+    launch_adamw_block128,
+)
 from .checkpoint import export_state_dict, import_state_dict
 
 LrOrSchedule = Union[float, Callable[[int], float]]
@@ -176,6 +180,9 @@ def _validate_cached_fp32_state(
 class _StepContext:
     step_bc: int
     sc: StepScalars
+    sc_nodecay: StepScalars
+    fparams_decay: Any
+    fparams_nodecay: Any
     fp32_scalars: tuple[tuple[Any, ...], tuple[Any, ...]]
     fp16_paths: list[str]
     mx: Any
@@ -236,6 +243,7 @@ class ZipSRAdamW:
         self.fp32_tensors = 0
         self.zipsr_params = 0
         self.fp32_params = 0
+        self._static_param_cache: dict[tuple[str, int, int], tuple[Any, int, int]] = {}
 
     @property
     def learning_rate(self) -> float:
@@ -254,6 +262,7 @@ class ZipSRAdamW:
         g: Any,
         step_bc: int,
         scalars: StepScalars,
+        fparams: Any | None = None,
     ) -> Any:
         mx, _, _ = _import_mlx_utils()
         _validate_grad_shape(name, p, g)
@@ -264,6 +273,11 @@ class ZipSRAdamW:
         if not is_first:
             _validate_cached_q_state(name, self.q_state[name], numel, mx)
         seed = _stable_param_seed(self.config.seed, name)
+        cache_key = (name, numel, id(mx))
+        cached = self._static_param_cache.get(cache_key)
+        if cached is None:
+            cached = build_adamw_dims_seed(numel, seed, mx)
+            self._static_param_cache[cache_key] = cached
         out = launch_adamw_block128(
             p.reshape((-1,)).view(mx.uint16),
             g.reshape((-1,)),
@@ -274,6 +288,8 @@ class ZipSRAdamW:
             step=step_bc,
             is_first=is_first,
             cfg=self.config,
+            fparams=fparams,
+            static_cache=cached,
         )
         p_new = out[0].view(mx.bfloat16).reshape(p.shape)
         mx.eval(p_new, *out[1:])
@@ -313,6 +329,20 @@ class ZipSRAdamW:
         self.fp32_state[name] = (w32_new, m32_new, v32_new)
         return p_new
 
+    def _is_group_island(self, paths: list[str], p: Any, mx: Any) -> bool:
+        shape = tuple(p.shape)
+        if p.dtype != mx.bfloat16:
+            return True
+        return any(
+            is_fp32_island(
+                p_path,
+                shape,
+                block_size=self.config.block_size,
+                fp32_island_fn=self._fp32_island_fn,
+            )
+            for p_path in paths
+        )
+
     def _update_single(self, paths: list[str], p: Any, g: Any, ctx: _StepContext) -> Any:
         key, shape = paths[0], tuple(p.shape)
         in_island = any(
@@ -331,14 +361,9 @@ class ZipSRAdamW:
         if in_island or p.dtype != ctx.mx.bfloat16:
             scalars_t = ctx.fp32_scalars[1] if no_decay else ctx.fp32_scalars[0]
             return self._step_fp32_param(key, p, g, scalars_t, ctx.mx)
-        sc = ctx.sc
-        if no_decay and sc.lr_wd_host != 0.0:
-            sc = compute_step_scalars(
-                dataclasses.replace(self.config, weight_decay=0.0),
-                ctx.step_bc,
-                lr_override=self._last_lr,
-            )
-        return self._step_zipsr_param(key, p, g, ctx.step_bc, sc)
+        sc = ctx.sc_nodecay if no_decay else ctx.sc
+        fp_arr = ctx.fparams_nodecay if no_decay else ctx.fparams_decay
+        return self._step_zipsr_param(key, p, g, ctx.step_bc, sc, fparams=fp_arr)
 
     def _update_group(
         self, model: Any, paths: list[str], param: Any, grad: Any, ctx: _StepContext
@@ -347,21 +372,48 @@ class ZipSRAdamW:
         model.update(ctx.tree_unflatten([(path, p_new) for path in paths]))
         del param, grad, p_new
 
-    def step_model(self, model: Any, grads: Any, *, lr: float | None = None) -> float:
-        """Apply one optimizer step updating each parameter leaf immediately to avoid CoW."""
-        mx, tree_flatten, tree_unflatten = _import_mlx_utils()
-        self._last_lr = self._current_lr(self.step_num) if lr is None else float(lr)
-        sc = compute_step_scalars(self.config, self.step_num + 1, lr_override=self._last_lr)
-        ctx = _StepContext(
-            step_bc=self.step_num + 1,
+    def _partition_groups(
+        self, groups: list[tuple[list[str], Any]], mx: Any
+    ) -> list[tuple[list[str], Any]]:
+        trunk_groups: list[tuple[list[str], Any]] = []
+        island_groups: list[tuple[list[str], Any]] = []
+        for paths, param in groups:
+            if self._is_group_island(paths, param, mx):
+                island_groups.append((paths, param))
+            else:
+                trunk_groups.append((paths, param))
+        island_groups.sort(key=lambda item: int(item[1].size))
+        return trunk_groups + island_groups
+
+    def _build_step_ctx(self, mx: Any, tree_unflatten: Any) -> _StepContext:
+        step_bc = self.step_num + 1
+        sc = compute_step_scalars(self.config, step_bc, lr_override=self._last_lr)
+        sc_nd = compute_step_scalars(
+            dataclasses.replace(self.config, weight_decay=0.0),
+            step_bc,
+            lr_override=self._last_lr,
+        )
+        return _StepContext(
+            step_bc=step_bc,
             sc=sc,
+            sc_nodecay=sc_nd,
+            fparams_decay=build_adamw_fparams(sc, self.config, mx),
+            fparams_nodecay=build_adamw_fparams(sc_nd, self.config, mx),
             fp32_scalars=_make_fp32_scalar_tuples(sc, mx),
             fp16_paths=[],
             mx=mx,
             tree_unflatten=tree_unflatten,
         )
+
+    def step_model(self, model: Any, grads: Any, *, lr: float | None = None) -> float:
+        """Apply one optimizer step updating trunk first, then FP32 islands by size."""
+        mx, tree_flatten, tree_unflatten = _import_mlx_utils()
+        self._last_lr = self._current_lr(self.step_num) if lr is None else float(lr)
+        ctx = self._build_step_ctx(mx, tree_unflatten)
         flat_g = dict(tree_flatten(grads))
-        groups = _group_tied_params(list(tree_flatten(model.trainable_parameters())))
+        raw_groups = _group_tied_params(list(tree_flatten(model.trainable_parameters())))
+        groups = self._partition_groups(raw_groups, mx)
+        del raw_groups
         while groups:
             paths, param = groups.pop(0)
             if (grad := _sum_tied_grads(paths, flat_g, mx)) is not None:

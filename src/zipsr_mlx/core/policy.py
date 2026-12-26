@@ -240,11 +240,14 @@ def _is_final_output_head(segs: list[str]) -> bool:
 
 
 def _is_moe_protected_param(segs: list[str], shape: tuple[int, ...]) -> bool:
-    if segs[-1] in _MOE_PARAM_LEAVES and any(s in _MOE_CONTEXT_SEGMENTS for s in segs[:-1]):
+    has_moe_ctx = any(s in _MOE_CONTEXT_SEGMENTS for s in segs[:-1])
+    if segs[-1] in _MOE_PARAM_LEAVES and has_moe_ctx:
         return True
     if "shared_expert_gate" in segs:
         return True
-    return len(shape) == 2 and min(shape) <= 256 and ("gate" in segs)
+    if "gate" in segs and has_moe_ctx:
+        return True
+    return len(shape) == 2 and min(shape) <= 512 and ("gate" in segs)
 
 
 def _is_conv_3d_path(segs: list[str]) -> bool:

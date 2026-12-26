@@ -177,9 +177,9 @@ def get_muon_kernel() -> Any:
 
 
 def get_adamw_kernel(*, bf16_grad: bool = False) -> Any:
-    """Compile and cache block-128 NF4/Dyn4 ZipSR-AdamW Metal kernel (f32 or bf16 grad)."""
+    """Compile and cache 64t block-128 NF4/Dyn4 ZipSR-AdamW Metal kernel (f32 or bf16 grad)."""
     _, raw = _load_metal_parts()
-    cache_key = "zipsr_adamw_nf4_dyn4_v4_bf16g" if bf16_grad else "zipsr_adamw_nf4_dyn4_v4_f32g"
+    cache_key = "zipsr_adamw_nf4_dyn4_v5_bf16g" if bf16_grad else "zipsr_adamw_nf4_dyn4_v5_f32g"
     body = (
         "uint numel = dims[0];\n"
         "float lr = fparams[0], beta1 = fparams[1], beta2 = fparams[2], eps = fparams[3];\n"
@@ -234,30 +234,40 @@ def _validate_adamw_inputs(
             )
 
 
-def _pack_adamw_params(
-    scalars: StepScalars,
-    seed: int,
+def build_adamw_fparams(scalars: StepScalars, cfg: ZipSRConfig, mx: Any) -> Any:
+    """Build reusable 11-element FP32 parameter vector for one optimizer step."""
+    min_phi = compute_cautious_min_phi(cfg.cautious_max_scale, cfg.block_size)
+    vals = [*scalars.as_fparams_list(), min_phi]
+    arr_fn = getattr(mx, "array", None)
+    return arr_fn(vals, dtype=mx.float32) if callable(arr_fn) else vals
+
+
+def build_adamw_dims_seed(numel: int, seed: int, mx: Any) -> tuple[Any, int, int]:
+    """Build cached static (dims_array, seed_lo, seed_hi) tuple for a parameter."""
+    arr_fn = getattr(mx, "array", None)
+    dims = arr_fn([numel], dtype=mx.uint32) if callable(arr_fn) else [numel]
+    return dims, seed & 0xFFFFFFFF, (seed >> 32) & 0xFFFFFFFF
+
+
+def _pack_adamw_uparams(
+    seed_lo: int,
+    seed_hi: int,
     step: int,
     is_first: bool,
     cfg: ZipSRConfig,
     mx: Any,
-) -> tuple[Any, Any]:
-    min_phi = compute_cautious_min_phi(cfg.cautious_max_scale, cfg.block_size)
-    fparams = mx.array([*scalars.as_fparams_list(), min_phi], dtype=mx.float32)
-    uparams = mx.array(
-        [
-            seed & 0xFFFFFFFF,
-            (seed >> 32) & 0xFFFFFFFF,
-            step & 0xFFFFFFFF,
-            (step >> 32) & 0xFFFFFFFF,
-            1 if is_first else 0,
-            1 if cfg.use_cautious else 0,
-            1 if cfg.m_nf4_sr else 0,
-            cfg.n_rounds,
-        ],
-        dtype=mx.uint32,
-    )
-    return fparams, uparams
+) -> Any:
+    vals = [
+        seed_lo,
+        seed_hi,
+        step & 0xFFFFFFFF,
+        (step >> 32) & 0xFFFFFFFF,
+        1 if is_first else 0,
+        1 if cfg.use_cautious else 0,
+        1 if cfg.m_nf4_sr else 0,
+        cfg.n_rounds,
+    ]
+    return mx.array(vals, dtype=mx.uint32)
 
 
 def launch_adamw_block128(
@@ -271,8 +281,10 @@ def launch_adamw_block128(
     step: int,
     is_first: bool,
     cfg: ZipSRConfig,
+    fparams: Any | None = None,
+    static_cache: tuple[Any, int, int] | None = None,
 ) -> tuple[Any, Any, Any, Any, Any]:
-    """Launch one block-128 ZipSR-AdamW step on Apple Silicon Metal (native BF16 or FP32 grad)."""
+    """Launch one 64t block-128 ZipSR-AdamW step on Metal (native BF16 or FP32 grad)."""
     mx = _import_mlx()
     is_bf16_g = getattr(g_f32, "dtype", None) == mx.bfloat16
     g_buf = (
@@ -281,24 +293,18 @@ def launch_adamw_block128(
         else g_f32.reshape((-1,)).astype(mx.float32)
     )
     _validate_adamw_inputs(p_u16, g_buf, q_state, numel, mx)
-    fparams, uparams = _pack_adamw_params(scalars, seed, step, is_first, cfg, mx)
+    fp_arr = build_adamw_fparams(scalars, cfg, mx) if fparams is None else fparams
+    dims_arr, seed_lo, seed_hi = (
+        build_adamw_dims_seed(numel, seed, mx) if static_cache is None else static_cache
+    )
+    uparams = _pack_adamw_uparams(seed_lo, seed_hi, step, is_first, cfg, mx)
     nb = numel // 128
     return get_adamw_kernel(bf16_grad=is_bf16_g)(
-        inputs=[
-            p_u16,
-            g_buf,
-            q_state[0],
-            q_state[1],
-            q_state[2],
-            q_state[3],
-            mx.array([numel], dtype=mx.uint32),
-            fparams,
-            uparams,
-        ],
+        inputs=[p_u16, g_buf, *q_state, dims_arr, fp_arr, uparams],
         output_shapes=[(numel,), (numel // 2,), (nb,), (numel // 2,), (nb,)],
         output_dtypes=[mx.uint16, mx.uint8, mx.float32, mx.uint8, mx.float32],
-        grid=(numel, 1, 1),
-        threadgroup=(128, 1, 1),
+        grid=(numel // 2, 1, 1),
+        threadgroup=(64, 1, 1),
     )
 
 

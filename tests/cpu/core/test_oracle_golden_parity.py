@@ -143,3 +143,47 @@ def test_oracle_shape_guards_reject_invalid_inputs() -> None:
             np.zeros((128,), dtype=np.int8),
             np.full((1,), 127, dtype=np.uint8),
         )
+
+
+def test_adamw_oracle_nan_neg0_and_cold_block_edges() -> None:
+    """Verify single-NaN, all-NaN, -0.0f weight/grad, and cold-block wd==0 vs wd>0 behavior."""
+    p_one = np.full(128, 0x3F80, dtype=np.uint16)
+    p_neg0 = np.full(128, 0x8000, dtype=np.uint16)
+    g_zero = np.zeros(128, dtype=np.float32)
+    z64 = np.zeros(64, dtype=np.uint8)
+    z1 = np.zeros(1, dtype=np.float32)
+    cfg0 = ZipSRConfig(learning_rate=1e-3, weight_decay=0.0, seed=7)
+
+    # Single-NaN propagates NaN into block scales (cautious zeros update; non-cautious emits qNaN).
+    g_nan1 = np.zeros(128, dtype=np.float32)
+    g_nan1[17] = np.float32(np.nan)
+    o_c = step_adamw_cpu_ref(p_one, g_nan1, z64, z1, z64, z1, step=1, cfg=cfg0)
+    assert np.isnan(o_c[2][0]) and np.isnan(o_c[4][0])
+    assert int(o_c[0][17]) == 0x3F80
+
+    cfg0_nc = ZipSRConfig(learning_rate=1e-3, weight_decay=0.0, use_cautious=False, seed=7)
+    o_nc = step_adamw_cpu_ref(p_one, g_nan1, z64, z1, z64, z1, step=1, cfg=cfg0_nc)
+    assert np.isnan(o_nc[2][0]) and np.isnan(o_nc[4][0])
+    assert int(o_nc[0][0]) == 0x3F80 and int(o_nc[0][17]) == 0x7FC0
+
+    # All-NaN propagates NaN scales.
+    o_all = step_adamw_cpu_ref(
+        p_one, np.full(128, np.nan, dtype=np.float32), z64, z1, z64, z1, step=1, cfg=cfg0
+    )
+    assert np.isnan(o_all[2][0]) and np.isnan(o_all[4][0])
+
+    # Cold-block with -0.0f grad produces exact deterministic sentinel outputs.
+    o_neg_g = step_adamw_cpu_ref(
+        p_one, np.full(128, np.float32(-0.0), dtype=np.float32), z64, z1, z64, z1, step=1, cfg=cfg0
+    )
+    assert np.array_equal(o_neg_g[0], p_one)
+    assert np.all(o_neg_g[1] == 0x77) and np.all(o_neg_g[3] == 0x00)
+    assert float(o_neg_g[2][0]) == pytest.approx(1e-12, rel=0.0, abs=1e-18)
+    assert float(o_neg_g[4][0]) == pytest.approx(1e-12, rel=0.0, abs=1e-18)
+
+    # -0.0f weight yields +0.0f (0x0000) under w - (0 * w); wd>0 must mutate weights.
+    o_neg_w = step_adamw_cpu_ref(p_neg0, g_zero, z64, z1, z64, z1, step=1, cfg=cfg0)
+    assert np.all(o_neg_w[0] == 0x0000)
+    cfg_wd = ZipSRConfig(learning_rate=1e-2, weight_decay=0.1, seed=7)
+    o_wd = step_adamw_cpu_ref(p_one, g_zero, z64, z1, z64, z1, step=1, cfg=cfg_wd)
+    assert not np.array_equal(o_wd[0], p_one)

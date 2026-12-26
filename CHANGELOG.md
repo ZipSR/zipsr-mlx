@@ -2,6 +2,15 @@
 
 All notable changes to `zipsr-mlx` are documented in this file.
 
+## [0.1.2] - 2026-12-27
+
+### Added & Optimized
+- **Island-last optimizer scheduling (`ZipSRAdamW.step_model`)**: Partitions parameter groups so 4-bit BF16 trunk layers update first and FP32 islands update last sorted ascending by `size`, releasing trunk gradients via `flat_g.pop` before large `embed_tokens`/`lm_head` updates while preserving per-leaf `model.update` and immediate `del param, grad, p_new`.
+- **Hoisted step `fparams` & cached static dispatch tuples (`metal_dispatch.py` / `adamw.py`)**: Added `build_adamw_fparams` and `build_adamw_dims_seed`; `step_model` creates exactly `2` reusable 11-element FP32 `fparams` arrays per step (decay and no-decay) and caches `(dims, seed_lo, seed_hi)` per `(name, numel, id(mx))`, passing only dynamic `(step_lo, step_hi, is_first, ...)` per leaf.
+- **Unconditional MoE `.gate.` router protection (`core/policy.py`)**: Any exact `"gate"` segment under `_MOE_CONTEXT_SEGMENTS` is now protected unconditionally (lifting the `<= 256` cap to cover `384`/`512`+ expert routers without false-matching `gate_proj`), and the non-MoE 2D fallback is widened to `min(shape) <= 512`. Defaults `cautious_max_scale=None` and `m_nf4_sr=False` remain unchanged for `v0.1.x` 0-bit parity.
+- **64-thread x 2-element Metal 3.1 Kernel 3 (`zipsr_adamw_nf4_dyn4_v5_{bf16g,f32g}`)**: Switched to `grid=(numel // 2, 1, 1), threadgroup=(64, 1, 1)` with one `philox4x32_7` call per pair, scalar paired loads, permanent `ushort` BF16 bit-ops + `compile_options={"math_mode": "safe"}`, disjoint `s_red[4]` (`16 B`) + `s_red_u[2]` (`8 B`) shared reductions (replacing `s_m`/`s_v`/`s_qm`/`s_qv`), packed `simd_sum(uint)` cautious alignment + `simd_all` cold-block flag, `NaN`-propagating `simd_any`/`simd_max` scale reduction, `lane == 0u` + `simd_broadcast_first` (exact `2` barriers total), and `0-bit` exact cold-block output writeback guarded strictly to `lr_wd_host == 0.0f && all_zero_grad && finite_non_neg0_weights && zero_prior_state`.
+- **Documentation & tests**: Documented `16 GB` M4 anti-paging limits (`mx.set_cache_limit` `256–512 MB`, `mx.set_wired_limit` `<= 0.75 * max_recommended_working_set_size`), updated mocked/unit/static-hygiene/oracle tests, and added `@pytest.mark.metal` `NaN`/`-0.0f`/cold-block parity tests (live M4 hardware re-measurement pending on Apple Silicon host).
+
 ## [0.1.1] - 2026-12-26
 
 ### Added & Hardened

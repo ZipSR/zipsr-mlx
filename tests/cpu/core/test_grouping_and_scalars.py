@@ -57,3 +57,14 @@ def test_emb32_ln32_island_and_no_decay_classification() -> None:
     assert is_no_decay_param("model.layers.0.attn.q_proj.bias", (128,)) is True
     assert is_no_decay_param("model.layers.0.input_layernorm.weight", (128, 128)) is True
     assert is_no_decay_param("model.layers.0.mlp.gate_proj.weight", (128, 128)) is False
+
+
+def test_moe_gate_over_256_and_non_moe_fallback_512() -> None:
+    """Verify unconditional MoE .gate. protection (>256 experts) and <=512 non-MoE fallback."""
+    for n_exp in (384, 512, 1024):
+        assert is_fp32_island("model.layers.0.block_sparse_moe.gate.weight", (n_exp, 4096)) is True
+    assert is_fp32_island("model.layers.0.switch_mlp.gate.weight", (384, 4096)) is True
+    assert is_fp32_island("model.layers.0.mlp.gate.weight", (384, 4096)) is True
+    assert is_fp32_island("model.layers.0.mlp.gate.weight", (640, 4096)) is False
+    assert is_fp32_island("model.layers.0.mlp.gate_proj.weight", (4864, 896)) is False
+    assert is_fp32_island("model.layers.0.mlp.gate_proj.weight", (256, 256)) is False

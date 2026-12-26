@@ -203,9 +203,9 @@ def test_fp32_compiled_step_scalar_arrays_shapeless_and_pre_eval_del(
 def test_bf16_grad_dual_kernel_names_and_zero_copy_dispatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify native BF16 grad uses distinct v4_bf16g kernel and view(uint16) without thrashing."""
+    """Verify native BF16 grad uses distinct v5_bf16g kernel and view(uint16) without thrashing."""
     st = _install_rich_fake_mlx(monkeypatch)
-    for k in ("zipsr_adamw_nf4_dyn4_v4_bf16g", "zipsr_adamw_nf4_dyn4_v4_f32g"):
+    for k in ("zipsr_adamw_nf4_dyn4_v5_bf16g", "zipsr_adamw_nf4_dyn4_v5_f32g"):
         md._KERNEL_CACHE.pop(k, None)
     cfg = ZipSRConfig(learning_rate=1e-3, weight_decay=0.01, cautious_max_scale=4.0)
     sc = adamw_mod.compute_step_scalars(cfg, step=1)
@@ -225,9 +225,11 @@ def test_bf16_grad_dual_kernel_names_and_zero_copy_dispatch(
         p_u16, g_f32, q_st, numel=128, scalars=sc, seed=1, step=1, is_first=True, cfg=cfg
     )
     assert [c["name"] for c in st["kernel_compiles"]] == [
-        "zipsr_adamw_nf4_dyn4_v4_bf16g",
-        "zipsr_adamw_nf4_dyn4_v4_f32g",
+        "zipsr_adamw_nf4_dyn4_v5_bf16g",
+        "zipsr_adamw_nf4_dyn4_v5_f32g",
     ]
+    assert st["kernel_launches"][0]["grid"] == (64, 1, 1)
+    assert st["kernel_launches"][0]["threadgroup"] == (64, 1, 1)
     assert st["kernel_launches"][0]["inputs"][1].dtype == "uint16"
     assert st["kernel_launches"][1]["inputs"][1].dtype == "float32"
     fparams_arr = st["kernel_launches"][0]["inputs"][7].arr
@@ -235,7 +237,7 @@ def test_bf16_grad_dual_kernel_names_and_zero_copy_dispatch(
     assert float(fparams_arr[10]) == pytest.approx(0.25)
     metal_path = Path(__file__).resolve().parents[3] / "src/zipsr_mlx/kernels/zipsr_metal.metal"
     assert check_metal_source(metal_path)["ok"] is True
-    for k in ("zipsr_adamw_nf4_dyn4_v4_bf16g", "zipsr_adamw_nf4_dyn4_v4_f32g"):
+    for k in ("zipsr_adamw_nf4_dyn4_v5_bf16g", "zipsr_adamw_nf4_dyn4_v5_f32g"):
         md._KERNEL_CACHE.pop(k, None)
 
 

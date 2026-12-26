@@ -70,6 +70,7 @@ def _install_fake_mlx(monkeypatch: pytest.MonkeyPatch) -> None:
         uint16="uint16",
         uint8="uint8",
         uint32="uint32",
+        array=lambda val, dtype="float32": _FakeArray(np.asarray(val), dtype),
         zeros=lambda shape, dtype="float32": _FakeArray(np.zeros(shape, dtype=np.float32), dtype),
         zeros_like=lambda a: _FakeArray(np.zeros_like(a.arr), a.dtype),
         sqrt=lambda a: _FakeArray(np.sqrt(np.maximum(a.arr, 0.0)), a.dtype),
@@ -208,11 +209,119 @@ def test_optimizer_per_leaf_update_tied_weights_and_lr0(
     assert opt.learning_rate == 1e-3
     assert seen_steps == [0]
     assert len(model.update_calls) == 4
-    assert {"embed_tokens", "lm_head"} == set(model.update_calls[0].keys())
+    assert [set(u.keys()) for u in model.update_calls] == [
+        {"proj"},
+        {"layer.bias"},
+        {"ln"},
+        {"embed_tokens", "lm_head"},
+    ]
     assert seen_wd[0] > 0.0
     assert seen_wd[1] == 0.0
     assert _fnv1a_64("proj") != _fnv1a_64("layer.bias")
     assert len(_group_tied_params([("a", shared_emb), ("b", shared_emb)])) == 1
+
+
+def test_step_model_island_ordering_hoisted_fparams_and_static_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify trunk-first island-ascending order, 2 fparams/step, and static cache reuse."""
+    _install_fake_mlx(monkeypatch)
+    fp_calls: list[Any] = []
+    seen_dims: list[Any] = []
+    seen_fp_ids: list[int] = []
+    orig_build_fp = md.build_adamw_fparams
+
+    def _spy_build_fp(scalars: Any, cfg: Any, mx: Any) -> Any:
+        out = orig_build_fp(scalars, cfg, mx)
+        fp_calls.append(out)
+        return out
+
+    def _spy_launch(p: Any, g: Any, state: Any, **kwargs: Any) -> tuple[Any, ...]:
+        seen_fp_ids.append(id(kwargs["fparams"]))
+        seen_dims.append(kwargs["static_cache"][0])
+        return (p, *state)
+
+    monkeypatch.setattr("zipsr_mlx.optim.adamw.build_adamw_fparams", _spy_build_fp)
+    monkeypatch.setattr("zipsr_mlx.optim.adamw.launch_adamw_block128", _spy_launch)
+
+    class _OrderModel:
+        def __init__(self) -> None:
+            self.update_calls: list[dict[str, Any]] = []
+            self.params = {
+                "embed_tokens": _FakeArray(np.ones((4, 128), dtype=np.float32), "bfloat16"),
+                "ln": _FakeArray(np.ones((128,), dtype=np.float32), "bfloat16"),
+                "proj": _FakeArray(np.ones((2, 128), dtype=np.float32), "bfloat16"),
+                "layer.bias": _FakeArray(np.ones((2, 128), dtype=np.float32), "bfloat16"),
+            }
+
+        def trainable_parameters(self) -> dict[str, Any]:
+            return self.params
+
+        def update(self, upd: dict[str, Any]) -> None:
+            self.update_calls.append(upd)
+
+    model = _OrderModel()
+    grads = {k: _FakeArray(np.ones(v.shape, dtype=np.float32)) for k, v in model.params.items()}
+    opt = ZipSRAdamW(learning_rate=1e-3, weight_decay=0.05)
+    opt.step_model(model, grads)
+    assert len(fp_calls) == 2
+    assert [next(iter(u.keys())) for u in model.update_calls] == [
+        "proj",
+        "layer.bias",
+        "ln",
+        "embed_tokens",
+    ]
+    assert seen_fp_ids[0] != seen_fp_ids[1]
+    opt.step_model(model, grads)
+    assert len(fp_calls) == 4
+    assert seen_dims[0] is seen_dims[2]
+    assert seen_dims[1] is seen_dims[3]
+
+
+def test_launch_adamw_dispatches_64t_grid_and_threadgroup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify launch_adamw_block128 uses grid=(numel//2, 1, 1) and threadgroup=(64, 1, 1)."""
+    recorded: dict[str, Any] = {}
+
+    def _fake_kernel(**kwargs: Any) -> tuple[Any, ...]:
+        recorded.update(kwargs)
+        ins = kwargs["inputs"]
+        return (ins[0], ins[2], ins[3], ins[4], ins[5])
+
+    mx = types.SimpleNamespace(
+        bfloat16="bfloat16",
+        float32="float32",
+        uint16="uint16",
+        uint8="uint8",
+        uint32="uint32",
+        array=lambda val, dtype="float32": _FakeArray(np.asarray(val), dtype),
+    )
+    monkeypatch.setattr(md, "_import_mlx", lambda: mx)
+    monkeypatch.setattr(md, "get_adamw_kernel", lambda **_kw: _fake_kernel)
+    from zipsr_mlx.core.policy import ZipSRConfig, compute_step_scalars
+
+    cfg = ZipSRConfig(learning_rate=1e-3, weight_decay=0.0)
+    sc = compute_step_scalars(cfg, step=1)
+    q_st = (
+        _FakeArray(np.zeros((128,), dtype=np.uint8), "uint8"),
+        _FakeArray(np.ones((2,), dtype=np.float32), "float32"),
+        _FakeArray(np.zeros((128,), dtype=np.uint8), "uint8"),
+        _FakeArray(np.ones((2,), dtype=np.float32), "float32"),
+    )
+    md.launch_adamw_block128(
+        _FakeArray(np.zeros((256,), dtype=np.uint16), "uint16"),
+        _FakeArray(np.zeros((256,), dtype=np.float32), "float32"),
+        q_st,
+        numel=256,
+        scalars=sc,
+        seed=7,
+        step=1,
+        is_first=True,
+        cfg=cfg,
+    )
+    assert recorded["grid"] == (128, 1, 1)
+    assert recorded["threadgroup"] == (64, 1, 1)
 
 
 def test_bench_scales_and_specs() -> None:
