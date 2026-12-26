@@ -40,8 +40,8 @@
     Zero PyTorch. Pure Metal. Full-parameter 1.5B training on a $599 16GB M4 Mac mini.
   </text>
   <rect class="p-bg" x="162" y="105" width="128" height="22" rx="4" stroke-width="1"/>
-  <text class="p-txt" x="226" y="116" text-anchor="middle" dominant-baseline="central" font-family="'JetBrains Mono', 'Noto Sans Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">[ 1.009x PEAK ]</text>
-  <text class="t-meta" x="304" y="116" dominant-baseline="central" font-family="'JetBrains Mono', 'Noto Sans Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">
-    v0.1.0  ·  mlx &gt;= 0.29  ·  &lt;1,500 LOC  ·  4/4 SHA-256 Bit-Exact
+  <text class="p-txt" x="226" y="116" text-anchor="middle" dominant-baseline="central" font-family="'JetBrains Mono', 'Noto Sans Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">[ 1.006x PEAK ]</text>
+  <text class="t-meta" x="304" y="116" dominant-baseline="central" font-family="'JetBrains Mono', 'Noto Sans Mono', 'DejaVu Sans Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">
+    v0.1.2  ·  mlx &gt;= 0.29  ·  2,056 core LOC  ·  6/6 SHA-256 Bit-Exact
   </text>
 </svg>

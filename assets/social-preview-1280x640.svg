@@ -34,32 +34,32 @@
 </g>
   <text class="sans" x="196" y="162" font-size="42" font-weight="800" fill="#181A1F" letter-spacing="-1">zipsr-mlx</text>
   <rect x="198" y="178" width="76" height="24" rx="4" fill="#181A1F"/>
-  <text class="mono" x="236" y="190" text-anchor="middle" dominant-baseline="central" font-size="12" font-weight="700" fill="#F5F5F3">v0.1.0</text>
-  <rect x="284" y="178" width="184" height="24" rx="4" fill="#D1FAE5" stroke="#059669" stroke-width="1"/>
-  <text class="mono" x="376" y="190" text-anchor="middle" dominant-baseline="central" font-size="11.5" font-weight="700" fill="#047857">0 PYTORCH · &lt;1,500 LOC</text>
+  <text class="mono" x="236" y="190" text-anchor="middle" dominant-baseline="central" font-size="12" font-weight="700" fill="#F5F5F3">v0.1.2</text>
+  <rect x="284" y="178" width="218" height="24" rx="4" fill="#D1FAE5" stroke="#059669" stroke-width="1"/>
+  <text class="mono" x="393" y="190" text-anchor="middle" dominant-baseline="central" font-size="11" font-weight="700" fill="#047857">0 PYTORCH · 2,056 CORE LOC</text>
 
   <text class="sans" x="84" y="246" font-size="19" font-weight="700" fill="#181A1F">Full-parameter 1.5B training on a $599</text>
   <text class="sans" x="84" y="272" font-size="19" font-weight="700" fill="#181A1F">16GB M4 Mac mini where FP32 OOMs.</text>
-  <text class="mono" x="84" y="300" font-size="12" fill="#575A62">mlx &gt;= 0.29  ·  py3-none-any + Metal Shaders</text>
+  <text class="mono" x="84" y="300" font-size="12" fill="#575A62">mlx &gt;= 0.29  ·  py3-none-any + 64t SIMD Metal</text>
 
   <!-- 3 KPI Rows (left details <= 26 chars, right big value flush right at 420 -> >70px gap) -->
   <g transform="translate(84, 322)">
     <rect width="436" height="54" rx="6" fill="#F5F5F3" stroke="#C5C2BA" stroke-width="1"/>
-    <text class="mono" x="16" y="21" font-size="10.5" fill="#575A62">500M STEP SPEEDUP (NO SWAP CLIFF)</text>
-    <text class="mono" x="16" y="42" font-size="12.5" font-weight="700" fill="#181A1F">10,847.2 -&gt; 145.4 ms</text>
-    <text class="mono" x="420" y="34" text-anchor="end" font-size="21" font-weight="800" fill="#059669">74.6x</text>
+    <text class="mono" x="16" y="21" font-size="10.5" fill="#575A62">1.5B MICRO-BENCH vs v0.1.0</text>
+    <text class="mono" x="16" y="42" font-size="12.5" font-weight="700" fill="#181A1F">628.2 -&gt; 428.9 ms (1.006x)</text>
+    <text class="mono" x="420" y="34" text-anchor="end" font-size="21" font-weight="800" fill="#059669">1.46x</text>
   </g>
   <g transform="translate(84, 386)">
     <rect width="436" height="54" rx="6" fill="#F5F5F3" stroke="#C5C2BA" stroke-width="1"/>
-    <text class="mono" x="16" y="21" font-size="10.5" fill="#575A62">1.5B PEAK / ACTIVE (CHUNKED EVAL)</text>
-    <text class="mono" x="16" y="42" font-size="12.5" font-weight="700" fill="#181A1F">9.957 / 9.868 GB (420.6ms)</text>
-    <text class="mono" x="420" y="34" text-anchor="end" font-size="19.5" font-weight="800" fill="#059669">1.009x</text>
+    <text class="mono" x="16" y="21" font-size="10.5" fill="#575A62">QWEN2.5-1.5B 20-STEP CAUTIOUS</text>
+    <text class="mono" x="16" y="42" font-size="12.5" font-weight="700" fill="#181A1F">4.05 -&gt; 2.40 s/step (v0.1.1)</text>
+    <text class="mono" x="420" y="34" text-anchor="end" font-size="21" font-weight="800" fill="#059669">1.69x</text>
   </g>
   <g transform="translate(84, 450)">
     <rect width="436" height="54" rx="6" fill="#F5F5F3" stroke="#C5C2BA" stroke-width="1"/>
-    <text class="mono" x="16" y="21" font-size="10.5" fill="#575A62">CUDA/ROCm KERNEL SHA-256 PARITY</text>
+    <text class="mono" x="16" y="21" font-size="10.5" fill="#575A62">METAL 3.1 SHA-256 PARITY</text>
     <text class="mono" x="16" y="42" font-size="12.5" font-weight="700" fill="#181A1F">Philox · BF16 · Muon · NF4</text>
-    <text class="mono" x="420" y="34" text-anchor="end" font-size="18.5" font-weight="800" fill="#181A1F">4/4 EXACT</text>
+    <text class="mono" x="420" y="34" text-anchor="end" font-size="18.5" font-weight="800" fill="#181A1F">6/6 EXACT</text>
   </g>
 
   <line x1="544" y1="118" x2="544" y2="510" stroke="#C2C0B8" stroke-width="1.2" stroke-dasharray="5 4"/>
@@ -67,10 +67,10 @@
   <!-- Right Column -->
   <rect x="568" y="122" width="628" height="382" rx="8" fill="#F8F8F6" stroke="#C5C2BA" stroke-width="1.2"/>
 
-  <text class="mono" x="592" y="152" font-size="12.5" font-weight="700" fill="#181A1F">1.5B PEAK MEMORY (M4 16GB)</text>
+  <text class="mono" x="592" y="152" font-size="12.5" font-weight="700" fill="#181A1F">1.5B MICRO-BENCH (M4 16GB)</text>
   <line x1="592" y1="434" x2="862" y2="434" stroke="#8C8A82" stroke-width="1.5"/>
   <rect x="630" y="222" width="76" height="212" rx="4" fill="#FEE2E2" stroke="#DC2626" stroke-width="1.8"/>
-  <rect x="752" y="339.4" width="76" height="94.6" rx="4" fill="#D1FAE5" stroke="#059669" stroke-width="1.8"/>
+  <rect x="752" y="370" width="76" height="64" rx="4" fill="#D1FAE5" stroke="#059669" stroke-width="1.8"/>
 
   <line x1="588" y1="282" x2="868" y2="282" stroke="#DC2626" stroke-width="2.2" stroke-dasharray="6 4"/>
   <rect x="722" y="259" width="144" height="20" rx="3" fill="#DC2626"/>
@@ -78,7 +78,8 @@
 
   <text class="mono" x="668" y="190" text-anchor="middle" font-size="11.5" font-weight="700" fill="#DC2626">[FP32 OOM]</text>
   <text class="mono" x="668" y="207" text-anchor="middle" font-size="13" font-weight="800" fill="#B91C1C">22.35 GB</text>
-  <text class="mono" x="790" y="324" text-anchor="middle" font-size="13.5" font-weight="800" fill="#047857">9.96 GB</text>
+  <text class="mono" x="790" y="341" text-anchor="middle" font-size="13.5" font-weight="800" fill="#047857">6.74 GB</text>
+  <text class="mono" x="790" y="357" text-anchor="middle" font-size="10.2" font-weight="600" fill="#065F46">1.006x · 428.9ms</text>
   <text class="sans" x="668" y="458" text-anchor="middle" font-size="12.5" font-weight="600" fill="#575A62">FP32 AdamW</text>
   <text class="sans" x="790" y="458" text-anchor="middle" font-size="12.5" font-weight="700" fill="#181A1F">ZipSR-MLX</text>
 
@@ -100,7 +101,7 @@
   <text class="sans" x="982" y="458" text-anchor="middle" font-size="12.5" font-weight="600" fill="#575A62">FP32 AdamW</text>
   <text class="sans" x="1104" y="458" text-anchor="middle" font-size="12.5" font-weight="700" fill="#181A1F">ZipSR-MLX</text>
 
-  <text class="mono" x="882" y="490" text-anchor="middle" font-size="11" font-weight="600" fill="#3E4149">124M MEASURED: 167.8 -&gt; 43.0 ms (3.90x) · 3.90 -&gt; 0.84 GB (4.65x)</text>
+  <text class="mono" x="882" y="490" text-anchor="middle" font-size="10.5" font-weight="600" fill="#3E4149">Qwen2.5-1.5B (20s): 7.82 -&gt; 2.40 s/step cautious (3.26x vs v0.1.0) · 6/6 SHA-256</text>
 
   <rect x="84" y="522" width="1112" height="44" rx="6" fill="#E2E0DA" stroke="#C2C0B8" stroke-width="1"/>
   <text class="mono" x="102" y="544" dominant-baseline="central" font-size="12" font-weight="600" fill="#3E4149">
