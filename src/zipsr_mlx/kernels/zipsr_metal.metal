@@ -11,6 +11,7 @@
 #include <metal_math>
 
 using namespace metal;
+#pragma STDC FP_CONTRACT OFF
 
 constant uint PHILOX_M0 = 0xD2511F53u;
 constant uint PHILOX_M1 = 0xCD9E8D57u;
@@ -1391,14 +1392,16 @@ kernel void zipsr_emb_rowv_dense_kernel(
         float s_new = is_zero ? 0.0f : ((amax != amax) ? NAN : max(amax * (1.0f / 127.0f), 1e-35f));
         float s_div = is_zero ? 1.0f : s_new;
         if (valid0) {
-            float sc0 = clamp(m_new0 / s_div, -127.0f, 127.0f);
-            bool nan0 = (sc0 != sc0);
+            float raw0 = m_new0 / s_div;
+            bool nan0 = (raw0 != raw0);
+            float sc0 = clamp(raw0, -127.0f, 127.0f);
             float qf0 = (sc0 >= 0.0f) ? floor(sc0 + 0.5f) : ceil(sc0 - 0.5f);
             m_q_out[idx0] = (is_zero || nan0) ? char(0) : char(int(qf0));
         }
         if (valid1) {
-            float sc1 = clamp(m_new1 / s_div, -127.0f, 127.0f);
-            bool nan1 = (sc1 != sc1);
+            float raw1 = m_new1 / s_div;
+            bool nan1 = (raw1 != raw1);
+            float sc1 = clamp(raw1, -127.0f, 127.0f);
             float qf1 = (sc1 >= 0.0f) ? floor(sc1 + 0.5f) : ceil(sc1 - 0.5f);
             m_q_out[idx1] = (is_zero || nan1) ? char(0) : char(int(qf1));
         }
