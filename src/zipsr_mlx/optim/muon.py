@@ -20,6 +20,8 @@ import hashlib
 import math
 from typing import Any, Callable, Union
 
+import numpy as np
+
 from ..core.policy import (
     FP32IslandFn,
     _is_conv_3d_path,
@@ -29,6 +31,18 @@ from ..core.policy import (
     is_no_decay_param,
 )
 from ..kernels.metal_dispatch import launch_muon_bf16_sr_writeback, launch_muon_int8
+from ._muon_sparse_tile import (
+    VALID_ORTHO_PRECONDS,
+    apply_sparse_normuon_post_ortho,
+    aurora_polar_express_run,
+    compute_muon_memory_bytes,
+    gather_sparse_subtile,
+    is_sparse_tile_eligible,
+    resolve_muon_eff_lr_and_decay,
+    select_sparse_tile_indices,
+    validate_sta_muon_config,
+    writeback_muon_sparse_tile,
+)
 from .adamw import (
     ZipSRAdamW,
     _emit_fp16_warning,
@@ -119,6 +133,11 @@ class ZipSRMuonConfig:
     n_rounds: int = 7
     seed: int = 42
     seed_mode: str = "fnv1a_64"
+    ortho_precond: str = "none"
+    adjust_lr_mode: str = "match_shape"
+    sparse_tile_frac: float = 1.0
+    sparse_tile_mode: str = "2d"
+    sparse_tile_ffn_only: bool = True
 
     def __post_init__(self) -> None:
         _validate_muon_config(self)
@@ -142,17 +161,14 @@ def _validate_muon_config(cfg: ZipSRMuonConfig) -> None:
     ):
         raise ValueError("normuon_beta2 must be in [0, 1) and normuon_eps > 0")
     if cfg.normuon_dtype not in ("float32", "bfloat16"):
-        raise ValueError(
-            f"normuon_dtype must be 'float32' or 'bfloat16', got {cfg.normuon_dtype!r}"
-        )
+        raise ValueError(f"normuon_dtype must be float32/bfloat16, got {cfg.normuon_dtype!r}")
     if cfg.work_dtype not in ("bfloat16", "float32"):
-        raise ValueError(
-            f"Polar Express forbids float16; work_dtype must be bfloat16/float32, got {cfg.work_dtype!r}"
-        )
+        raise ValueError(f"Polar Express forbids float16; got {cfg.work_dtype!r}")
     if cfg.seed_mode not in ("fnv1a_64", "hsdp_blake2b"):
         raise ValueError(f"Unsupported seed_mode: {cfg.seed_mode!r}")
     if cfg.n_rounds < 1:
         raise ValueError(f"n_rounds must be >= 1, got {cfg.n_rounds}")
+    validate_sta_muon_config(cfg)
 
 
 def is_muon_2d_param(paths: list[str], shape: tuple[int, ...]) -> bool:
@@ -225,33 +241,32 @@ def polar_express_ortho(
     steps: int = 5,
     work_dtype: str | Any = "bfloat16",
     ortho_method: str = "polar_express",
+    ortho_precond: str = "none",
 ) -> Any:
-    """Orthogonalize 2D matrix via Polar Express or NS-5 (FP32 Gram combine, BF16/FP32 only)."""
+    """Orthogonalize 2D matrix via Polar Express or NS-5 (optional Aurora precond)."""
     mx = _import_mlx_utils()[0]
     if len(u.shape) != 2 or ortho_method not in ("polar_express", "ns5"):
         raise ValueError(f"Invalid shape={u.shape} or ortho_method={ortho_method!r}")
     if variant not in POLAR_EXPRESS_COEFFS or not (1 <= steps <= 5):
         raise ValueError(f"Invalid variant={variant!r} or steps={steps}")
+    if ortho_precond not in VALID_ORTHO_PRECONDS:
+        raise ValueError(f"Unsupported ortho_precond: {ortho_precond!r}")
     w_dt = _resolve_work_dtype(work_dtype, mx)
     if getattr(u, "dtype", None) == getattr(mx, "float16", object()):
         raise ValueError("Polar Express forbids float16 input; cast to bfloat16 or float32.")
-    tall = int(u.shape[0]) > int(u.shape[1])
-    x32 = (u.T if tall else u).astype(mx.float32)
-    scale = (
-        (mx.sqrt(mx.sum(x32 * x32)) * 1.01 + 1e-6)
-        if ortho_method == "polar_express"
-        else (mx.sqrt(mx.sum(x32 * x32)) + 1e-7)
-    )
-    x = (x32 / scale).astype(w_dt)
-    mx.eval(x)
-    del x32, scale
     coeffs = (
         POLAR_EXPRESS_COEFFS[variant][:steps]
         if ortho_method == "polar_express"
         else (_NS5_COEFFS,) * steps
     )
+    if ortho_precond == "aurora_diag":
+        return aurora_polar_express_run(u, coeffs, w_dt, ortho_method, _pe_iterate, mx)
+    tall = int(u.shape[0]) > int(u.shape[1])
+    x32 = (u.T if tall else u).astype(mx.float32)
+    eps, mult = (1e-6, 1.01) if ortho_method == "polar_express" else (1e-7, 1.0)
+    x = (x32 / (mx.sqrt(mx.sum(x32 * x32)) * mult + eps)).astype(w_dt)
+    mx.eval(x)
     out = _pe_iterate(x, coeffs, w_dt, mx)
-    del x
     res = mx.contiguous(out.T) if (tall and hasattr(mx, "contiguous")) else (out.T if tall else out)
     mx.eval(res)
     return res
@@ -289,8 +304,9 @@ def _writeback_muon_param(
     name: str, p: Any, o_t: Any, cfg: ZipSRMuonConfig, step_bc: int, lr_f: float, mx: Any
 ) -> Any:
     rows, cols = int(p.shape[0]), int(p.shape[1])
-    eff_lr = lr_f * math.sqrt(max(1.0, float(rows) / float(cols)))
-    decay = 1.0 - eff_lr * float(cfg.weight_decay)
+    eff_lr, decay = resolve_muon_eff_lr_and_decay(
+        lr_f, (rows, cols), o_t, cfg.adjust_lr_mode, cfg.weight_decay, mx
+    )
     use_cwd = bool(cfg.cwd_2d_only and not is_no_decay_param(name, (rows, cols)))
     if p.dtype == mx.bfloat16:
         out = launch_muon_bf16_sr_writeback(
@@ -349,30 +365,18 @@ class ZipSRMuon:
 
     def __init__(
         self,
-        learning_rate: LrOrSchedule = 0.02,
-        *,
-        momentum: float = 0.95,
-        nesterov: bool = True,
-        weight_decay: float = 0.0,
-        ortho_method: str = "polar_express",
-        polar_express_variant: str = "nanochat_prebaked_1p02",
-        ortho_steps: int = 5,
-        use_normuon: bool = False,
-        normuon_beta2: float = 0.95,
-        normuon_eps: float = 1e-10,
-        normuon_dtype: str = "float32",
-        cwd_2d_only: bool = False,
-        work_dtype: str = "bfloat16",
-        n_rounds: int = 7,
-        seed: int = 42,
-        seed_mode: str = "fnv1a_64",
-        aux_lr: LrOrSchedule = 3e-4,
-        aux_betas: tuple[float, float] = (0.9, 0.999),
-        aux_eps: float = 1e-8,
-        aux_weight_decay: float = 0.01,
-        aux_use_cautious: bool = True,
-        aux_cautious_max_scale: float | None = None,
-        fp32_island_fn: FP32IslandFn | None = None,
+        learning_rate: LrOrSchedule = 0.02, *,
+        momentum: float = 0.95, nesterov: bool = True, weight_decay: float = 0.0,
+        ortho_method: str = "polar_express", polar_express_variant: str = "nanochat_prebaked_1p02",
+        ortho_steps: int = 5, use_normuon: bool = False, normuon_beta2: float = 0.95,
+        normuon_eps: float = 1e-10, normuon_dtype: str = "float32", cwd_2d_only: bool = False,
+        work_dtype: str = "bfloat16", n_rounds: int = 7, seed: int = 42, seed_mode: str = "fnv1a_64",
+        aux_lr: LrOrSchedule = 3e-4, aux_betas: tuple[float, float] = (0.9, 0.999),
+        aux_eps: float = 1e-8, aux_weight_decay: float = 0.01, aux_use_cautious: bool = True,
+        aux_cautious_max_scale: float | None = None, fp32_island_fn: FP32IslandFn | None = None,
+        ortho_precond: str = "none", adjust_lr_mode: str = "match_shape",
+        sparse_tile_frac: float = 1.0, sparse_tile_mode: str = "2d",
+        sparse_tile_ffn_only: bool = True,
     ) -> None:  # fmt: skip
         self._lr_source = learning_rate
         self._last_lr = 0.0 if callable(learning_rate) else float(learning_rate)
@@ -382,7 +386,9 @@ class ZipSRMuon:
             polar_express_variant=polar_express_variant, ortho_steps=ortho_steps,
             use_normuon=use_normuon, normuon_beta2=normuon_beta2, normuon_eps=normuon_eps,
             normuon_dtype=normuon_dtype, cwd_2d_only=cwd_2d_only, work_dtype=work_dtype,
-            n_rounds=n_rounds, seed=seed, seed_mode=seed_mode,
+            n_rounds=n_rounds, seed=seed, seed_mode=seed_mode, ortho_precond=ortho_precond,
+            adjust_lr_mode=adjust_lr_mode, sparse_tile_frac=sparse_tile_frac,
+            sparse_tile_mode=sparse_tile_mode, sparse_tile_ffn_only=sparse_tile_ffn_only,
         )  # fmt: skip
         self.aux_optimizer = ZipSRAdamW(
             aux_lr, betas=aux_betas, eps=aux_eps, weight_decay=aux_weight_decay,
@@ -393,6 +399,8 @@ class ZipSRMuon:
         self.muon_state: dict[str, tuple[Any, Any]] = {}
         self.normuon_v: dict[str, Any] = {}
         self._muon_weight_bytes: dict[str, int] = {}
+        self._sparse_ages: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self._sparse_steps: dict[str, int] = {}
 
     @property
     def learning_rate(self) -> float:
@@ -429,25 +437,85 @@ class ZipSRMuon:
             mx.eval(mq_out, ms_out, o_t)
         return o_t
 
+    def _get_sparse_ages(self, name: str, shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
+        if name not in self._sparse_ages:
+            n_cb = (shape[1] + 127) // 128
+            self._sparse_ages[name] = (
+                np.zeros((shape[0],), dtype=np.uint32),
+                np.zeros((n_cb,), dtype=np.uint32),
+            )
+            self._sparse_steps[name] = 0
+        return self._sparse_ages[name]
+
+    def _write_sparse_subtile(
+        self, name: str, p: Any, o_sub: Any, luts: tuple[np.ndarray, np.ndarray],
+        step_bc: int, lr_f: float, mx: Any,
+    ) -> Any:  # fmt: skip
+        cfg = self.config
+        eff_lr, decay = resolve_muon_eff_lr_and_decay(
+            lr_f, (int(o_sub.shape[0]), int(o_sub.shape[1])), o_sub,
+            cfg.adjust_lr_mode, cfg.weight_decay, mx,
+        )  # fmt: skip
+        use_cwd = bool(
+            cfg.cwd_2d_only and not is_no_decay_param(name, (int(p.shape[0]), int(p.shape[1])))
+        )
+        return writeback_muon_sparse_tile(
+            p, o_sub, luts[0], luts[1], decay=decay, eff_lr=eff_lr,
+            seed=_muon_param_seed(cfg.seed, name, cfg.seed_mode),
+            step_bc=step_bc, n_rounds=cfg.n_rounds, use_cwd=use_cwd, mx=mx,
+        )  # fmt: skip
+
+    def _step_muon_sparse_tile(
+        self, name: str, p: Any, upd_u16: Any, step_bc: int, lr_f: float, mx: Any
+    ) -> Any:
+        cfg, shape = self.config, (int(p.shape[0]), int(p.shape[1]))
+        r_age, c_age = self._get_sparse_ages(name, shape)
+        r_idx, c_idx, r_lut, c_lut = select_sparse_tile_indices(
+            r_age, c_age, shape, frac=cfg.sparse_tile_frac,
+            mode=cfg.sparse_tile_mode, step_idx=self._sparse_steps[name],
+        )  # fmt: skip
+        self._sparse_steps[name] += 1
+        o_sub = polar_express_ortho(
+            gather_sparse_subtile(upd_u16.view(mx.bfloat16), r_idx, c_idx, mx),
+            variant=cfg.polar_express_variant, steps=cfg.ortho_steps,
+            work_dtype=cfg.work_dtype, ortho_method=cfg.ortho_method,
+            ortho_precond=cfg.ortho_precond,
+        )  # fmt: skip
+        if cfg.use_normuon:
+            o_sub, v_out = apply_sparse_normuon_post_ortho(
+                o_sub, self.normuon_v.pop(name, None), r_idx, r_lut,
+                normuon_fn=apply_normuon_post_ortho, beta2=cfg.normuon_beta2,
+                eps=cfg.normuon_eps, v_dtype=cfg.normuon_dtype, mx=mx,
+            )  # fmt: skip
+            mx.eval(o_sub, v_out)
+            self.normuon_v[name] = v_out
+        return self._write_sparse_subtile(name, p, o_sub, (r_lut, c_lut), step_bc, lr_f, mx)
+
     def _step_muon_param(
         self, name: str, p: Any, g: Any, step_bc: int, lr_f: float, mx: Any
     ) -> Any:
         if getattr(mx, "float16", object()) in (p.dtype, g.dtype):
             raise ValueError(f"ZipSRMuon param {name!r} forbids float16; cast to bfloat16/float32.")
-        cfg = self.config
-        is_first, mq_in, ms_in = self._pop_momentum(name, (int(p.shape[0]), int(p.shape[1])), mx)
+        cfg, shape = self.config, (int(p.shape[0]), int(p.shape[1]))
+        is_first, mq_in, ms_in = self._pop_momentum(name, shape, mx)
         mq_out, ms_out, upd_u16 = launch_muon_int8(
             g, mq_in, ms_in, beta=cfg.momentum, is_first=is_first, nesterov=cfg.nesterov
         )
         mx.eval(mq_out, ms_out, upd_u16)
         del mq_in, ms_in
+        self.muon_state[name], self._muon_weight_bytes[name] = (mq_out, ms_out), int(p.nbytes)
+        if is_sparse_tile_eligible(
+            name, shape, ffn_only=cfg.sparse_tile_ffn_only, frac=cfg.sparse_tile_frac
+        ):
+            p_new = self._step_muon_sparse_tile(name, p, upd_u16, step_bc, lr_f, mx)
+            mx.eval(p_new)
+            return p_new
         o_t = polar_express_ortho(
             upd_u16.view(mx.bfloat16), variant=cfg.polar_express_variant,
-            steps=cfg.ortho_steps, work_dtype=cfg.work_dtype, ortho_method=cfg.ortho_method,
+            steps=cfg.ortho_steps, work_dtype=cfg.work_dtype,
+            ortho_method=cfg.ortho_method, ortho_precond=cfg.ortho_precond,
         )  # fmt: skip
-        del upd_u16
         o_t = self._eval_and_normuon(name, mq_out, ms_out, o_t, mx)
-        self.muon_state[name], self._muon_weight_bytes[name] = (mq_out, ms_out), int(p.nbytes)
         p_new = _writeback_muon_param(name, p, o_t, cfg, step_bc, lr_f, mx)
         mx.eval(p_new)
         return p_new
@@ -486,25 +554,10 @@ class ZipSRMuon:
 
     def memory_summary(self) -> dict[str, Any]:
         """Exact shape-derived byte accounting (never hardcodes 0.003 B/p)."""
-        n_p = w_b = mq_b = ms_b = 0
-        for name, (mq, ms) in self.muon_state.items():
-            n_p += int(mq.size)
-            w_b += self._muon_weight_bytes.get(name, int(mq.size) * 2)
-            mq_b += int(mq.nbytes)
-            ms_b += int(ms.nbytes)
-        nm_b = sum(int(v.nbytes) for v in self.normuon_v.values())
-        return {
-            "muon_2d_tensors": len(self.muon_state),
-            "muon_2d_params": n_p,
-            "muon_weight_bytes": w_b,
-            "muon_mq_bytes": mq_b,
-            "muon_ms_bytes": ms_b,
-            "normuon_v_bytes": nm_b,
-            "muon_2d_bytes_per_param": (float(w_b + mq_b + ms_b + nm_b) / float(n_p))
-            if n_p
-            else 0.0,
-            "aux": self.aux_optimizer.memory_summary(),
-        }
+        summary = compute_muon_memory_bytes(
+            self.muon_state, self._muon_weight_bytes, self.normuon_v, self._sparse_ages
+        )
+        return {**summary, "aux": self.aux_optimizer.memory_summary()}
 
     def state_dict(self) -> dict[str, Any]:
         """Export Schema v1 pure-JSON metadata + flat MLX tensor dict (zero pickle)."""
@@ -516,23 +569,22 @@ class ZipSRMuon:
             tensors[f"normuon.{name}.v"] = self.normuon_v[name]
         if tensors:
             mx.eval(*tensors.values())
-        return {
-            "meta": {
-                "schema_version": _MUON_SCHEMA_VERSION,
-                "format": _MUON_CKPT_FORMAT,
-                "step_num": int(self.step_num),
-                "last_lr": float(self._last_lr),
-                "config": dataclasses.asdict(self.config),
-                "muon_keys": sorted(self.muon_state),
-                "normuon_keys": sorted(self.normuon_v),
-                "weight_bytes": dict(self._muon_weight_bytes),
-            },
-            "tensors": tensors,
-            "aux": self.aux_optimizer.state_dict(),
-        }
+        meta: dict[str, Any] = {
+            "schema_version": _MUON_SCHEMA_VERSION, "format": _MUON_CKPT_FORMAT,
+            "step_num": int(self.step_num), "last_lr": float(self._last_lr),
+            "config": dataclasses.asdict(self.config),
+            "muon_keys": sorted(self.muon_state), "normuon_keys": sorted(self.normuon_v),
+            "weight_bytes": dict(self._muon_weight_bytes),
+        }  # fmt: skip
+        if self._sparse_ages:
+            meta["sparse_ages"] = {
+                k: [r.tolist(), c.tolist()] for k, (r, c) in sorted(self._sparse_ages.items())
+            }
+            meta["sparse_steps"] = {k: int(v) for k, v in sorted(self._sparse_steps.items())}
+        return {"meta": meta, "tensors": tensors, "aux": self.aux_optimizer.state_dict()}
 
     def load_state_dict(self, state: dict[str, Any], *, strict_config: bool = True) -> None:
-        """Fail-closed restore of Muon, optional NorMuon, and auxiliary AdamW states."""
+        """Fail-closed restore of Muon, optional NorMuon, sparse ages, and aux AdamW."""
         meta, tensors = state.get("meta"), state.get("tensors")
         if not isinstance(meta, dict) or not isinstance(tensors, dict):
             raise ValueError("Invalid ZipSRMuon checkpoint structure")
@@ -552,4 +604,9 @@ class ZipSRMuon:
         self._muon_weight_bytes = {
             str(k): int(v) for k, v in (meta.get("weight_bytes") or {}).items()
         }
+        self._sparse_ages = {
+            k: (np.asarray(v[0], dtype=np.uint32), np.asarray(v[1], dtype=np.uint32))
+            for k, v in (meta.get("sparse_ages") or {}).items()
+        }
+        self._sparse_steps = {str(k): int(v) for k, v in (meta.get("sparse_steps") or {}).items()}
         self.step_num, self._last_lr = int(meta["step_num"]), float(meta["last_lr"])

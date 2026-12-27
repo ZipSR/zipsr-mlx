@@ -1482,3 +1482,79 @@ kernel void zipsr_emb_rowv_dense_kernel<ushort, true>(
     uint,
     uint
 );
+
+// Kernel 4v: Block-sparse tile Muon BF16-SR writeback with strict SG-1 CWD predicate.
+// 8 packed buffer slots (<= 31). Unselected entries are copied bitwise unchanged.
+// Selected entries drive Philox-4x32-7 with global_gid = r * full_cols + c for
+// stream-position invariance against dense Kernel 4.
+template <typename OrthoT>
+kernel void zipsr_muon_sparse_tile_bf16_sr_writeback_kernel(
+    device const ushort* p_in       [[buffer(0)]],
+    device const OrthoT* o_sub      [[buffer(1)]],
+    device const int* row_lut       [[buffer(2)]],
+    device const int* col_lut       [[buffer(3)]],
+    device ushort* p_out            [[buffer(4)]],
+    device const uint* dims_u32     [[buffer(5)]],
+    device const float* fparams     [[buffer(6)]],
+    device const uint* seed_step_u32 [[buffer(7)]],
+    uint gid                        [[thread_position_in_grid]]
+) {
+    uint numel = dims_u32[0];
+    if (gid >= numel) {
+        return;
+    }
+    uint full_cols = dims_u32[1];
+    uint c_sel = dims_u32[2];
+    uint r = gid / full_cols;
+    uint c = gid - r * full_cols;
+    int r_loc = row_lut[r];
+    int c_loc = col_lut[c];
+    if ((r_loc < 0) || (c_loc < 0)) {
+        p_out[gid] = p_in[gid];
+        return;
+    }
+    uint sub_idx = uint(r_loc) * c_sel + uint(c_loc);
+    float decay = fparams[0];
+    float eff_lr = fparams[1];
+    uint seed_lo = seed_step_u32[0];
+    uint seed_hi = seed_step_u32[1];
+    uint step_lo = seed_step_u32[2];
+    uint step_hi = seed_step_u32[3];
+    uint use_cwd = seed_step_u32[4];
+    uint n_rounds = seed_step_u32[5];
+    float p_f32 = bf16_u16_to_fp32(p_in[gid]);
+    float o_f32 = load_grad_f32(o_sub[sub_idx]);
+    // IEEE-754 SG-1: strict > 0.0f (no fast-math sign folding; +0.0/-0.0 do not decay).
+    float eff_decay = ((use_cwd != 0u) && !((p_f32 * o_f32) > 0.0f)) ? 1.0f : decay;
+    float upd = (eff_lr == 0.0f) ? 0.0f : (eff_lr * o_f32);
+    float w_ideal = p_f32 * eff_decay - upd;
+    uint global_gid = r * full_cols + c;
+    uint4 rnd = philox4x32_7(seed_lo, seed_hi, global_gid, 0u, step_lo, step_hi, n_rounds);
+    p_out[gid] = fp32_to_bf16_sr_u16(w_ideal, rnd.x & 0xFFFFu);
+}
+
+template [[host_name("zipsr_muon_sparse_tile_bf16_sr_wb_f32o")]]
+kernel void zipsr_muon_sparse_tile_bf16_sr_writeback_kernel<float>(
+    device const ushort*,
+    device const float*,
+    device const int*,
+    device const int*,
+    device ushort*,
+    device const uint*,
+    device const float*,
+    device const uint*,
+    uint
+);
+
+template [[host_name("zipsr_muon_sparse_tile_bf16_sr_wb_bf16o")]]
+kernel void zipsr_muon_sparse_tile_bf16_sr_writeback_kernel<ushort>(
+    device const ushort*,
+    device const ushort*,
+    device const int*,
+    device const int*,
+    device ushort*,
+    device const uint*,
+    device const float*,
+    device const uint*,
+    uint
+);

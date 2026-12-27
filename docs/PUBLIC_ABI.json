@@ -477,6 +477,36 @@
           "has_default": true,
           "kind": "KEYWORD_ONLY",
           "name": "fp32_island_fn"
+        },
+        {
+          "default_canonical": "'none'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "ortho_precond"
+        },
+        {
+          "default_canonical": "'match_shape'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "adjust_lr_mode"
+        },
+        {
+          "default_canonical": "1.0",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "sparse_tile_frac"
+        },
+        {
+          "default_canonical": "'2d'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "sparse_tile_mode"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "sparse_tile_ffn_only"
         }
       ]
     },
@@ -579,6 +609,36 @@
           "has_default": true,
           "kind": "POSITIONAL_OR_KEYWORD",
           "name": "seed_mode"
+        },
+        {
+          "default_canonical": "'none'",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "ortho_precond"
+        },
+        {
+          "default_canonical": "'match_shape'",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "adjust_lr_mode"
+        },
+        {
+          "default_canonical": "1.0",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "sparse_tile_frac"
+        },
+        {
+          "default_canonical": "'2d'",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "sparse_tile_mode"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "sparse_tile_ffn_only"
         }
       ]
     },
@@ -692,6 +752,12 @@
           "has_default": true,
           "kind": "KEYWORD_ONLY",
           "name": "ortho_method"
+        },
+        {
+          "default_canonical": "'none'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "ortho_precond"
         }
       ]
     },
