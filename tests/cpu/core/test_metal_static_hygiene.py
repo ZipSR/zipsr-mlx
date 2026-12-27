@@ -667,3 +667,91 @@ def test_m4_reg2_and_reg3_lazy_contiguous_and_sibling_donation_guards() -> None:
     ):
         body = cpp.split(eval_sig, maxsplit=1)[1].split("\n}\n", maxsplit=1)[0]
         assert "release_non_owner_sibling_inputs(inputs, outputs);" in body
+
+
+def test_emb_rowv_metal_kernel_and_cpp_primitive_hygiene() -> None:
+    """Verify emb_rowv 12/31 slots, [BC-U3-MLX-COLD], C++26 Primitive reuse, and ABI parity."""
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    from conftest import REPO_ROOT
+
+    metal = METAL_PATH.read_text(encoding="utf-8")
+    k5 = metal.split("kernel void zipsr_emb_rowv_dense_kernel", maxsplit=1)[1]
+    sig_part = k5.split(") {", maxsplit=1)[0]
+    slots = [int(m) for m in re.findall(r"\[\[buffer\((\d+)\)\]\]", sig_part)]
+    assert slots == list(range(12)), f"Expected 12/31 slots in emb_rowv, got {slots}"
+    for req in (
+        "threadgroup float s_sum_g2[2];",
+        "threadgroup uint s_nz_u[2];",
+        "threadgroup uint s_sc_nz_u[2];",
+        "threadgroup float s_amax[2];",
+        "in_place_donated",
+        "ForceCopyOnCold",
+        '[[host_name("zipsr_emb_rowv_dense_f32g")]]',
+        '[[host_name("zipsr_emb_rowv_dense_bf16g")]]',
+        '[[host_name("zipsr_emb_rowv_dense_f32g_copy")]]',
+        '[[host_name("zipsr_emb_rowv_dense_bf16g_copy")]]',
+    ):
+        assert req in k5, f"Missing required emb_rowv Metal token: {req}"
+    assert "| 256u" not in k5
+
+    cpp_dir = REPO_ROOT / "src" / "zipsr_mlx" / "staging" / "cpp_primitive"
+    emb_hpp = (cpp_dir / "zipsr_emb_rowv_primitive.hpp").read_text(encoding="utf-8")
+    emb_cpp = (cpp_dir / "zipsr_emb_rowv_primitive.cpp").read_text(encoding="utf-8")
+    bindings = (cpp_dir / "bindings.cpp").read_text(encoding="utf-8")
+    cmake = (cpp_dir / "CMakeLists.txt").read_text(encoding="utf-8")
+    assert "nanobind/nanobind.h" not in emb_hpp
+    assert "zipsr_emb_rowv_primitive.cpp" in cmake
+    assert "zipsr_emb_rowv_dense_step" in bindings and "emb_rowv_donation_map" in bindings
+    assert "src.is_available() && src.flags().row_contiguous" in emb_cpp
+    assert "release_non_owner_sibling_inputs(inputs, outputs);" in emb_cpp
+    assert "if (o.is_tracer())" in emb_cpp
+    assert "load_zipsr_metal_library(d, resolve_ext_dir())" in emb_cpp
+    assert "mlx::core::metal::get_command_encoder(s)" in emb_cpp
+    bound = {
+        int(s) for s in re.findall(r"enc\.set_(?:input|output)_array\([^,]+,\s*(\d+)\)", emb_cpp)
+    }
+    assert bound == set(range(12))
+    assert "copy_gpu" not in emb_cpp and "waitUntilCompleted" not in emb_cpp
+    assert not (REPO_ROOT / "src" / "zipsr_mlx" / "kernels" / "cpp_primitive").exists()
+
+    gxx = shutil.which("g++")
+    if gxx is None:
+        return
+    probe = r"""
+#include "zipsr_formal_guards.hpp"
+static_assert(zipsr_mlx::guards::kEmbRowvDonationPairs.size() == 4u);
+static_assert(zipsr_mlx::guards::kEmbRowvReadonlySlots.size() == 4u);
+static_assert(zipsr_mlx::guards::buffer_slot_count_ok(12u));
+static_assert(zipsr_mlx::guards::donation_map_excludes_readonly(
+    zipsr_mlx::guards::kEmbRowvDonationPairs,
+    zipsr_mlx::guards::kEmbRowvReadonlySlots, 8u, 4u));
+int main() { return 0; }
+"""
+    with tempfile.TemporaryDirectory() as td:
+        for extra in ([], ["-fcontracts"]):
+            proc = subprocess.run(
+                [
+                    gxx,
+                    "-std=c++26",
+                    *extra,
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    f"-I{cpp_dir}",
+                    "-x",
+                    "c++",
+                    "-",
+                    "-o",
+                    str(Path(td) / "probe_emb"),
+                ],
+                input=probe,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"extra={extra} stderr={proc.stderr}"
