@@ -9,14 +9,6 @@
   <a href="https://arxiv.org/abs/2612.32866"><img alt="arXiv:2612.32866" src="https://img.shields.io/badge/arXiv-2612.32866-b31b1b.svg"></a>
 </p>
 
-> [!IMPORTANT]
-> ### When `zipsr-mlx` Wins vs When Stock `mx.compile` AdamW Is Faster
->
-> - **Where `zipsr-mlx` wins**: Compressing persistent trunk weight + optimizer state from **`12–16 B/p`** (FP32 AdamW) to **`3.0625 B/p`** (`ZipSRAdamW` / `ZipSRAdamWMLX`, **`1.03125 B/p`** optimizer state on `row_v_int8_m` embeddings!) or **`~3.01 B/p`** (`ZipSRMuon`) with unbiased BF16 stochastic rounding — **preventing macOS unified-memory OOM and SSD swap cliffs**. On a `16.0 GiB` Apple M4 running `Qwen2.5-1.5B` (`seq_len=64`, `mlx 0.33.0`), compiled `ZipSRAdamWMLX(emb_state_mode="row_v_int8_m")` reaches **`4.401 GiB` steady active / `896.87 ms/step`** vs stock `bf16_rtn` **`8.626 GiB` active / `13.431 GiB` peak / `8,237.09 ms/step`** (`9.18x` faster by eliminating swap thrashing), and runs **`seq_len=512` + `grad_checkpoint`** at **`9.205 GiB` peak** (`0` OOM, `0` drift).
-> - **Pure C++26 Zero-CoW `Primitive` (`zipsr-mlx-build-ext`)**: With the optional C++26 Metal extension built on macOS (`Python >= 3.10`, `mlx >= 0.30.1`), `zipsr-mlx-bench --backend cpp_ext` runs isolated `1.5b` trunk updates in **`158.96 ms` (`72.60 GB/s`, `1.000x` peak/active)** vs **`364.94 ms` (`31.62 GB/s`, `1.061x`)** on the legacy Python `metal_py` fallback — **`2.30x` faster** with **`100.0%`** zero-copy tensor donation and **`196/196` `0`-bit SHA-256** parity against the CPU oracle.
-> - **Path A vs Path B Metal compile note**: All local Apple M4 measurements below use **Xcode-free Path B runtime Metal compilation** (`MTLMathModeSafe` + `MTLMathFloatingPointFunctionsPrecise`, `#pragma STDC FP_CONTRACT OFF`). Precompiled **Path A `.metallib`** is locally **`not_checked`** on CLT-only macOS without Xcode (configured via optional CI workflow on `macos-15`).
-> - **`ZipSRMuon` MoE routing boundary**: `ZipSRMuon` handles 2D trunk projections natively via C++26 `Kernel 2` / `Kernel 4` and automatically routes **3D MoE `SwitchLinear` expert tensors** to `aux_optimizer` (`ZipSRAdamW`).
-
 # ZipSR-MLX
 
 Masterless **BF16 + stochastic rounding** and **4-bit block-128 NF4/Dyn4 AdamW** (**`3.0625 B/p`** persistent 2D/3D/4D trunk footprint; **`8.125 B/p`** per-step kernel traffic with native BF16 gradients, `10.125 B/p` with FP32 gradients), opt-in **`row_v_int8_m`** dense embedding compression (**`1.03125 B/p`** optimizer state on `vocab >= 32000`), and **FTZ-safe INT8-RTN + UE8M0 `ZipSRMuon`** (`Polar Express`, `NorMuon`, fused `SG-1` CWD Metal 3.1 `Kernel 4`) for **Apple Silicon MLX** (`>=0.30.1`, Python `>=3.10`).

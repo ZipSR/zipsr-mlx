@@ -197,7 +197,7 @@ def _load_token_ids(tok_dir: Path | None, seq_len: int, n_steps: int) -> list[in
     if tok_dir is not None and (tok_dir / "tokenizer.json").is_file():
         from transformers import AutoTokenizer
 
-        tok = AutoTokenizer.from_pretrained(str(tok_dir), local_files_only=True)
+        tok = AutoTokenizer.from_pretrained(str(tok_dir), local_files_only=True)  # nosec B615
         ids = [int(x) for x in tok.encode(_PUBLIC_CORPUS)]
         del tok
     if not ids:
