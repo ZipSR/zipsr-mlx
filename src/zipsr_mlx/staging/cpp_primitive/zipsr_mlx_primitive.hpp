@@ -169,6 +169,31 @@ class ZipSRMuonWritebackPrimitive : public mlx::core::Primitive {
   ZipSRMuonWbConfig cfg_;
 };
 
+// [FIX-MLX-2]: True lazy multi-leaf batch Primitive (9*N flat inputs -> 5*N flat outputs).
+class ZipSRBatchInplaceStepPrimitive : public mlx::core::Primitive {
+ public:
+  ZipSRBatchInplaceStepPrimitive(mlx::core::Stream stream, std::vector<ZipSRStaticConfig> cfgs)
+      : mlx::core::Primitive(stream), cfgs_(std::move(cfgs)) {}
+
+  void eval_cpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override;
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override;
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override;
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override;
+
+  const char* name() const override { return "ZipSRBatchInplaceStepPrimitive"; }
+
+ private:
+  std::vector<ZipSRStaticConfig> cfgs_;
+};
+
 std::vector<mlx::core::array> zipsr_inplace_step(
     const mlx::core::array& p_bf16,
     const mlx::core::array& g_in,

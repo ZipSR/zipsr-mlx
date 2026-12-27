@@ -81,7 +81,9 @@ def test_kernel2_bf16_grad_and_kernel4_sg1_cwd_hygiene() -> None:
     for forbidden in ("ushort2", "float2"):
         assert forbidden not in k4, f"Unexpected forbidden Kernel 4 token: {forbidden}"
 
-    k3v = src.split("kernel void zipsr_adamw_nf4_dyn4_step_vec4_kernel", maxsplit=1)[1]
+    k3v = src.split("kernel void zipsr_adamw_nf4_dyn4_step_vec4_kernel", maxsplit=1)[1].split(
+        "kernel void zipsr_muon_int8_ue8m0_packed_kernel", maxsplit=1
+    )[0]
     vslots = [int(m) for m in re.findall(r"\[\[buffer\((\d+)\)\]\]", k3v)]
     assert vslots == list(range(14)), f"Expected 14/31 slots in Kernel 3v, got {vslots}"
     for required in (
@@ -104,6 +106,7 @@ def test_cpp26_contracts_cmake_order_pathb_and_no_smooth_cautious() -> None:
     contracts = (cpp_dir / "zipsr_formal_contracts.hpp").read_text(encoding="utf-8")
     hpp = (cpp_dir / "zipsr_mlx_primitive.hpp").read_text(encoding="utf-8")
     cpp = (cpp_dir / "zipsr_mlx_primitive.cpp").read_text(encoding="utf-8")
+    bindings = (cpp_dir / "bindings.cpp").read_text(encoding="utf-8")
 
     # [BG-R1-1]: strict P2900 version guard.
     assert "#if defined(__cpp_contracts) && (__cpp_contracts >= 202502L)" in contracts
@@ -121,17 +124,204 @@ def test_cpp26_contracts_cmake_order_pathb_and_no_smooth_cautious() -> None:
     assert "static_assert(__cplusplus > 202002L" in cpp
     assert "nanobind/nanobind.h" not in hpp
 
-    # [BG-MLX-1]: Path B enforces BOTH MTLMathModeSafe & MTLMathFloatingPointFunctionsPrecise.
-    assert "MTL::MathModeSafe" in cpp
-    assert "MTL::MathFloatingPointFunctionsPrecise" in cpp
-    assert "setMathFloatingPointFunctions:" in cpp
+    # [FIX-MLX-1] & [BG-MLX-1]: dynamic selector probes, zero non-dependent macOS 15 MTL::* refs.
+    guards = (cpp_dir / "zipsr_formal_guards.hpp").read_text(encoding="utf-8")
+    assert "if constexpr (requires" not in cpp
+    assert "MAC_OS_VERSION_15_0" not in cpp
+    assert "MTL::MathModeSafe" not in cpp
+    assert "MTL::MathFloatingPointFunctionsPrecise" not in cpp
+    assert "configure_pathb_math_options(" in cpp
+    assert '"setMathMode:"' in guards
+    assert '"setMathFloatingPointFunctions:"' in guards
+    assert "setFastMathEnabled(false)" in guards
     assert "opts->release();" in cpp
+
+    # [FIX-MLX-2]: lazy batch Primitive only (zero eager encode_single_adamw_leaf in batch factory).
+    assert "class ZipSRBatchInplaceStepPrimitive" in hpp
+    assert "zipsr_inplace_step_batch" in bindings
+    batch_fn = cpp.split("zipsr_inplace_step_batch(", maxsplit=1)[1]
+    assert "make_arrays(" in batch_fn
+    assert "encode_single_adamw_leaf(" not in batch_fn
+    assert "get_command_encoder(" not in batch_fn
+    assert "load_metal_library_path_a_or_b(" not in batch_fn
     assert "CommandEncoder::ConcurrentContext" in cpp
     assert "ZipSRMuonInt8Primitive" in hpp and "ZipSRMuonWritebackPrimitive" in hpp
 
-    # [BC-U3-MLX-COLD]: zero Smooth-Cautious anywhere in src/.
-    for path in SRC_ROOT.rglob("*"):
-        if path.is_file() and path.suffix in (".py", ".metal", ".cpp", ".hpp"):
-            txt = path.read_text(encoding="utf-8").lower()
-            assert "smooth_cautious" not in txt, f"smooth_cautious leaked into {path}"
-            assert "cautious_tau" not in txt, f"cautious_tau leaked into {path}"
+    # [BC-U3-MLX-COLD] & [FIX-MLX-4]: zero Smooth-Cautious and zero internal governance tokens.
+    forbidden_internal = (
+        "rul" + "ing",
+        "global" + "desk",
+        "loop-" + "exec",
+        "loop-" + "plan",
+        "scratch" + "pad",
+        "setup_" + "forge",
+        "loop_" + "gates",
+    )
+    for root in (SRC_ROOT, REPO_ROOT / "tests"):
+        for path in root.rglob("*"):
+            if path.is_file() and path.suffix in (".py", ".metal", ".cpp", ".hpp"):
+                txt = path.read_text(encoding="utf-8").lower()
+                if root == SRC_ROOT:
+                    assert "smooth_cautious" not in txt, f"smooth_cautious leaked into {path}"
+                    assert "cautious_tau" not in txt, f"cautious_tau leaked into {path}"
+                for tok in forbidden_internal:
+                    assert tok not in txt, f"Internal token {tok!r} leaked into {path}"
+
+
+def test_cpp_primitive_metal_buffer_slot_abi_parity() -> None:
+    """[FIX-MLX-3]: Assert exact slot-set equality between C++ get_kernel binds and Metal kernels."""
+    import re
+
+    from conftest import REPO_ROOT
+
+    metal = METAL_PATH.read_text(encoding="utf-8")
+    cpp = (
+        REPO_ROOT / "src" / "zipsr_mlx" / "staging" / "cpp_primitive" / "zipsr_mlx_primitive.cpp"
+    ).read_text(encoding="utf-8")
+
+    # Map [[host_name("<name>")]] -> template kernel function -> [[buffer(k)]] set.
+    fn_slots: dict[str, set[int]] = {}
+    for m in re.finditer(r"kernel\s+void\s+(\w+)\s*\((.*?)\)\s*\{", metal, re.S):
+        fn_slots[m.group(1)] = {int(s) for s in re.findall(r"\[\[buffer\((\d+)\)\]\]", m.group(2))}
+    host_slots: dict[str, set[int]] = {}
+    for m in re.finditer(
+        r'\[\[host_name\("([^"]+)"\)\]\]\s*kernel\s+void\s+(\w+)\s*<', metal, re.S
+    ):
+        host_slots[m.group(1)] = fn_slots[m.group(2)]
+
+    # Verify every kernel name referenced in C++ matches its encoder binding slot set exactly.
+    checks = [
+        (
+            "encode_single_adamw_leaf",
+            (
+                "zipsr_adamw_nf4_dyn4_step_f32g",
+                "zipsr_adamw_nf4_dyn4_step_bf16g",
+                "zipsr_adamw_nf4_dyn4_step_vec4_f32g",
+                "zipsr_adamw_nf4_dyn4_step_vec4_bf16g",
+            ),
+        ),
+        (
+            "ZipSRMuonInt8Primitive::eval_gpu",
+            ("zipsr_muon_int8_ue8m0_packed_f32g", "zipsr_muon_int8_ue8m0_packed_bf16g"),
+        ),
+        (
+            "ZipSRMuonWritebackPrimitive::eval_gpu",
+            ("zipsr_muon_bf16_sr_wb_packed_f32o", "zipsr_muon_bf16_sr_wb_packed_bf16o"),
+        ),
+    ]
+    for fn_sig, k_names in checks:
+        body = cpp.split(fn_sig, maxsplit=1)[1].split("\n}\n", maxsplit=1)[0]
+        bound = {
+            int(s) for s in re.findall(r"enc\.set_(?:input|output)_array\([^,]+,\s*(\d+)\)", body)
+        }
+        for k_name in k_names:
+            assert f'"{k_name}"' in body, f"{fn_sig} missing kernel reference {k_name}"
+            assert k_name in host_slots, f"Metal missing host_name {k_name}"
+            assert bound == host_slots[k_name], (
+                f"ABI mismatch for {k_name}: C++ bound {sorted(bound)} != "
+                f"Metal {sorted(host_slots[k_name])}"
+            )
+            assert len(bound) <= 31
+
+
+def test_pathb_math_options_dual_mock_gcc26() -> None:
+    """[FIX-MLX-1]: Compile & run Path B selector logic against old and new CompileOptions mocks."""
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    from conftest import REPO_ROOT
+
+    gxx = shutil.which("g++")
+    if gxx is None:
+        return
+    cpp_dir = REPO_ROOT / "src" / "zipsr_mlx" / "staging" / "cpp_primitive"
+    probe = r"""
+#include <cassert>
+#include <cstddef>
+#include <cstring>
+#include <stdexcept>
+#include "zipsr_formal_contracts.hpp"
+#include "zipsr_formal_guards.hpp"
+
+struct OldCompileOptions {
+  bool fast_math = true;
+  void setFastMathEnabled(bool v) { fast_math = v; }
+};
+
+struct NewCompileOptions {
+  bool fast_math = true;
+  std::size_t math_mode = 99u;
+  std::size_t fp_funcs = 99u;
+  void setFastMathEnabled(bool v) { fast_math = v; }
+  void setMathMode(std::size_t v) { math_mode = v; }
+  void setMathFloatingPointFunctions(std::size_t v) { fp_funcs = v; }
+};
+
+int main() {
+  // 1) Old mock lacking both macOS 15 selectors -> fallback + fail-closed throw.
+  OldCompileOptions old_missing;
+  bool threw = false;
+  try {
+    zipsr_mlx::guards::configure_pathb_math_options(
+        &old_missing,
+        [](OldCompileOptions*, const char*) { return false; },
+        [](OldCompileOptions*, const char*, std::size_t) {});
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  assert(threw && !old_missing.fast_math);
+
+  // 2) Old wrapper lacking C++ methods, ObjC exposes setMathFloatingPointFunctions: only.
+  OldCompileOptions old_objc;
+  std::size_t got_fp = 99u;
+  zipsr_mlx::guards::configure_pathb_math_options(
+      &old_objc,
+      [](OldCompileOptions*, const char* s) {
+        return std::strcmp(s, "setMathFloatingPointFunctions:") == 0;
+      },
+      [&](OldCompileOptions*, const char* s, std::size_t v) {
+        if (std::strcmp(s, "setMathFloatingPointFunctions:") == 0) got_fp = v;
+      });
+  assert(!old_objc.fast_math && got_fp == 1u);
+
+  // 3) New mock exposing both selectors -> Safe (0) + Precise (1), fast_math untouched.
+  NewCompileOptions modern;
+  zipsr_mlx::guards::configure_pathb_math_options(
+      &modern,
+      [](NewCompileOptions*, const char*) { return true; },
+      [](NewCompileOptions* o, const char* s, std::size_t v) {
+        if (std::strcmp(s, "setMathMode:") == 0) o->setMathMode(v);
+        if (std::strcmp(s, "setMathFloatingPointFunctions:") == 0) o->setMathFloatingPointFunctions(v);
+      });
+  assert(modern.fast_math && modern.math_mode == 0u && modern.fp_funcs == 1u);
+  return 0;
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        bin_path = Path(td) / "probe_pathb"
+        for extra in ([], ["-fcontracts"]):
+            proc = subprocess.run(
+                [
+                    gxx,
+                    "-std=c++26",
+                    *extra,
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    f"-I{cpp_dir}",
+                    "-x",
+                    "c++",
+                    "-",
+                    "-o",
+                    str(bin_path),
+                ],
+                input=probe,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"extra={extra} stderr={proc.stderr}"
+            run_proc = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False)
+            assert run_proc.returncode == 0, f"extra={extra} run stderr={run_proc.stderr}"

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
 
 #include "zipsr_formal_contracts.hpp"
 
@@ -136,5 +137,28 @@ static_assert(
 static_assert(
     donation_map_excludes_readonly(kMuonWbDonationPairs, kMuonWbReadonlySlots, 5u, 1u),
     "Muon K4 donation map must never donate read-only slots");
+
+// [FIX-MLX-1] & [BG-MLX-1]: Apple-header-free Path B math-mode configurator.
+// Uses integer constants (0 = MTLMathModeSafe, 1 = MTLMathFloatingPointFunctionsPrecise)
+// and dynamic selector probes so older metal-cpp headers without macOS 15 wrappers compile.
+inline constexpr std::size_t kMtlMathModeSafeValue = 0u;
+inline constexpr std::size_t kMtlMathFpFunctionsPreciseValue = 1u;
+
+template <typename TOpts, typename TRespondsFn, typename TSetEnumFn>
+inline void configure_pathb_math_options(
+    TOpts* opts,
+    TRespondsFn&& responds_to_selector,
+    TSetEnumFn&& set_enum_value) {
+  if (responds_to_selector(opts, "setMathMode:")) {
+    set_enum_value(opts, "setMathMode:", kMtlMathModeSafeValue);
+  } else {
+    opts->setFastMathEnabled(false);
+  }
+  if (!responds_to_selector(opts, "setMathFloatingPointFunctions:")) {
+    throw std::runtime_error(
+        "[BG-MLX-1] MTLCompileOptions lacks setMathFloatingPointFunctions:; refusing Path B");
+  }
+  set_enum_value(opts, "setMathFloatingPointFunctions:", kMtlMathFpFunctionsPreciseValue);
+}
 
 }  // namespace zipsr_mlx::guards

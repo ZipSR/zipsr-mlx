@@ -56,6 +56,34 @@ NB_MODULE(zipsr_mlx_ext, m) {
       nb::arg("n_rounds") = 7u);
 
   m.def(
+      "zipsr_inplace_step_batch",
+      [](const std::vector<std::vector<mlx::core::array>>& leaf_inputs,
+         const std::vector<bool>& bf16_grads,
+         const std::vector<uint32_t>& use_cautious,
+         const std::vector<uint32_t>& m_nf4_sr,
+         const std::vector<uint32_t>& n_rounds) {
+        const std::size_t n = leaf_inputs.size();
+        if (bf16_grads.size() != n || use_cautious.size() != n || m_nf4_sr.size() != n ||
+            n_rounds.size() != n) {
+          throw std::invalid_argument(
+              "zipsr_inplace_step_batch config vectors must match len(leaf_inputs).");
+        }
+        std::vector<zipsr_mlx::ZipSRStaticConfig> cfgs(n);
+        for (std::size_t i = 0u; i < n; ++i) {
+          cfgs[i].bf16_grad = bf16_grads[i];
+          cfgs[i].use_cautious = use_cautious[i];
+          cfgs[i].m_nf4_sr = m_nf4_sr[i];
+          cfgs[i].n_rounds = n_rounds[i];
+        }
+        return zipsr_mlx::zipsr_inplace_step_batch(leaf_inputs, cfgs);
+      },
+      nb::arg("leaf_inputs"),
+      nb::arg("bf16_grads"),
+      nb::arg("use_cautious"),
+      nb::arg("m_nf4_sr"),
+      nb::arg("n_rounds"));
+
+  m.def(
       "zipsr_muon_int8_step",
       [](const mlx::core::array& g_in,
          const mlx::core::array& mq_in,
