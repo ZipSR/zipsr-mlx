@@ -11,4 +11,4 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Staging quarantine for optional unverified extensions."""
+"""C++26 MLX Primitive sources and macOS extension build helper for ZipSR-MLX."""

@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import math
 from typing import Any, Callable, Union
 
@@ -32,12 +31,14 @@ from ..core.policy import (
     _segment_matches,
     is_no_decay_param,
 )  # fmt: skip
-from ..kernels.metal_dispatch import launch_muon_bf16_sr_writeback, launch_muon_int8
+from ..kernels._ext_loader import try_load_cpp_extension
 from ._muon_sparse_tile import (
     VALID_ORTHO_PRECONDS,
     apply_sparse_normuon_post_ortho,
     aurora_polar_express_run,
     compute_muon_memory_bytes,
+    dispatch_muon_bf16_writeback,
+    dispatch_muon_int8,
     gather_sparse_subtile,
     is_sparse_tile_eligible,
     prevalidate_muon_ckpt,
@@ -46,12 +47,11 @@ from ._muon_sparse_tile import (
     validate_sta_muon_config,
     writeback_muon_sparse_tile,
 )  # fmt: skip
+from ._muon_sparse_tile import muon_param_seed as _muon_param_seed
+from ._muon_sparse_tile import resolve_work_dtype as _resolve_work_dtype
 from ._shared import (
     emit_fp16_warning as _emit_fp16_warning,
 )  # fmt: skip
-from ._shared import (
-    fnv1a_64 as _fnv1a_64,
-)
 from ._shared import (
     group_tied_params as _group_tied_params,
 )
@@ -152,26 +152,6 @@ def is_muon_2d_param(paths: list[str], shape: tuple[int, ...]) -> bool:
     return True
 
 
-def _muon_param_seed(base_seed: int, name: str, seed_mode: str) -> int:
-    if seed_mode == "hsdp_blake2b":
-        digest = hashlib.blake2b(name.encode("utf-8"), digest_size=8).digest()
-        return (int(base_seed) ^ int.from_bytes(digest, "little")) & 0xFFFFFFFFFFFFFFFF
-    return (int(base_seed) ^ _fnv1a_64(name)) & 0xFFFFFFFFFFFFFFFF
-
-
-def _resolve_work_dtype(work_dtype: str | Any, mx: Any) -> Any:
-    fp16_dt = getattr(mx, "float16", None)
-    if work_dtype == "float16" or (fp16_dt is not None and work_dtype == fp16_dt):
-        raise ValueError(
-            "Polar Express forbids float16 due to exponent overflow; use bfloat16/float32."
-        )
-    if work_dtype in ("bfloat16", mx.bfloat16):
-        return mx.bfloat16
-    if work_dtype in ("float32", mx.float32):
-        return mx.float32
-    raise ValueError(f"Unsupported Polar Express work_dtype: {work_dtype!r}")
-
-
 _PE_COMPILE_CACHE: dict[tuple[int, str, tuple[tuple[float, float, float], ...]], Any] = {}
 
 
@@ -267,21 +247,19 @@ def apply_normuon_post_ortho(
 
 
 def _writeback_muon_param(
-    name: str, p: Any, o_t: Any, cfg: ZipSRMuonConfig, step_bc: int, lr_f: float, mx: Any
-) -> Any:
+    name: str, p: Any, o_t: Any, cfg: ZipSRMuonConfig, step_bc: int, lr_f: float, mx: Any,
+    ext: Any | None = None,
+) -> Any:  # fmt: skip
     rows, cols = int(p.shape[0]), int(p.shape[1])
     eff_lr, decay = resolve_muon_eff_lr_and_decay(
         lr_f, (rows, cols), o_t, cfg.adjust_lr_mode, cfg.weight_decay, mx
     )
     use_cwd = bool(cfg.cwd_2d_only and not is_no_decay_param(name, (rows, cols)))
     if p.dtype == mx.bfloat16:
-        out = launch_muon_bf16_sr_writeback(
-            p.reshape((-1,)).view(mx.uint16), o_t.reshape((-1,)),
-            decay=decay, eff_lr=eff_lr,
-            seed=_muon_param_seed(cfg.seed, name, cfg.seed_mode),
-            step=step_bc, n_rounds=cfg.n_rounds, use_cwd=use_cwd,
+        return dispatch_muon_bf16_writeback(
+            p, o_t, decay, eff_lr, _muon_param_seed(cfg.seed, name, cfg.seed_mode),
+            step_bc, cfg.n_rounds, use_cwd, mx, ext,
         )  # fmt: skip
-        return out.view(mx.bfloat16).reshape(p.shape)
     p32, o32 = p.astype(mx.float32), o_t.astype(mx.float32)
     eff_d = mx.where((p32 * o32) > 0.0, decay, 1.0) if use_cwd else decay
     return (p32 * eff_d - eff_lr * o32).astype(p.dtype)
@@ -322,6 +300,7 @@ class ZipSRMuon:
     `polar_express_variant` defaults to `"nanochat_prebaked_1p02"`; for `INT8-UE8M0`
     `ZipSRMuon`, explicitly passing `polar_express_variant="smooth_knee_8bit_1p02"` is
     recommended (never divide `*_1p02` coefficients a second time; `float16` forbidden).
+    3D MoE `SwitchLinear` expert tensors automatically route to `aux_optimizer`.
     """
 
     def __init__(
@@ -337,7 +316,7 @@ class ZipSRMuon:
         aux_cautious_max_scale: float | None = None, fp32_island_fn: FP32IslandFn | None = None,
         ortho_precond: str = "none", adjust_lr_mode: str = "match_shape",
         sparse_tile_frac: float = 1.0, sparse_tile_mode: str = "2d",
-        sparse_tile_ffn_only: bool = True,
+        sparse_tile_ffn_only: bool = True, use_cpp_extension: bool = True,
     ) -> None:  # fmt: skip
         self._lr_source = learning_rate
         self._last_lr = 0.0 if callable(learning_rate) else float(learning_rate)
@@ -356,12 +335,24 @@ class ZipSRMuon:
             use_cautious=aux_use_cautious, n_rounds=n_rounds, seed=seed,
             cautious_max_scale=aux_cautious_max_scale, fp32_island_fn=fp32_island_fn,
         )  # fmt: skip
+        self._ext = (
+            try_load_cpp_extension(
+                strict=False, required_symbols=("zipsr_muon_int8_step", "zipsr_muon_writeback")
+            )
+            if use_cpp_extension
+            else None
+        )
         self.step_num = 0
         self.muon_state: dict[str, tuple[Any, Any]] = {}
         self.normuon_v: dict[str, Any] = {}
         self._muon_weight_bytes: dict[str, int] = {}
         self._sparse_ages: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         self._sparse_steps: dict[str, int] = {}
+
+    @property
+    def using_cpp_extension(self) -> bool:
+        """Return True when the compiled C++ zero-CoW Muon Primitive extension is active."""
+        return self._ext is not None
 
     @property
     def learning_rate(self) -> float:
@@ -456,8 +447,8 @@ class ZipSRMuon:
             raise ValueError(f"ZipSRMuon param {name!r} forbids float16; cast to bfloat16/float32.")
         cfg, shape = self.config, (int(p.shape[0]), int(p.shape[1]))
         is_first, mq_in, ms_in = self._pop_momentum(name, shape, mx)
-        mq_out, ms_out, upd_u16 = launch_muon_int8(
-            g, mq_in, ms_in, beta=cfg.momentum, is_first=is_first, nesterov=cfg.nesterov
+        mq_out, ms_out, upd_u16 = dispatch_muon_int8(
+            name, g, mq_in, ms_in, cfg, is_first, mx, self._ext
         )
         mx.eval(mq_out, ms_out, upd_u16)
         del mq_in, ms_in
@@ -474,7 +465,7 @@ class ZipSRMuon:
             ortho_method=cfg.ortho_method, ortho_precond=cfg.ortho_precond,
         )  # fmt: skip
         o_t = self._eval_and_normuon(name, mq_out, ms_out, o_t, mx)
-        p_new = _writeback_muon_param(name, p, o_t, cfg, step_bc, lr_f, mx)
+        p_new = _writeback_muon_param(name, p, o_t, cfg, step_bc, lr_f, mx, ext=self._ext)
         mx.eval(p_new)
         return p_new
 

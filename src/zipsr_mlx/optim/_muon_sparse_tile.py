@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 from typing import Any
 
@@ -23,7 +24,9 @@ import numpy as np
 from ..core.arch_tokens import ATTN_DENY_SEGS, FFN_ALLOW_SEGS, NON_FFN_SENSITIVE_SEGS
 from ..core.muon_oracle import step_muon_sparse_tile_bf16_sr_writeback_cpu_ref
 from ..core.policy import _is_moe_protected_param
+from ..kernels.metal_dispatch import launch_muon_bf16_sr_writeback, launch_muon_int8
 from ..kernels.metal_sparse_muon import launch_muon_sparse_tile_bf16_sr_writeback
+from ._shared import fnv1a_64, validate_numel_bounds
 
 __all__ = ["step_muon_sparse_tile_bf16_sr_writeback_cpu_ref"]
 
@@ -397,3 +400,71 @@ def aurora_polar_express_run(
     res = mx.contiguous(out.T) if (tall and hasattr(mx, "contiguous")) else (out.T if tall else out)
     mx.eval(res)
     return res
+
+
+def muon_param_seed(base_seed: int, name: str, seed_mode: str) -> int:
+    if seed_mode == "hsdp_blake2b":
+        digest = hashlib.blake2b(name.encode("utf-8"), digest_size=8).digest()
+        return (int(base_seed) ^ int.from_bytes(digest, "little")) & 0xFFFFFFFFFFFFFFFF
+    return (int(base_seed) ^ fnv1a_64(name)) & 0xFFFFFFFFFFFFFFFF
+
+
+def resolve_work_dtype(work_dtype: str | Any, mx: Any) -> Any:
+    fp16_dt = getattr(mx, "float16", None)
+    if work_dtype == "float16" or (fp16_dt is not None and work_dtype == fp16_dt):
+        raise ValueError(
+            "Polar Express forbids float16 due to exponent overflow; use bfloat16/float32."
+        )
+    if work_dtype in ("bfloat16", mx.bfloat16):
+        return mx.bfloat16
+    if work_dtype in ("float32", mx.float32):
+        return mx.float32
+    raise ValueError(f"Unsupported Polar Express work_dtype: {work_dtype!r}")
+
+
+def dispatch_muon_int8(
+    name: str, g: Any, mq_in: Any, ms_in: Any, cfg: Any, is_first: bool, mx: Any, ext: Any | None
+) -> tuple[Any, Any, Any]:
+    rows, cols = int(g.shape[0]), int(g.shape[1])
+    validate_numel_bounds(name, rows * cols, require_block128=False)
+    if ext is not None:
+        is_bf16_g = getattr(g, "dtype", None) == mx.bfloat16
+        g_in = g if is_bf16_g else g.astype(mx.float32)
+        dims = mx.array([rows, cols, (cols + 127) // 128], dtype=mx.uint32)
+        fparams = mx.array([float(cfg.momentum), 1.0 - float(cfg.momentum)], dtype=mx.float32)
+        uparams = mx.array([1 if is_first else 0, 1 if cfg.nesterov else 0], dtype=mx.uint32)
+        outs = ext.zipsr_muon_int8_step(
+            g_in, mq_in, ms_in, dims, fparams, uparams, bf16_grad=is_bf16_g
+        )
+        return outs[0], outs[1], outs[2]
+    return launch_muon_int8(
+        g, mq_in, ms_in, beta=cfg.momentum, is_first=is_first, nesterov=cfg.nesterov
+    )
+
+
+def dispatch_muon_bf16_writeback(
+    p: Any, o_t: Any, decay: float, eff_lr: float, seed: int, step_bc: int,
+    n_rounds: int, use_cwd: bool, mx: Any, ext: Any | None,
+) -> Any:  # fmt: skip
+    p_u16 = p.reshape((-1,)).view(mx.uint16)
+    o_flat = o_t.reshape((-1,))
+    if ext is not None:
+        is_bf16_o = getattr(o_flat, "dtype", None) == mx.bfloat16
+        o_in = o_flat if is_bf16_o else o_flat.astype(mx.float32)
+        dims = mx.array([int(p.size)], dtype=mx.uint32)
+        fparams = mx.array([float(decay), float(eff_lr)], dtype=mx.float32)
+        uparams = mx.array(
+            [
+                seed & 0xFFFFFFFF, (seed >> 32) & 0xFFFFFFFF,
+                step_bc & 0xFFFFFFFF, (step_bc >> 32) & 0xFFFFFFFF,
+                1 if use_cwd else 0, int(n_rounds),
+            ],
+            dtype=mx.uint32,
+        )  # fmt: skip
+        out = ext.zipsr_muon_writeback(p_u16, o_in, dims, fparams, uparams, bf16_ortho=is_bf16_o)
+        return out.view(mx.bfloat16).reshape(p.shape)
+    out = launch_muon_bf16_sr_writeback(
+        p_u16, o_flat, decay=decay, eff_lr=eff_lr, seed=seed,
+        step=step_bc, n_rounds=n_rounds, use_cwd=use_cwd,
+    )  # fmt: skip
+    return out.view(mx.bfloat16).reshape(p.shape)

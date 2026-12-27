@@ -519,6 +519,12 @@
           "has_default": true,
           "kind": "KEYWORD_ONLY",
           "name": "sparse_tile_ffn_only"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_cpp_extension"
         }
       ]
     },

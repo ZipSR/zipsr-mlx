@@ -14,9 +14,16 @@ import pytest
 
 from conftest import METAL_PATH, REPO_ROOT
 
-CPP_DIR = REPO_ROOT / "src" / "zipsr_mlx" / "staging" / "cpp_primitive"
-HPP_PATH = CPP_DIR / "zipsr_mlx_primitive.hpp"
-CPP_PATH = CPP_DIR / "zipsr_mlx_primitive.cpp"
+CPP_DIR = REPO_ROOT / "src" / "zipsr_mlx" / "kernels" / "cpp_primitive"
+COMMON_HPP_PATH = CPP_DIR / "zipsr_primitive_common.hpp"
+COMMON_CPP_PATH = CPP_DIR / "zipsr_primitive_common.cpp"
+METAL_LIB_CPP_PATH = CPP_DIR / "zipsr_metal_library.cpp"
+ADAMW_HPP_PATH = CPP_DIR / "zipsr_adamw_primitive.hpp"
+ADAMW_CPP_PATH = CPP_DIR / "zipsr_adamw_primitive.cpp"
+BATCH_CPP_PATH = CPP_DIR / "zipsr_batch_primitive.cpp"
+MUON_CPP_PATH = CPP_DIR / "zipsr_muon_primitive.cpp"
+EMB_HPP_PATH = CPP_DIR / "zipsr_emb_rowv_primitive.hpp"
+EMB_CPP_PATH = CPP_DIR / "zipsr_emb_rowv_primitive.cpp"
 CMAKE_PATH = CPP_DIR / "CMakeLists.txt"
 
 EXPECTED_DONATION_MAP: tuple[tuple[int, int], ...] = (
@@ -323,64 +330,129 @@ def _verify_k3_barriers_smt2(
 """
 
 
-def test_cpp_primitive_static_defects_d1_to_d8_closed() -> None:
-    """Statically verify D-1..D-8 closures in C++ Primitive sources and CMakeLists.txt."""
-    hpp = HPP_PATH.read_text(encoding="utf-8")
-    cpp = CPP_PATH.read_text(encoding="utf-8")
-    cmake = CMAKE_PATH.read_text(encoding="utf-8")
+def _build_thm_vec4_multisid_smt2(*, tg_threads: int = 128, fault_bpt_off_by_one: bool = False) -> str:
+    bpt = (tg_threads // 32) + (1 if fault_bpt_off_by_one else 0)
+    return f"""(set-logic QF_LIA)
+(declare-const n_tg Int)
+(declare-const n_blocks Int)
+(declare-const numel Int)
+(declare-const tgid Int)
+(declare-const tid1 Int)
+(declare-const tid2 Int)
+(declare-const sg1 Int)
+(declare-const sg2 Int)
+(declare-const lane1 Int)
+(declare-const lane2 Int)
+(declare-const blk1 Int)
+(declare-const blk2 Int)
+(declare-const e1 Int)
+(declare-const e2 Int)
+(assert (>= n_blocks 1))
+(assert (= numel (* n_blocks 128)))
+(assert (= n_tg (div (+ n_blocks {bpt - 1}) {bpt})))
+(assert (and (>= tgid 0) (< tgid n_tg)))
+(assert (and (>= tid1 0) (< tid1 {tg_threads})))
+(assert (and (>= tid2 0) (< tid2 {tg_threads})))
+(assert (= sg1 (div tid1 32)))
+(assert (= sg2 (div tid2 32)))
+(assert (= lane1 (mod tid1 32)))
+(assert (= lane2 (mod tid2 32)))
+(assert (= blk1 (+ (* tgid {bpt}) sg1)))
+(assert (= blk2 (+ (* tgid {bpt}) sg2)))
+(assert (< blk1 n_blocks))
+(assert (< blk2 n_blocks))
+(assert (= e1 (+ (* blk1 128) (* lane1 4))))
+(assert (= e2 (+ (* blk2 128) (* lane2 4))))
+(assert (or
+    (not (or (= {tg_threads} 32) (= {tg_threads} 128) (= {tg_threads} 256)))
+    (not (= (mod {tg_threads} 32) 0))
+    (< {bpt} 1) (> {bpt} 8)
+    (not (= (* {bpt} 32) {tg_threads}))
+    (and (not (= sg1 sg2)) (= blk1 blk2))
+    (and (not (= tid1 tid2)) (= e1 e2))
+    (< e1 0) (>= (+ e1 3) numel)
+    (< e2 0) (>= (+ e2 3) numel)
+))
+(check-sat)
+"""
 
-    # D-1: 64-thread scalar fallback and 32-thread vec4 fast path (zero MTL::Size(128, 1, 1)).
-    assert "kAdamWThreadgroupSize = 64u" in hpp
-    assert "kAdamWVec4ThreadgroupSize = 32u" in hpp
-    assert "MTL::Size(128" not in cpp
-    assert "MTL::Size(n_blocks, 1, 1), MTL::Size(tg_threads, 1, 1)" in cpp
-    assert "CommandEncoder::ConcurrentContext" in cpp
+
+def test_cpp_primitive_static_defects_d1_to_d8_closed() -> None:
+    """Statically verify D-1..D-8 closures across split C++26 Primitive sources and CMakeLists."""
+    common_hpp = COMMON_HPP_PATH.read_text(encoding="utf-8")
+    common_cpp = COMMON_CPP_PATH.read_text(encoding="utf-8")
+    metal_lib_cpp = METAL_LIB_CPP_PATH.read_text(encoding="utf-8")
+    adamw_hpp = ADAMW_HPP_PATH.read_text(encoding="utf-8")
+    adamw_cpp = ADAMW_CPP_PATH.read_text(encoding="utf-8")
+    batch_cpp = BATCH_CPP_PATH.read_text(encoding="utf-8")
+    muon_cpp = MUON_CPP_PATH.read_text(encoding="utf-8")
+    emb_cpp = EMB_CPP_PATH.read_text(encoding="utf-8")
+    cmake = CMAKE_PATH.read_text(encoding="utf-8")
+    all_cpp = "\n".join((common_cpp, metal_lib_cpp, adamw_cpp, batch_cpp, muon_cpp, emb_cpp))
+
+    # D-1: 64t scalar fallback + 3-tier adaptive vec4 (32/128/256) and K=16 batch chunking.
+    assert "kAdamWThreadgroupSize = 64u" in common_hpp
+    assert "kAdamWVec4ThreadgroupSize = 32u" in common_hpp
+    assert "kAdamWVec4MidThreadgroupSize = 128u" in common_hpp
+    assert "kAdamWVec4LargeThreadgroupSize = 256u" in common_hpp
+    assert "kAdamWBatchChunkSize = 16u" in common_hpp
+    assert "select_vec4_tg_size(" in adamw_hpp and "select_vec4_tg_size(" in adamw_cpp
+    assert "MTL::Size(128" not in all_cpp
+    assert "MTL::Size(n_tg, 1, 1), MTL::Size(tg_threads, 1, 1)" in adamw_cpp
+    assert "CommandEncoder::ConcurrentContext" in batch_cpp
+    assert "max_leaf_numel < kAdamWConcurrentMaxNumel" in batch_cpp
+    assert "BufferDisjointnessIndex" in common_hpp and "BufferDisjointnessIndex" in batch_cpp
 
     # D-2 & [BC-2A-DONATE-MAP]: exact 5-pair map and 14/31 packed buffer slots.
-    assert _extract_donation_map_from_hpp(hpp) == EXPECTED_DONATION_MAP
-    assert "enc.set_input_array(dims_read, 11);" in cpp
-    assert "enc.set_input_array(fparams_read, 12);" in cpp
-    assert "enc.set_input_array(step_u_read, 13);" in cpp
+    assert _extract_donation_map_from_hpp(common_hpp) == EXPECTED_DONATION_MAP
+    assert "enc.set_input_array(dims_read, 11);" in adamw_cpp
+    assert "enc.set_input_array(fparams_read, 12);" in adamw_cpp
+    assert "enc.set_input_array(step_u_read, 13);" in adamw_cpp
 
-    # D-3: CMake enforces -fmath-mode=safe.
-    assert "-std=metal3.1 -fmath-mode=safe" in cmake
+    # D-3: CMake enforces -std=metal3.1 -fmath-mode=safe -fmath-floating-point-functions=precise.
+    assert "-std=metal3.1" in cmake and "-fmath-mode=safe" in cmake
+    assert "-fmath-floating-point-functions=precise" in cmake
+    assert "${METAL_COMPILE_FLAGS}" in cmake
     assert "FATAL_ERROR" in cmake
 
     # D-4: f32g and bf16g host_name dispatch.
-    assert '"zipsr_adamw_nf4_dyn4_step_bf16g"' in cpp
-    assert '"zipsr_adamw_nf4_dyn4_step_f32g"' in cpp
+    assert '"zipsr_adamw_nf4_dyn4_step_bf16g"' in adamw_cpp
+    assert '"zipsr_adamw_nf4_dyn4_step_f32g"' in adamw_cpp
 
     # D-5: non-contiguous inputs materialized via public mlx::core::contiguous at graph build;
     # eval_gpu fails closed on !row_contiguous (zero unexported copy_gpu or void-stream no-op).
-    assert "mlx::core::contiguous(src, /*allow_col_major=*/false, s)" in cpp
-    assert "row_contiguous" in cpp
-    assert "require_row_contiguous(" in cpp
-    assert "mlx::core::copy_gpu" not in cpp
-    assert "(void)stream;" not in cpp
+    assert "mlx::core::contiguous(src, /*allow_col_major=*/false, s)" in common_cpp
+    assert "row_contiguous" in common_cpp
+    assert "require_row_contiguous(" in common_cpp
+    assert "mlx::core::copy_gpu" not in all_cpp
+    assert "(void)stream;" not in all_cpp
 
     # D-6: static-only ZipSRStaticConfig in is_equivalent(), output_shapes(), single encoder.
-    assert "struct ZipSRStaticConfig" in hpp
-    assert "StepHyperParams" not in hpp and "StepHyperParams" not in cpp
-    assert "output_shapes(" in hpp and "output_shapes(" in cpp
-    assert "mlx::core::metal::get_command_encoder(s)" in cpp
-    assert "d.get_command_encoder(" not in cpp
-    assert "waitUntilCompleted" not in cpp
+    assert "struct ZipSRStaticConfig" in adamw_hpp
+    assert "StepHyperParams" not in adamw_hpp and "StepHyperParams" not in all_cpp
+    assert "output_shapes(" in adamw_hpp and "output_shapes(" in adamw_cpp
+    assert "mlx::core::metal::get_command_encoder(s)" in all_cpp
+    assert "d.get_command_encoder(" not in all_cpp
+    assert "waitUntilCompleted" not in all_cpp
 
-    # D-7: dladdr colocated .metallib resolution.
-    assert "dladdr(" in cpp
-    assert 'd.get_library("zipsr_metal", ext_dir)' in cpp
+    # D-7: dladdr colocated .metallib resolution with std::call_once caching.
+    assert "dladdr(" in metal_lib_cpp
+    assert 'd.get_library("zipsr_metal", ext_dir)' in metal_lib_cpp
+    assert "std::call_once(" in metal_lib_cpp
 
-    # D-8: 16384-byte NoCopy pre-check and munmap GPU completion fence.
-    assert "(file_size % 16384u) != 0u" in cpp
-    assert "(addr % 16384u) != 0u" in cpp
-    assert "gpu_completion_fence_();" in cpp
-    assert "::munmap(" in cpp
+    # D-8: 16384-byte NoCopy pre-check, munmap GPU completion fence, and emb_rowv all_donated.
+    assert "(file_size % 16384u) != 0u" in common_cpp
+    assert "(addr % 16384u) != 0u" in common_cpp
+    assert "gpu_completion_fence_();" in common_cpp
+    assert "::munmap(" in common_cpp
+    assert "if (all_donated)" in emb_cpp
+    assert "validate_numel_bounds(" in muon_cpp
 
 
 @pytest.mark.skipif(not _z3_available(), reason="Offline Z3 binary or python z3 required")
 def test_z3_thm_alias_1_to_4_and_16kib_alignment_positive() -> None:
-    """Prove THM-ALIAS-1..4, [BC-2A-DONATE-MAP], 64t bounds, Metal barriers, and 16 KiB NoCopy."""
-    hpp = HPP_PATH.read_text(encoding="utf-8")
+    """Prove THM-ALIAS-1..4, [BC-2A-DONATE-MAP], 64t & O1 multi-SIMD bounds, barriers, 16 KiB."""
+    hpp = COMMON_HPP_PATH.read_text(encoding="utf-8")
     metal = METAL_PATH.read_text(encoding="utf-8")
     dmap = _extract_donation_map_from_hpp(hpp)
     assert dmap == EXPECTED_DONATION_MAP
@@ -388,6 +460,8 @@ def test_z3_thm_alias_1_to_4_and_16kib_alignment_positive() -> None:
     assert _run_z3_smt2(_build_thm_alias1_smt2(fault_ignore_refcount=False))[0] == "unsat"
     assert _run_z3_smt2(_build_thm_alias2_smt2(dmap, fault_ignore_disjoint=False))[0] == "unsat"
     assert _run_z3_smt2(_build_thm_alias3_bounds_smt2(tg_threads=64))[0] == "unsat"
+    for tg in (32, 128, 256):
+        assert _run_z3_smt2(_build_thm_vec4_multisid_smt2(tg_threads=tg))[0] == "unsat"
     assert _run_z3_smt2(_build_thm_alias4_precond_smt2())[0] == "unsat"
     assert _run_z3_smt2(_build_nocopy_16kib_smt2(fault_unaligned=False))[0] == "unsat"
     assert _run_z3_smt2(_verify_k3_barriers_smt2(metal))[0] == "unsat"
@@ -396,7 +470,7 @@ def test_z3_thm_alias_1_to_4_and_16kib_alignment_positive() -> None:
 @pytest.mark.skipif(not _z3_available(), reason="Offline Z3 binary or python z3 required")
 def test_z3_planted_faults_must_produce_counterexamples() -> None:
     """Anti-hollow-green gate: every planted fault MUST return sat (counterexample caught)."""
-    hpp = HPP_PATH.read_text(encoding="utf-8")
+    hpp = COMMON_HPP_PATH.read_text(encoding="utf-8")
     metal = METAL_PATH.read_text(encoding="utf-8")
     dmap = _extract_donation_map_from_hpp(hpp)
 
@@ -409,6 +483,9 @@ def test_z3_planted_faults_must_produce_counterexamples() -> None:
     assert _run_z3_smt2(_build_thm_alias2_smt2(bad_map, fault_ignore_disjoint=False))[0] == "sat"
     # Planted fault 4: revert threadgroup size to 128 -> OOB sg_id >= 2.
     assert _run_z3_smt2(_build_thm_alias3_bounds_smt2(tg_threads=128))[0] == "sat"
+    # Planted fault 4b: O1 multi-SIMD invalid tg_threads=96 or blocks_per_tg off-by-one.
+    assert _run_z3_smt2(_build_thm_vec4_multisid_smt2(tg_threads=96))[0] == "sat"
+    assert _run_z3_smt2(_build_thm_vec4_multisid_smt2(tg_threads=128, fault_bpt_off_by_one=True))[0] == "sat"
     # Planted fault 5: drop_barrier on Barrier 1, Barrier 2, and mem_device scope -> race caught.
     assert _run_z3_smt2(_verify_k3_barriers_smt2(metal, drop_b1=True))[0] == "sat"
     assert _run_z3_smt2(_verify_k3_barriers_smt2(metal, drop_b2=True))[0] == "sat"
@@ -599,7 +676,7 @@ def _build_thm_emb_barriers_smt2(
 @pytest.mark.skipif(not _z3_available(), reason="Offline Z3 binary or python z3 required")
 def test_z3_emb_rowv_positive_and_planted_faults() -> None:
     """Prove THM-EMB-ALIAS-1/2, BOUNDS, COLD-SEPARATION, BARRIER and red-control faults."""
-    emb_hpp = (CPP_DIR / "zipsr_emb_rowv_primitive.hpp").read_text(encoding="utf-8")
+    emb_hpp = COMMON_HPP_PATH.read_text(encoding="utf-8")
     metal = METAL_PATH.read_text(encoding="utf-8")
     dmap = _extract_emb_donation_map(emb_hpp)
     assert dmap == EXPECTED_EMB_DONATION_MAP

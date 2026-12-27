@@ -5,6 +5,8 @@ include(CheckCXXCompilerFlag)
 
 option(ZIPSR_REQUIRE_CXX26 "Fail configure when -std=c++26/-std=c++2c is unavailable" OFF)
 option(ZIPSR_ALLOW_RUNTIME_METAL_COMPILE "Enable Path B runtime Metal safe+precise compilation" ON)
+set(ZIPSR_COMPILED_MLX_VERSION "unknown" CACHE STRING "MLX version string used during compilation")
+set(MLX_LIB_DIR "" CACHE PATH "Optional MLX shared library directory for RPATH")
 
 set(A2O_CXX_DIALECT_FLAG "")
 if(MSVC)
@@ -40,7 +42,11 @@ nanobind_add_module(
   zipsr_mlx_ext
   NB_STATIC
   NB_DOMAIN mlx
-  zipsr_mlx_primitive.cpp
+  zipsr_primitive_common.cpp
+  zipsr_metal_library.cpp
+  zipsr_adamw_primitive.cpp
+  zipsr_batch_primitive.cpp
+  zipsr_muon_primitive.cpp
   zipsr_emb_rowv_primitive.cpp
   bindings.cpp
 )
@@ -51,6 +57,7 @@ target_compile_definitions(
   zipsr_mlx_ext
   PRIVATE
     ZIPSR_ALLOW_RUNTIME_METAL_COMPILE=$<BOOL:${ZIPSR_ALLOW_RUNTIME_METAL_COMPILE}>
+    ZIPSR_COMPILED_MLX_VERSION="${ZIPSR_COMPILED_MLX_VERSION}"
 )
 
 target_include_directories(zipsr_mlx_ext PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -62,14 +69,28 @@ if(DEFINED nanobind_INCLUDE_DIRS)
 endif()
 target_link_libraries(zipsr_mlx_ext PRIVATE mlx)
 
-# Compile Metal 3.1 shader library alongside the Python extension on macOS.
-# Enforces -std=metal3.1 -fmath-mode=safe independently of host C++26 flags (D-3).
 if(APPLE)
+  set(_ZIPSR_RPATHS "@loader_path;@loader_path/../../mlx/lib")
+  if(MLX_LIB_DIR)
+    list(APPEND _ZIPSR_RPATHS "${MLX_LIB_DIR}")
+  endif()
+  set_target_properties(
+    zipsr_mlx_ext
+    PROPERTIES
+      MACOSX_RPATH ON
+      BUILD_RPATH "${_ZIPSR_RPATHS}"
+      INSTALL_RPATH "${_ZIPSR_RPATHS}"
+  )
   target_link_libraries(zipsr_mlx_ext PRIVATE "-framework Metal" "-framework Foundation" objc)
-  set(METAL_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../../kernels/zipsr_metal.metal")
+  set(METAL_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../zipsr_metal.metal")
   set(METAL_AIR "${CMAKE_CURRENT_BINARY_DIR}/zipsr_metal.air")
   set(METAL_LIB "$<TARGET_FILE_DIR:zipsr_mlx_ext>/zipsr_metal.metallib")
-  set(METAL_COMPILE_FLAGS -std=metal3.1 -fmath-mode=safe)
+  set(METAL_COMPILE_FLAGS
+    -std=metal3.1
+    -fmath-mode=safe
+    -fmath-floating-point-functions=precise
+    -mmacosx-version-min=14.0
+  )
   list(FIND METAL_COMPILE_FLAGS "-fmath-mode=safe" _ZIPSR_SAFE_MATH_IDX)
   if(_ZIPSR_SAFE_MATH_IDX EQUAL -1)
     message(FATAL_ERROR "METAL_COMPILE_FLAGS must contain -fmath-mode=safe")
@@ -90,9 +111,9 @@ if(APPLE)
     message(STATUS "ZipSR-MLX: Path A enabled (Xcode metal/metallib CLI found)")
     add_custom_command(
       OUTPUT "${METAL_AIR}"
-      COMMAND xcrun -sdk macosx metal -std=metal3.1 -fmath-mode=safe -c "${METAL_SRC}" -o "${METAL_AIR}"
+      COMMAND xcrun -sdk macosx metal ${METAL_COMPILE_FLAGS} -c "${METAL_SRC}" -o "${METAL_AIR}"
       DEPENDS "${METAL_SRC}"
-      COMMENT "Compiling Metal 3.1 AIR with -fmath-mode=safe"
+      COMMENT "Compiling Metal 3.1 AIR with -fmath-mode=safe -fmath-floating-point-functions=precise"
     )
     add_custom_command(
       OUTPUT "${METAL_LIB}"

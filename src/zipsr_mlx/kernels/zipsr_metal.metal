@@ -415,41 +415,14 @@ kernel void zipsr_muon_int8_ue8m0_kernel(
 
 template [[host_name("zipsr_muon_int8_ue8m0_f32g")]]
 kernel void zipsr_muon_int8_ue8m0_kernel<float>(
-    device const float*,
-    device const char*,
-    device const uchar*,
-    device char*,
-    device uchar*,
-    device ushort*,
-    constant uint&,
-    constant uint&,
-    constant uint&,
-    constant float&,
-    constant float&,
-    constant uint&,
-    constant uint&,
-    uint2,
-    uint
-);
-
+    device const float*, device const char*, device const uchar*, device char*,
+    device uchar*, device ushort*, constant uint&, constant uint&, constant uint&,
+    constant float&, constant float&, constant uint&, constant uint&, uint2, uint);
 template [[host_name("zipsr_muon_int8_ue8m0_bf16g")]]
 kernel void zipsr_muon_int8_ue8m0_kernel<ushort>(
-    device const ushort*,
-    device const char*,
-    device const uchar*,
-    device char*,
-    device uchar*,
-    device ushort*,
-    constant uint&,
-    constant uint&,
-    constant uint&,
-    constant float&,
-    constant float&,
-    constant uint&,
-    constant uint&,
-    uint2,
-    uint
-);
+    device const ushort*, device const char*, device const uchar*, device char*,
+    device uchar*, device ushort*, constant uint&, constant uint&, constant uint&,
+    constant float&, constant float&, constant uint&, constant uint&, uint2, uint);
 
 // Kernel 3: Block-128 NF4 + Dyn4 division-free ZipSR-AdamW BF16-SR step (64t x 2 elems).
 // One threadgroup of 64 threads (2 SIMD-32 groups) handles one 128-element block (64 pairs).
@@ -669,43 +642,14 @@ kernel void zipsr_adamw_nf4_dyn4_step_kernel(
 
 template [[host_name("zipsr_adamw_nf4_dyn4_step_f32g")]]
 kernel void zipsr_adamw_nf4_dyn4_step_kernel<float>(
-    device const ushort*,
-    device const float*,
-    device const uchar*,
-    device const float*,
-    device const uchar*,
-    device const float*,
-    device ushort*,
-    device uchar*,
-    device float*,
-    device uchar*,
-    device float*,
-    device const uint*,
-    device const float*,
-    device const uint*,
-    uint,
-    uint
-);
-
+    device const ushort*, device const float*, device const uchar*, device const float*,
+    device const uchar*, device const float*, device ushort*, device uchar*, device float*,
+    device uchar*, device float*, device const uint*, device const float*, device const uint*, uint, uint);
 template [[host_name("zipsr_adamw_nf4_dyn4_step_bf16g")]]
 kernel void zipsr_adamw_nf4_dyn4_step_kernel<ushort>(
-    device const ushort*,
-    device const ushort*,
-    device const uchar*,
-    device const float*,
-    device const uchar*,
-    device const float*,
-    device ushort*,
-    device uchar*,
-    device float*,
-    device uchar*,
-    device float*,
-    device const uint*,
-    device const float*,
-    device const uint*,
-    uint,
-    uint
-);
+    device const ushort*, device const ushort*, device const uchar*, device const float*,
+    device const uchar*, device const float*, device ushort*, device uchar*, device float*,
+    device uchar*, device float*, device const uint*, device const float*, device const uint*, uint, uint);
 
 // Kernel 4: Fused Muon BF16-SR writeback with strict SG-1 CWD sign predicate.
 // 12 static buffer slots / 6 MLX slots (<= 31). Per-element Philox-4x32-7 counter
@@ -741,152 +685,104 @@ kernel void zipsr_muon_bf16_sr_writeback_kernel(
 
 template [[host_name("zipsr_muon_bf16_sr_wb_f32o")]]
 kernel void zipsr_muon_bf16_sr_writeback_kernel<float>(
-    device const ushort*,
-    device const float*,
-    device ushort*,
-    constant uint&,
-    constant float&,
-    constant float&,
-    constant uint&,
-    constant uint&,
-    constant uint&,
-    constant uint&,
-    constant uint&,
-    constant uint&,
-    uint
-);
-
+    device const ushort*, device const float*, device ushort*, constant uint&, constant float&,
+    constant float&, constant uint&, constant uint&, constant uint&, constant uint&, constant uint&, constant uint&, uint);
 template [[host_name("zipsr_muon_bf16_sr_wb_bf16o")]]
 kernel void zipsr_muon_bf16_sr_writeback_kernel<ushort>(
-    device const ushort*,
-    device const ushort*,
-    device ushort*,
-    constant uint&,
-    constant float&,
-    constant float&,
-    constant uint&,
-    constant uint&,
-    constant uint&,
-    constant uint&,
-    constant uint&,
-    constant uint&,
-    uint
-);
+    device const ushort*, device const ushort*, device ushort*, constant uint&, constant float&,
+    constant float&, constant uint&, constant uint&, constant uint&, constant uint&, constant uint&, constant uint&, uint);
 
-// Kernel 3v (WI-4): 16 B host-aligned vectorized 32t x 4 (single SIMD-32 group) variant.
-// Uses ushort4 / float4 loads & stores; host falls back to 64t scalar Kernel 3 when unaligned.
-// Preserves [BC-U3-MLX-COLD] (independent bool cold_all, zero float bitwise OR) and
-// 0-bit identical Philox-4x32-7 counters (pair0 = blk_id*64 + lane*2, pair1 = pair0 + 1).
+// Kernel 3v (O1+O2+O3): Multi-block adaptive TG (32/128/256), 0 B TG shmem,
+// ushort coalesced mq/vq, lane==0 ms/vs/sqrt/fdiv broadcast, simd_shuffle LUTs,
+// constant params, and staggered Philox-4x32-7. Preserves FP_CONTRACT OFF and 0-bit parity.
 template <typename GradT>
 kernel void zipsr_adamw_nf4_dyn4_step_vec4_kernel(
-    device const ushort* p_in          [[buffer(0)]],
-    device const GradT* g_in           [[buffer(1)]],
-    device const uchar* mq_in          [[buffer(2)]],
-    device const float* ms_in          [[buffer(3)]],
-    device const uchar* vq_in          [[buffer(4)]],
-    device const float* vs_in          [[buffer(5)]],
-    device ushort* p_out               [[buffer(6)]],
-    device uchar* mq_out               [[buffer(7)]],
-    device float* ms_out               [[buffer(8)]],
-    device uchar* vq_out               [[buffer(9)]],
-    device float* vs_out               [[buffer(10)]],
-    device const uint* dims_seed_flags [[buffer(11)]],
-    device const float* fparams        [[buffer(12)]],
-    device const uint* step_u          [[buffer(13)]],
-    uint blk_id                        [[threadgroup_position_in_grid]],
-    uint tid                           [[thread_index_in_threadgroup]]
+    device const ushort* p_in            [[buffer(0)]],
+    device const GradT* g_in             [[buffer(1)]],
+    device const uchar* mq_in            [[buffer(2)]],
+    device const float* ms_in            [[buffer(3)]],
+    device const uchar* vq_in            [[buffer(4)]],
+    device const float* vs_in            [[buffer(5)]],
+    device ushort* p_out                 [[buffer(6)]],
+    device uchar* mq_out                 [[buffer(7)]],
+    device float* ms_out                 [[buffer(8)]],
+    device uchar* vq_out                 [[buffer(9)]],
+    device float* vs_out                 [[buffer(10)]],
+    constant uint* dims_seed_flags       [[buffer(11)]],
+    constant float* fparams              [[buffer(12)]],
+    constant uint* step_u                [[buffer(13)]],
+    uint tgid                            [[threadgroup_position_in_grid]],
+    uint tid                             [[thread_index_in_threadgroup]],
+    uint tg_size                         [[threads_per_threadgroup]]
 ) {
+    uint blocks_per_tg = tg_size >> 5u;
+    uint sg_id = tid >> 5u;
+    uint lane = tid & 31u;
+    uint blk_id = tgid * blocks_per_tg + sg_id;
     uint numel = dims_seed_flags[0];
     if (blk_id * 128u >= numel) {
         return;
     }
-    uint seed_lo = dims_seed_flags[1];
-    uint seed_hi = dims_seed_flags[2];
-    uint use_cautious = dims_seed_flags[3];
-    uint m_nf4_sr = dims_seed_flags[4];
-    uint n_rounds = dims_seed_flags[5];
+    uint seed_lo = dims_seed_flags[1], seed_hi = dims_seed_flags[2];
+    uint use_cautious = dims_seed_flags[3], m_nf4_sr = dims_seed_flags[4], n_rounds = dims_seed_flags[5];
+    float lr = fparams[0], beta1 = fparams[1], beta2 = fparams[2], eps = fparams[3];
+    float inv_bc1 = fparams[5], inv_sqrt_bc2 = fparams[6];
+    float one_m_beta1 = fparams[7], one_m_beta2 = fparams[8];
+    float lr_wd_host = fparams[9], cautious_min_phi = fparams[10];
+    uint step_lo = step_u[0], step_hi = step_u[1], is_first = step_u[2];
 
-    float lr = fparams[0];
-    float beta1 = fparams[1];
-    float beta2 = fparams[2];
-    float eps = fparams[3];
-    float inv_bc1 = fparams[5];
-    float inv_sqrt_bc2 = fparams[6];
-    float one_m_beta1 = fparams[7];
-    float one_m_beta2 = fparams[8];
-    float lr_wd_host = fparams[9];
-    float cautious_min_phi = fparams[10];
-
-    uint step_lo = step_u[0];
-    uint step_hi = step_u[1];
-    uint is_first = step_u[2];
-
-    uint vec_idx = blk_id * 32u + tid;
-    uint pair0 = blk_id * 64u + tid * 2u;
-    uint pair1 = pair0 + 1u;
+    uint vec_idx = blk_id * 32u + lane;
+    uint pair0 = blk_id * 64u + lane * 2u;
     ushort4 pv = reinterpret_cast<device const ushort4*>(p_in)[vec_idx];
     float4 gv = load_grad_vec4_f32(g_in, vec_idx);
-    float ms_prev = (is_first == 0u) ? ms_in[blk_id] : 0.0f;
-    float vs_prev = (is_first == 0u) ? vs_in[blk_id] : 0.0f;
+    float ms_prev = simd_broadcast_first((lane == 0u && is_first == 0u) ? ms_in[blk_id] : 0.0f);
+    float vs_prev = simd_broadcast_first((lane == 0u && is_first == 0u) ? vs_in[blk_id] : 0.0f);
 
-    bool nz_g = ((as_type<uint>(gv.x) & 0x7FFFFFFFu) != 0u) ||
-                ((as_type<uint>(gv.y) & 0x7FFFFFFFu) != 0u) ||
-                ((as_type<uint>(gv.z) & 0x7FFFFFFFu) != 0u) ||
-                ((as_type<uint>(gv.w) & 0x7FFFFFFFu) != 0u);
+    bool nz_g = ((as_type<uint>(gv.x) & 0x7FFFFFFFu) != 0u) || ((as_type<uint>(gv.y) & 0x7FFFFFFFu) != 0u) ||
+                ((as_type<uint>(gv.z) & 0x7FFFFFFFu) != 0u) || ((as_type<uint>(gv.w) & 0x7FFFFFFFu) != 0u);
     bool p_special = ((pv.x & 0x7F80u) == 0x7F80u) || ((pv.y & 0x7F80u) == 0x7F80u) ||
                      ((pv.z & 0x7F80u) == 0x7F80u) || ((pv.w & 0x7F80u) == 0x7F80u) ||
-                     (pv.x == 0x8000u) || (pv.y == 0x8000u) ||
-                     (pv.z == 0x8000u) || (pv.w == 0x8000u);
-    bool state_zero = (is_first == 1u) || ((ms_prev == 0.0f) && (vs_prev == 0.0f));
-    bool cold_lane = (lr_wd_host == 0.0f) && !nz_g && !p_special && state_zero;
+                     (pv.x == 0x8000u) || (pv.y == 0x8000u) || (pv.z == 0x8000u) || (pv.w == 0x8000u);
+    bool cold_lane = (lr_wd_host == 0.0f) && !nz_g && !p_special && ((is_first == 1u) || ((ms_prev == 0.0f) && (vs_prev == 0.0f)));
 
-    float4 mp = float4(0.0f);
-    float4 vp = float4(0.0f);
+    float nf4_lut_reg = (lane < 16u) ? NF4_LEVELS[lane] : 0.0f;
+    float dyn4_lut_reg = (lane < 16u) ? DYN4_LEVELS[lane] : 0.0f;
+    float4 mp = float4(0.0f), vp = float4(0.0f);
     if (is_first == 0u) {
-        uint mp0 = uint(mq_in[pair0]);
-        uint mp1 = uint(mq_in[pair1]);
-        uint vp0 = uint(vq_in[pair0]);
-        uint vp1 = uint(vq_in[pair1]);
+        ushort m_u16 = reinterpret_cast<device const ushort*>(mq_in)[vec_idx];
+        ushort v_u16 = reinterpret_cast<device const ushort*>(vq_in)[vec_idx];
         mp = float4(
-            NF4_LEVELS[mp0 & 0xFu] * ms_prev,
-            NF4_LEVELS[(mp0 >> 4u) & 0xFu] * ms_prev,
-            NF4_LEVELS[mp1 & 0xFu] * ms_prev,
-            NF4_LEVELS[(mp1 >> 4u) & 0xFu] * ms_prev
+            simd_shuffle(nf4_lut_reg, ushort(m_u16 & 0xFu)) * ms_prev,
+            simd_shuffle(nf4_lut_reg, ushort((m_u16 >> 4u) & 0xFu)) * ms_prev,
+            simd_shuffle(nf4_lut_reg, ushort((m_u16 >> 8u) & 0xFu)) * ms_prev,
+            simd_shuffle(nf4_lut_reg, ushort((m_u16 >> 12u) & 0xFu)) * ms_prev
         );
         vp = float4(
-            DYN4_LEVELS[vp0 & 0xFu] * vs_prev,
-            DYN4_LEVELS[(vp0 >> 4u) & 0xFu] * vs_prev,
-            DYN4_LEVELS[vp1 & 0xFu] * vs_prev,
-            DYN4_LEVELS[(vp1 >> 4u) & 0xFu] * vs_prev
+            simd_shuffle(dyn4_lut_reg, ushort(v_u16 & 0xFu)) * vs_prev,
+            simd_shuffle(dyn4_lut_reg, ushort((v_u16 >> 4u) & 0xFu)) * vs_prev,
+            simd_shuffle(dyn4_lut_reg, ushort((v_u16 >> 8u) & 0xFu)) * vs_prev,
+            simd_shuffle(dyn4_lut_reg, ushort((v_u16 >> 12u) & 0xFu)) * vs_prev
         );
     }
 
     float4 m = beta1 * mp + one_m_beta1 * gv;
     float4 v_raw = beta2 * vp + one_m_beta2 * (gv * gv);
     float4 v_pos = float4(
-        (v_raw.x != v_raw.x) ? NAN : max(v_raw.x, 0.0f),
-        (v_raw.y != v_raw.y) ? NAN : max(v_raw.y, 0.0f),
-        (v_raw.z != v_raw.z) ? NAN : max(v_raw.z, 0.0f),
-        (v_raw.w != v_raw.w) ? NAN : max(v_raw.w, 0.0f)
-    );
+        (v_raw.x != v_raw.x) ? NAN : max(v_raw.x, 0.0f), (v_raw.y != v_raw.y) ? NAN : max(v_raw.y, 0.0f),
+        (v_raw.z != v_raw.z) ? NAN : max(v_raw.z, 0.0f), (v_raw.w != v_raw.w) ? NAN : max(v_raw.w, 0.0f));
     float4 sqrt_v = sqrt(v_pos) * inv_sqrt_bc2;
     float4 inv_den = float4(1.0f) / (sqrt_v + eps);
     float4 upd = (m * inv_bc1) * inv_den;
 
-    bool a0 = (m.x * gv.x) > 0.0f;
-    bool a1 = (m.y * gv.y) > 0.0f;
-    bool a2 = (m.z * gv.z) > 0.0f;
-    bool a3 = (m.w * gv.w) > 0.0f;
+    bool a0 = (m.x * gv.x) > 0.0f, a1 = (m.y * gv.y) > 0.0f, a2 = (m.z * gv.z) > 0.0f, a3 = (m.w * gv.w) > 0.0f;
     uint sg_cnt = simd_sum(uint(a0) + uint(a1) + uint(a2) + uint(a3));
     bool cold_all = simd_all(cold_lane);
     simdgroup_barrier(mem_flags::mem_device);
     if ((lr_wd_host == 0.0f) && cold_all) {
         reinterpret_cast<device ushort4*>(p_out)[vec_idx] = pv;
-        mq_out[pair0] = uchar(0x77u);
-        mq_out[pair1] = uchar(0x77u);
-        vq_out[pair0] = uchar(0x00u);
-        vq_out[pair1] = uchar(0x00u);
-        if (tid == 0u) {
+        reinterpret_cast<device ushort*>(mq_out)[vec_idx] = ushort(0x7777u);
+        reinterpret_cast<device ushort*>(vq_out)[vec_idx] = ushort(0x0000u);
+        if (lane == 0u) {
             ms_out[blk_id] = GUARDED_ABSMAX_EPS;
             vs_out[blk_id] = GUARDED_ABSMAX_EPS;
         }
@@ -894,98 +790,74 @@ kernel void zipsr_adamw_nf4_dyn4_step_vec4_kernel(
     }
     if (use_cautious != 0u) {
         float phi = max(float(sg_cnt) * (1.0f / 128.0f), cautious_min_phi);
-        upd.x = a0 ? (upd.x / phi) : 0.0f;
-        upd.y = a1 ? (upd.y / phi) : 0.0f;
-        upd.z = a2 ? (upd.z / phi) : 0.0f;
-        upd.w = a3 ? (upd.w / phi) : 0.0f;
+        upd.x = a0 ? (upd.x / phi) : 0.0f; upd.y = a1 ? (upd.y / phi) : 0.0f;
+        upd.z = a2 ? (upd.z / phi) : 0.0f; upd.w = a3 ? (upd.w / phi) : 0.0f;
     }
 
-    float lm = ((m.x != m.x) || (m.y != m.y) || (m.z != m.z) || (m.w != m.w))
-                   ? NAN
-                   : max(max(fabs(m.x), fabs(m.y)), max(fabs(m.z), fabs(m.w)));
-    float lv = ((v_pos.x != v_pos.x) || (v_pos.y != v_pos.y) || (v_pos.z != v_pos.z) || (v_pos.w != v_pos.w))
-                   ? NAN
-                   : max(max(v_pos.x, v_pos.y), max(v_pos.z, v_pos.w));
+    float lm = ((m.x != m.x) || (m.y != m.y) || (m.z != m.z) || (m.w != m.w)) ? NAN
+               : max(max(fabs(m.x), fabs(m.y)), max(fabs(m.z), fabs(m.w)));
+    float lv = ((v_pos.x != v_pos.x) || (v_pos.y != v_pos.y) || (v_pos.z != v_pos.z) || (v_pos.w != v_pos.w)) ? NAN
+               : max(max(v_pos.x, v_pos.y), max(v_pos.z, v_pos.w));
     float blk_m = simd_any(lm != lm) ? NAN : simd_max(lm);
     float blk_v = simd_any(lv != lv) ? NAN : simd_max(lv);
-    float m_sc_new = (blk_m != blk_m) ? NAN : clamp(blk_m, GUARDED_ABSMAX_EPS, FP32_MAX_VAL);
-    float v_sc_new = (blk_v != blk_v) ? NAN : clamp(blk_v, GUARDED_ABSMAX_EPS, FP32_MAX_VAL);
-    float inv_m_sc = 1.0f / m_sc_new;
-    float inv_v_sc = 1.0f / v_sc_new;
-    float scale_sqrt_bc2 = sqrt(v_sc_new) * inv_sqrt_bc2;
-    float inv_scale_sqrt_bc2 = 1.0f / max(scale_sqrt_bc2, 1e-30f);
+    float m_sc_new = 0.0f, v_sc_new = 0.0f, inv_m_sc = 0.0f, inv_v_sc = 0.0f;
+    float scale_sqrt_bc2 = 0.0f, inv_scale_sqrt_bc2 = 0.0f;
+    if (lane == 0u) {
+        m_sc_new = (blk_m != blk_m) ? NAN : clamp(blk_m, GUARDED_ABSMAX_EPS, FP32_MAX_VAL);
+        v_sc_new = (blk_v != blk_v) ? NAN : clamp(blk_v, GUARDED_ABSMAX_EPS, FP32_MAX_VAL);
+        inv_m_sc = 1.0f / m_sc_new;
+        inv_v_sc = 1.0f / v_sc_new;
+        scale_sqrt_bc2 = sqrt(v_sc_new) * inv_sqrt_bc2;
+        inv_scale_sqrt_bc2 = 1.0f / max(scale_sqrt_bc2, 1e-30f);
+        ms_out[blk_id] = m_sc_new;
+        vs_out[blk_id] = v_sc_new;
+    }
+    inv_m_sc = simd_broadcast_first(inv_m_sc);
+    v_sc_new = simd_broadcast_first(v_sc_new);
+    inv_v_sc = simd_broadcast_first(inv_v_sc);
+    scale_sqrt_bc2 = simd_broadcast_first(scale_sqrt_bc2);
+    inv_scale_sqrt_bc2 = simd_broadcast_first(inv_scale_sqrt_bc2);
 
-    uint4 r0 = philox4x32_7(seed_lo, seed_hi, pair0, 0u, step_lo, step_hi, n_rounds);
-    uint4 r1 = philox4x32_7(seed_lo, seed_hi, pair1, 0u, step_lo, step_hi, n_rounds);
     float4 w = float4(bf16_u16_to_fp32(pv.x), bf16_u16_to_fp32(pv.y), bf16_u16_to_fp32(pv.z), bf16_u16_to_fp32(pv.w));
     float4 w_dec = w - lr_wd_host * w;
     float4 w_ideal = (lr != 0.0f) ? (w_dec - lr * upd) : w_dec;
 
+    // Stagger Philox r0 (.x/.y -> b0) before r1 (.z/.w -> b1) to cut live registers.
+    uint4 r0 = philox4x32_7(seed_lo, seed_hi, pair0, 0u, step_lo, step_hi, n_rounds);
     uint qm0 = (m_nf4_sr != 0u) ? quantize_nf4_sr_code(m.x, inv_m_sc, float(r0.w & 0xFFFFu) * 1.52587890625e-05f) : quantize_nf4_rtn_code(m.x, inv_m_sc);
     uint qm1 = (m_nf4_sr != 0u) ? quantize_nf4_sr_code(m.y, inv_m_sc, float((r0.w >> 16u) & 0xFFFFu) * 1.52587890625e-05f) : quantize_nf4_rtn_code(m.y, inv_m_sc);
-    uint qm2 = (m_nf4_sr != 0u) ? quantize_nf4_sr_code(m.z, inv_m_sc, float(r1.w & 0xFFFFu) * 1.52587890625e-05f) : quantize_nf4_rtn_code(m.z, inv_m_sc);
-    uint qm3 = (m_nf4_sr != 0u) ? quantize_nf4_sr_code(m.w, inv_m_sc, float((r1.w >> 16u) & 0xFFFFu) * 1.52587890625e-05f) : quantize_nf4_rtn_code(m.w, inv_m_sc);
-
     uint qv0 = dyn4_sr_quant_nodiv(v_pos.x, sqrt_v.x, inv_den.x, v_sc_new, inv_v_sc, scale_sqrt_bc2, inv_scale_sqrt_bc2, eps, float((r0.y >> 8u) & 0xFFFFFFu) * 5.960464477539063e-08f);
     uint qv1 = dyn4_sr_quant_nodiv(v_pos.y, sqrt_v.y, inv_den.y, v_sc_new, inv_v_sc, scale_sqrt_bc2, inv_scale_sqrt_bc2, eps, float((r0.z >> 8u) & 0xFFFFFFu) * 5.960464477539063e-08f);
+    ushort p_out0 = fp32_to_bf16_sr_u16(w_ideal.x, r0.x & 0xFFFFu);
+    ushort p_out1 = fp32_to_bf16_sr_u16(w_ideal.y, (r0.x >> 16u) & 0xFFFFu);
+    uint bm0 = (qm0 & 0xFu) | ((qm1 & 0xFu) << 4u);
+    uint bv0 = (qv0 & 0xFu) | ((qv1 & 0xFu) << 4u);
+
+    uint4 r1 = philox4x32_7(seed_lo, seed_hi, pair0 + 1u, 0u, step_lo, step_hi, n_rounds);
+    uint qm2 = (m_nf4_sr != 0u) ? quantize_nf4_sr_code(m.z, inv_m_sc, float(r1.w & 0xFFFFu) * 1.52587890625e-05f) : quantize_nf4_rtn_code(m.z, inv_m_sc);
+    uint qm3 = (m_nf4_sr != 0u) ? quantize_nf4_sr_code(m.w, inv_m_sc, float((r1.w >> 16u) & 0xFFFFu) * 1.52587890625e-05f) : quantize_nf4_rtn_code(m.w, inv_m_sc);
     uint qv2 = dyn4_sr_quant_nodiv(v_pos.z, sqrt_v.z, inv_den.z, v_sc_new, inv_v_sc, scale_sqrt_bc2, inv_scale_sqrt_bc2, eps, float((r1.y >> 8u) & 0xFFFFFFu) * 5.960464477539063e-08f);
     uint qv3 = dyn4_sr_quant_nodiv(v_pos.w, sqrt_v.w, inv_den.w, v_sc_new, inv_v_sc, scale_sqrt_bc2, inv_scale_sqrt_bc2, eps, float((r1.z >> 8u) & 0xFFFFFFu) * 5.960464477539063e-08f);
+    ushort p_out2 = fp32_to_bf16_sr_u16(w_ideal.z, r1.x & 0xFFFFu);
+    ushort p_out3 = fp32_to_bf16_sr_u16(w_ideal.w, (r1.x >> 16u) & 0xFFFFu);
+    uint bm1 = (qm2 & 0xFu) | ((qm3 & 0xFu) << 4u);
+    uint bv1 = (qv2 & 0xFu) | ((qv3 & 0xFu) << 4u);
 
-    reinterpret_cast<device ushort4*>(p_out)[vec_idx] = ushort4(
-        fp32_to_bf16_sr_u16(w_ideal.x, r0.x & 0xFFFFu),
-        fp32_to_bf16_sr_u16(w_ideal.y, (r0.x >> 16u) & 0xFFFFu),
-        fp32_to_bf16_sr_u16(w_ideal.z, r1.x & 0xFFFFu),
-        fp32_to_bf16_sr_u16(w_ideal.w, (r1.x >> 16u) & 0xFFFFu)
-    );
-    mq_out[pair0] = uchar((qm0 & 0xFu) | ((qm1 & 0xFu) << 4u));
-    mq_out[pair1] = uchar((qm2 & 0xFu) | ((qm3 & 0xFu) << 4u));
-    vq_out[pair0] = uchar((qv0 & 0xFu) | ((qv1 & 0xFu) << 4u));
-    vq_out[pair1] = uchar((qv2 & 0xFu) | ((qv3 & 0xFu) << 4u));
-    if (tid == 0u) {
-        ms_out[blk_id] = m_sc_new;
-        vs_out[blk_id] = v_sc_new;
-    }
+    reinterpret_cast<device ushort4*>(p_out)[vec_idx] = ushort4(p_out0, p_out1, p_out2, p_out3);
+    reinterpret_cast<device ushort*>(mq_out)[vec_idx] = ushort(bm0 | (bm1 << 8u));
+    reinterpret_cast<device ushort*>(vq_out)[vec_idx] = ushort(bv0 | (bv1 << 8u));
 }
 
 template [[host_name("zipsr_adamw_nf4_dyn4_step_vec4_f32g")]]
 kernel void zipsr_adamw_nf4_dyn4_step_vec4_kernel<float>(
-    device const ushort*,
-    device const float*,
-    device const uchar*,
-    device const float*,
-    device const uchar*,
-    device const float*,
-    device ushort*,
-    device uchar*,
-    device float*,
-    device uchar*,
-    device float*,
-    device const uint*,
-    device const float*,
-    device const uint*,
-    uint,
-    uint
-);
-
+    device const ushort*, device const float*, device const uchar*, device const float*,
+    device const uchar*, device const float*, device ushort*, device uchar*, device float*,
+    device uchar*, device float*, constant uint*, constant float*, constant uint*, uint, uint, uint);
 template [[host_name("zipsr_adamw_nf4_dyn4_step_vec4_bf16g")]]
 kernel void zipsr_adamw_nf4_dyn4_step_vec4_kernel<ushort>(
-    device const ushort*,
-    device const ushort*,
-    device const uchar*,
-    device const float*,
-    device const uchar*,
-    device const float*,
-    device ushort*,
-    device uchar*,
-    device float*,
-    device uchar*,
-    device float*,
-    device const uint*,
-    device const float*,
-    device const uint*,
-    uint,
-    uint
-);
+    device const ushort*, device const ushort*, device const uchar*, device const float*,
+    device const uchar*, device const float*, device ushort*, device uchar*, device float*,
+    device uchar*, device float*, constant uint*, constant float*, constant uint*, uint, uint, uint);
 
 // [FIX-MLX-3]: Packed-buffer entrypoints for C++ MLX Primitives (exact 9/31 and 6/31 ABI).
 // Reuses the shared inline device helpers while preserving 13/12-slot kernels for metal_dispatch.py.
@@ -1113,33 +985,12 @@ kernel void zipsr_muon_int8_ue8m0_packed_kernel(
 
 template [[host_name("zipsr_muon_int8_ue8m0_packed_f32g")]]
 kernel void zipsr_muon_int8_ue8m0_packed_kernel<float>(
-    device const float*,
-    device const char*,
-    device const uchar*,
-    device char*,
-    device uchar*,
-    device ushort*,
-    device const uint*,
-    device const float*,
-    device const uint*,
-    uint2,
-    uint
-);
-
+    device const float*, device const char*, device const uchar*, device char*,
+    device uchar*, device ushort*, device const uint*, device const float*, device const uint*, uint2, uint);
 template [[host_name("zipsr_muon_int8_ue8m0_packed_bf16g")]]
 kernel void zipsr_muon_int8_ue8m0_packed_kernel<ushort>(
-    device const ushort*,
-    device const char*,
-    device const uchar*,
-    device char*,
-    device uchar*,
-    device ushort*,
-    device const uint*,
-    device const float*,
-    device const uint*,
-    uint2,
-    uint
-);
+    device const ushort*, device const char*, device const uchar*, device char*,
+    device uchar*, device ushort*, device const uint*, device const float*, device const uint*, uint2, uint);
 
 template <typename OrthoT>
 kernel void zipsr_muon_bf16_sr_wb_packed_kernel(
@@ -1175,25 +1026,12 @@ kernel void zipsr_muon_bf16_sr_wb_packed_kernel(
 
 template [[host_name("zipsr_muon_bf16_sr_wb_packed_f32o")]]
 kernel void zipsr_muon_bf16_sr_wb_packed_kernel<float>(
-    device const ushort*,
-    device const float*,
-    device ushort*,
-    device const uint*,
-    device const float*,
-    device const uint*,
-    uint
-);
-
+    device const ushort*, device const float*, device ushort*,
+    device const uint*, device const float*, device const uint*, uint);
 template [[host_name("zipsr_muon_bf16_sr_wb_packed_bf16o")]]
 kernel void zipsr_muon_bf16_sr_wb_packed_kernel<ushort>(
-    device const ushort*,
-    device const ushort*,
-    device ushort*,
-    device const uint*,
-    device const float*,
-    device const uint*,
-    uint
-);
+    device const ushort*, device const ushort*, device ushort*,
+    device const uint*, device const float*, device const uint*, uint);
 
 // Kernel 5: Mode A dense emb_rowv (row-FP32 v_row + block-128 symmetric INT8 m + BF16-SR).
 // 64t x 2e, V threadgroups, arbitrary D >= 1 tail masking, 12/31 buffer slots.
@@ -1416,75 +1254,20 @@ kernel void zipsr_emb_rowv_dense_kernel(
 
 template [[host_name("zipsr_emb_rowv_dense_f32g")]]
 kernel void zipsr_emb_rowv_dense_kernel<float, false>(
-    device const ushort*,
-    device const float*,
-    device const float*,
-    device const char*,
-    device const float*,
-    device const uint*,
-    device const float*,
-    device const uint*,
-    device ushort*,
-    device float*,
-    device char*,
-    device float*,
-    uint,
-    uint
-);
-
+    device const ushort*, device const float*, device const float*, device const char*, device const float*,
+    device const uint*, device const float*, device const uint*, device ushort*, device float*, device char*, device float*, uint, uint);
 template [[host_name("zipsr_emb_rowv_dense_bf16g")]]
 kernel void zipsr_emb_rowv_dense_kernel<ushort, false>(
-    device const ushort*,
-    device const ushort*,
-    device const float*,
-    device const char*,
-    device const float*,
-    device const uint*,
-    device const float*,
-    device const uint*,
-    device ushort*,
-    device float*,
-    device char*,
-    device float*,
-    uint,
-    uint
-);
-
+    device const ushort*, device const ushort*, device const float*, device const char*, device const float*,
+    device const uint*, device const float*, device const uint*, device ushort*, device float*, device char*, device float*, uint, uint);
 template [[host_name("zipsr_emb_rowv_dense_f32g_copy")]]
 kernel void zipsr_emb_rowv_dense_kernel<float, true>(
-    device const ushort*,
-    device const float*,
-    device const float*,
-    device const char*,
-    device const float*,
-    device const uint*,
-    device const float*,
-    device const uint*,
-    device ushort*,
-    device float*,
-    device char*,
-    device float*,
-    uint,
-    uint
-);
-
+    device const ushort*, device const float*, device const float*, device const char*, device const float*,
+    device const uint*, device const float*, device const uint*, device ushort*, device float*, device char*, device float*, uint, uint);
 template [[host_name("zipsr_emb_rowv_dense_bf16g_copy")]]
 kernel void zipsr_emb_rowv_dense_kernel<ushort, true>(
-    device const ushort*,
-    device const ushort*,
-    device const float*,
-    device const char*,
-    device const float*,
-    device const uint*,
-    device const float*,
-    device const uint*,
-    device ushort*,
-    device float*,
-    device char*,
-    device float*,
-    uint,
-    uint
-);
+    device const ushort*, device const ushort*, device const float*, device const char*, device const float*,
+    device const uint*, device const float*, device const uint*, device ushort*, device float*, device char*, device float*, uint, uint);
 
 // Kernel 4v: Block-sparse tile Muon BF16-SR writeback with strict SG-1 CWD predicate.
 // 8 packed buffer slots (<= 31). Unselected entries are copied bitwise unchanged.
@@ -1538,26 +1321,9 @@ kernel void zipsr_muon_sparse_tile_bf16_sr_writeback_kernel(
 
 template [[host_name("zipsr_muon_sparse_tile_bf16_sr_wb_f32o")]]
 kernel void zipsr_muon_sparse_tile_bf16_sr_writeback_kernel<float>(
-    device const ushort*,
-    device const float*,
-    device const int*,
-    device const int*,
-    device ushort*,
-    device const uint*,
-    device const float*,
-    device const uint*,
-    uint
-);
-
+    device const ushort*, device const float*, device const int*, device const int*,
+    device ushort*, device const uint*, device const float*, device const uint*, uint);
 template [[host_name("zipsr_muon_sparse_tile_bf16_sr_wb_bf16o")]]
 kernel void zipsr_muon_sparse_tile_bf16_sr_writeback_kernel<ushort>(
-    device const ushort*,
-    device const ushort*,
-    device const int*,
-    device const int*,
-    device ushort*,
-    device const uint*,
-    device const float*,
-    device const uint*,
-    uint
-);
+    device const ushort*, device const ushort*, device const int*, device const int*,
+    device ushort*, device const uint*, device const float*, device const uint*, uint);
