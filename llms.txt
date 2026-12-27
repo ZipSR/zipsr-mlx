@@ -14,7 +14,7 @@
 - Optional C++26 zero-CoW Primitive extension (macOS arm64): `pip install "zipsr-mlx[cpp]" && zipsr-mlx-build-ext`
 - CPU oracle, Z3 formal proofs & multi-arch contract tests (Linux/x86_64, zero `mlx`/`torch`): `pip install -e ".[dev]" && pytest tests/cpu/ -v -rs`
 
-## Module Map (version lock `"0.1.4"` pending `0.2.0` release cut)
+## Module Map (v0.2.0)
 - `src/zipsr_mlx/core/`: `arch_tokens.py` (exact-segment multi-arch guards), `constants.py` (`POLAR_EXPRESS_COEFFS`), `policy.py` (`emb_rowv_min_vocab=32000`), `oracle.py`, `emb_rowv_oracle.py`, `muon_oracle.py`
 - `src/zipsr_mlx/kernels/`: `zipsr_metal.metal`, `metal_dispatch.py`, `metal_sparse_muon.py`, `_ext_loader.py` (MLX minor-version ABI guard), `cpp_primitive/` (`6` split C++26 units + `CMakeLists.txt` + `setup.py`)
 - `src/zipsr_mlx/optim/`: `_shared.py` (`run_fp32_split_4x1_step`), `_mlx_graph.py`, `_emb_rowv_ops.py`, `_muon_sparse_tile.py`, `adamw.py`, `mlx_optimizer.py` (`ZipSRAdamWMLX` for `mx.compile`), `muon.py` (`ZipSRMuon`), `checkpoint.py`, `checkpoint_io.py`

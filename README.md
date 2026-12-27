@@ -27,7 +27,7 @@ Masterless **BF16 + stochastic rounding** and **4-bit block-128 NF4/Dyn4 AdamW**
   <img alt="ZipSR-MLX Apple M4 16 GB Scaling Overview" src="https://raw.githubusercontent.com/a2o-labs/zipsr-mlx/main/assets/hero-mechanism.svg" width="840">
 </p>
 
-*Codebase footprint (version locked at `0.1.4` pending release cut): `6,420` physical Python LOC (`5,394` non-blank/non-comment) across `24` core files in `src/zipsr_mlx/{__init__.py,core,kernels,optim}`, `339` CLI LOC (`2` files), `2,062` C++26 Primitive LOC (`15` `.cpp`/`.hpp` files under `src/zipsr_mlx/kernels/cpp_primitive/`), and `1,341` Metal 3.1 LOC in `src/zipsr_mlx/kernels/zipsr_metal.metal`.*
+*Codebase footprint (v0.2.0): `6,420` physical Python LOC (`5,394` non-blank/non-comment) across `24` core files in `src/zipsr_mlx/{__init__.py,core,kernels,optim}`, `339` CLI LOC (`2` files), `2,062` C++26 Primitive LOC (`15` `.cpp`/`.hpp` files under `src/zipsr_mlx/kernels/cpp_primitive/`), and `1,341` Metal 3.1 LOC in `src/zipsr_mlx/kernels/zipsr_metal.metal`.*
 
 ## Installation
 

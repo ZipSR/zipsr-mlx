@@ -2,7 +2,7 @@
 
 All notable changes to `zipsr-mlx` are documented in this file.
 
-## [Unreleased] - 2026-12-28 (version lock `"0.1.4"` pending `0.2.0` release cut)
+## [0.2.0] - 2026-12-28
 
 ### Added & Refactored
 - **Promoted C++26 zero-CoW Primitive extension (`src/zipsr_mlx/kernels/cpp_primitive/`)**: Removed `src/zipsr_mlx/staging/` (previous `STAGING_MANIFEST.md` archived via git history), split monolithic primitive sources into `6` cohesive units (`<= 258` L each), bumped `requires-python = ">=3.10"` / `mlx >= 0.30.1`, added optional `cpp` extra + `zipsr-mlx-build-ext` entrypoint with macOS `@loader_path/../../mlx/lib` RPATH, and added `kernels/_ext_loader.py` MLX minor-version ABI guard.
