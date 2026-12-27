@@ -11,18 +11,29 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Fail-closed Schema v1 checkpoint state_dict/load_state_dict for ZipSRAdamW (zero pickle)."""
+"""Fail-closed Schema v1/v2 checkpoint state_dict/load_state_dict for ZipSRAdamW (zero pickle)."""
 
 from __future__ import annotations
 
 import dataclasses
 import math
+import re
 from typing import Any
 
 SCHEMA_VERSION = 1
+SCHEMA_VERSION_V2 = 2
+SUPPORTED_SCHEMA_VERSIONS: tuple[int, ...] = (SCHEMA_VERSION, SCHEMA_VERSION_V2)
 CHECKPOINT_FORMAT = "zipsr_mlx_adamw_v1"
+CHECKPOINT_FORMAT_V2 = "zipsr_mlx_adamw_v2"
+EMB_ROWV_BLOCK_C = 128
+_FORMAT_BY_SCHEMA: dict[int, str] = {
+    SCHEMA_VERSION: CHECKPOINT_FORMAT,
+    SCHEMA_VERSION_V2: CHECKPOINT_FORMAT_V2,
+}
 _Q_SUFFIXES: tuple[str, ...] = ("mq", "ms", "vq", "vs")
 _FP32_SUFFIXES: tuple[str, ...] = ("w32", "m32", "v32")
+_EMB_ROWV_SUFFIXES: tuple[str, ...] = ("v_row", "m_q_i8", "m_scale_i8")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _STRICT_CONFIG_KEYS: tuple[str, ...] = (
     "block_size",
     "use_cautious",
@@ -31,6 +42,20 @@ _STRICT_CONFIG_KEYS: tuple[str, ...] = (
     "seed",
     "cautious_max_scale",
 )
+_V2_OPT_CONFIG_DEFAULTS: dict[str, Any] = {
+    "emb_state_mode": "fp32",
+    "emb_rowv_min_vocab": 32768,
+}
+
+
+def _validate_base_weights_sha256(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or _SHA256_RE.match(raw) is None:
+        raise ValueError(
+            f"Invalid base_weights_sha256: expected 64-hex string or None, got {raw!r}"
+        )
+    return raw.lower()
 
 
 def _is_array_like(val: Any, mx: Any) -> bool:
@@ -40,10 +65,9 @@ def _is_array_like(val: Any, mx: Any) -> bool:
     return hasattr(val, "shape") and hasattr(val, "dtype") and hasattr(val, "size")
 
 
-def export_state_dict(opt: Any, mx: Any) -> dict[str, Any]:
-    """Export pure-JSON metadata + flat tensor dict (safetensors-ready, zero pickle)."""
-    q_keys = sorted(opt.q_state.keys())
-    fp32_keys = sorted(opt.fp32_state.keys())
+def _pack_tensors(
+    opt: Any, q_keys: list[str], fp32_keys: list[str], emb_keys: list[str]
+) -> dict[str, Any]:
     tensors: dict[str, Any] = {}
     for name in q_keys:
         for sfx, arr in zip(_Q_SUFFIXES, opt.q_state[name]):
@@ -51,11 +75,45 @@ def export_state_dict(opt: Any, mx: Any) -> dict[str, Any]:
     for name in fp32_keys:
         for sfx, arr in zip(_FP32_SUFFIXES, opt.fp32_state[name]):
             tensors[f"fp32.{name}.{sfx}"] = arr
+    emb_map = getattr(opt, "emb_rowv_state", {})
+    for name in emb_keys:
+        for sfx, arr in zip(_EMB_ROWV_SUFFIXES, emb_map[name]):
+            tensors[f"emb_rowv.{name}.{sfx}"] = arr
+    return tensors
+
+
+def export_state_dict(
+    opt: Any, mx: Any, *, base_weights_sha256: str | None = None
+) -> dict[str, Any]:
+    """Export pure-JSON metadata + flat tensor dict (Schema v1 or v2, zero pickle)."""
+    base_sha = _validate_base_weights_sha256(base_weights_sha256)
+    q_keys, fp32_keys = sorted(opt.q_state.keys()), sorted(opt.fp32_state.keys())
+    emb_keys = sorted(getattr(opt, "emb_rowv_state", {}).keys())
+    tensors = _pack_tensors(opt, q_keys, fp32_keys, emb_keys)
     if tensors:
         mx.eval(*tensors.values())
+    use_v2 = (
+        bool(emb_keys)
+        or (base_sha is not None)
+        or (getattr(opt.config, "emb_state_mode", "fp32") != "fp32")
+    )
+    meta = _build_export_meta(opt, q_keys, fp32_keys, emb_keys, tensors, use_v2, base_sha)
+    return {"meta": meta, "tensors": tensors}
+
+
+def _build_export_meta(
+    opt: Any,
+    q_keys: list[str],
+    fp32_keys: list[str],
+    emb_keys: list[str],
+    tensors: dict[str, Any],
+    use_v2: bool,
+    base_sha: str | None,
+) -> dict[str, Any]:
+    sv = SCHEMA_VERSION_V2 if use_v2 else SCHEMA_VERSION
     meta: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
-        "format": CHECKPOINT_FORMAT,
+        "schema_version": sv,
+        "format": _FORMAT_BY_SCHEMA[sv],
         "step_num": int(opt.step_num),
         "last_lr": float(opt._last_lr),
         "config": dataclasses.asdict(opt.config),
@@ -64,16 +122,23 @@ def export_state_dict(opt: Any, mx: Any) -> dict[str, Any]:
         "shapes": {k: [int(d) for d in arr.shape] for k, arr in tensors.items()},
         "dtypes": {k: str(arr.dtype) for k, arr in tensors.items()},
     }
-    return {"meta": meta, "tensors": tensors}
+    if use_v2:
+        meta["emb_rowv_keys"] = emb_keys
+        meta["emb_rowv_block_c"] = EMB_ROWV_BLOCK_C
+        meta["emb_rowv_sparse_mode"] = "dense"
+        meta["base_weights_sha256"] = base_sha
+    return meta
 
 
-def _validate_meta_header(meta: Any, opt_cfg: Any, *, strict_config: bool) -> tuple[int, float]:
+def _validate_meta_header(
+    meta: Any, opt_cfg: Any, *, strict_config: bool
+) -> tuple[int, int, float, str | None]:
     if not isinstance(meta, dict):
         raise ValueError("state['meta'] must be a dict")
     sv = meta.get("schema_version")
-    if isinstance(sv, bool) or sv != SCHEMA_VERSION:
+    if isinstance(sv, bool) or sv not in SUPPORTED_SCHEMA_VERSIONS:
         raise ValueError(f"Unsupported checkpoint schema_version: {sv!r}")
-    if meta.get("format") != CHECKPOINT_FORMAT:
+    if meta.get("format") != _FORMAT_BY_SCHEMA[sv]:
         raise ValueError(f"Unsupported checkpoint format: {meta.get('format')!r}")
     step_num = meta.get("step_num")
     if isinstance(step_num, bool) or not isinstance(step_num, int) or step_num < 0:
@@ -84,9 +149,18 @@ def _validate_meta_header(meta: Any, opt_cfg: Any, *, strict_config: bool) -> tu
     lr_f = float(last_lr)
     if not (math.isfinite(lr_f) and lr_f >= 0.0):
         raise ValueError(f"Non-finite or negative last_lr in checkpoint: {last_lr!r}")
+    base_sha = _validate_base_weights_sha256(meta.get("base_weights_sha256"))
+    if sv == SCHEMA_VERSION_V2:
+        blk_c = meta.get("emb_rowv_block_c")
+        if isinstance(blk_c, bool) or blk_c != EMB_ROWV_BLOCK_C:
+            raise ValueError(f"Unsupported emb_rowv_block_c: {blk_c!r}")
+        if meta.get("emb_rowv_sparse_mode") != "dense":
+            raise ValueError(
+                f"Unsupported emb_rowv_sparse_mode: {meta.get('emb_rowv_sparse_mode')!r}"
+            )
     if strict_config:
         _validate_strict_config(meta.get("config"), opt_cfg)
-    return step_num, lr_f
+    return sv, step_num, lr_f, base_sha
 
 
 def _validate_strict_config(cfg_meta: Any, opt_cfg: Any) -> None:
@@ -99,22 +173,41 @@ def _validate_strict_config(cfg_meta: Any, opt_cfg: Any) -> None:
                 f"Checkpoint config mismatch for {field!r}: "
                 f"saved={cfg_meta.get(field)!r} != current={cur_cfg[field]!r}"
             )
+    for field, default_val in _V2_OPT_CONFIG_DEFAULTS.items():
+        if field in cur_cfg and cfg_meta.get(field, default_val) != cur_cfg[field]:
+            raise ValueError(
+                f"Checkpoint config mismatch for {field!r}: "
+                f"saved={cfg_meta.get(field, default_val)!r} != current={cur_cfg[field]!r}"
+            )
 
 
-def _validate_key_lists(meta: dict[str, Any]) -> tuple[list[str], list[str], set[str]]:
-    q_keys = meta.get("q_keys")
-    fp32_keys = meta.get("fp32_keys")
-    if not isinstance(q_keys, list) or not isinstance(fp32_keys, list):
-        raise ValueError("meta['q_keys'] and meta['fp32_keys'] must be lists")
-    if any(not isinstance(k, str) or not k for k in (*q_keys, *fp32_keys)):
-        raise ValueError("All q_keys and fp32_keys entries must be non-empty strings")
-    q_set, f_set = set(q_keys), set(fp32_keys)
-    if len(q_set) != len(q_keys) or len(f_set) != len(fp32_keys) or (q_set & f_set):
-        raise ValueError("Duplicate or overlapping keys between q_keys and fp32_keys")
-    expected = {f"q.{n}.{s}" for n in q_keys for s in _Q_SUFFIXES} | {
-        f"fp32.{n}.{s}" for n in fp32_keys for s in _FP32_SUFFIXES
-    }
-    return q_keys, fp32_keys, expected
+def _expected_tensor_keys(q_keys: list[str], fp32_keys: list[str], emb_keys: list[str]) -> set[str]:
+    return (
+        {f"q.{n}.{s}" for n in q_keys for s in _Q_SUFFIXES}
+        | {f"fp32.{n}.{s}" for n in fp32_keys for s in _FP32_SUFFIXES}
+        | {f"emb_rowv.{n}.{s}" for n in emb_keys for s in _EMB_ROWV_SUFFIXES}
+    )
+
+
+def _validate_key_lists(
+    meta: dict[str, Any], sv: int
+) -> tuple[list[str], list[str], list[str], set[str]]:
+    q_keys, fp32_keys = meta.get("q_keys"), meta.get("fp32_keys")
+    emb_keys = meta.get("emb_rowv_keys", []) if sv == SCHEMA_VERSION_V2 else []
+    if (
+        not isinstance(q_keys, list)
+        or not isinstance(fp32_keys, list)
+        or not isinstance(emb_keys, list)
+    ):
+        raise ValueError("meta key lists must be lists")
+    if any(not isinstance(k, str) or not k for k in (*q_keys, *fp32_keys, *emb_keys)):
+        raise ValueError("All key list entries must be non-empty strings")
+    sets = (set(q_keys), set(fp32_keys), set(emb_keys))
+    if any(len(s) != len(k) for s, k in zip(sets, (q_keys, fp32_keys, emb_keys))):
+        raise ValueError("Duplicate keys inside checkpoint key lists")
+    if (sets[0] & sets[1]) or (sets[0] & sets[2]) or (sets[1] & sets[2]):
+        raise ValueError("Overlapping keys between q_keys, fp32_keys, and emb_rowv_keys")
+    return q_keys, fp32_keys, emb_keys, _expected_tensor_keys(q_keys, fp32_keys, emb_keys)
 
 
 def _validate_tensor_meta(
@@ -164,32 +257,26 @@ def _build_fp32_state(
     return out, total_params
 
 
-def _validate_and_unpack(
-    opt: Any, state: dict[str, Any], mx: Any, *, strict_config: bool
-) -> tuple[
-    int,
-    float,
-    dict[str, tuple[Any, Any, Any, Any]],
-    int,
-    dict[str, tuple[Any, Any, Any]],
-    int,
-]:
-    if not isinstance(state, dict) or set(state.keys()) != {"meta", "tensors"}:
-        raise ValueError("Checkpoint state must be a dict with exact keys {'meta', 'tensors'}")
-    meta, tensors = state["meta"], state["tensors"]
-    if not isinstance(tensors, dict):
-        raise ValueError("state['tensors'] must be a dict")
-    step_num, last_lr = _validate_meta_header(meta, opt.config, strict_config=strict_config)
-    q_keys, fp32_keys, expected = _validate_key_lists(meta)
-    if set(tensors.keys()) != expected:
-        raise ValueError("Checkpoint tensor keys do not match meta['q_keys']/meta['fp32_keys']")
-    _validate_all_tensors(expected, tensors, meta, mx)
-    return (
-        step_num,
-        last_lr,
-        *_build_q_state(q_keys, tensors, mx),
-        *_build_fp32_state(fp32_keys, tensors, mx),
-    )
+def _build_emb_rowv_state(
+    emb_keys: list[str], tensors: dict[str, Any], mx: Any
+) -> tuple[dict[str, tuple[Any, Any, Any]], int]:
+    out: dict[str, tuple[Any, Any, Any]] = {}
+    total_params = 0
+    for name in emb_keys:
+        vr, mq, ms = (tensors[f"emb_rowv.{name}.{s}"] for s in _EMB_ROWV_SUFFIXES)
+        if vr.dtype != mx.float32 or mq.dtype != mx.int8 or ms.dtype != mx.float32:
+            raise ValueError(f"Invalid dtypes for emb_rowv state {name!r}")
+        if len(mq.shape) != 2 or mq.shape[0] <= 0 or mq.shape[1] <= 0:
+            raise ValueError(f"Invalid emb_rowv m_q_i8 shape for {name!r}: {mq.shape}")
+        rows, cols = int(mq.shape[0]), int(mq.shape[1])
+        n_blk = (cols + EMB_ROWV_BLOCK_C - 1) // EMB_ROWV_BLOCK_C
+        if tuple(vr.shape) != (rows,) or tuple(ms.shape) != (rows, n_blk):
+            raise ValueError(
+                f"Mismatched emb_rowv shapes for {name!r}: vr={vr.shape} ms={ms.shape}"
+            )
+        out[name] = (vr, mq, ms)
+        total_params += rows * cols
+    return out, total_params
 
 
 def _validate_all_tensors(
@@ -202,13 +289,41 @@ def _validate_all_tensors(
         _validate_tensor_meta(tkey, tensors[tkey], shapes, dtypes, mx)
 
 
+def _commit_restored_state(
+    opt: Any,
+    header: tuple[int, int, float, str | None],
+    q_res: tuple[dict[str, tuple[Any, Any, Any, Any]], int],
+    f_res: tuple[dict[str, tuple[Any, Any, Any]], int],
+    e_res: tuple[dict[str, tuple[Any, Any, Any]], int],
+) -> None:
+    opt.step_num, opt._last_lr, opt.base_weights_sha256 = header[1], header[2], header[3]
+    opt.q_state, opt.zipsr_params, opt.zipsr_tensors = q_res[0], q_res[1], len(q_res[0])
+    opt.fp32_state, opt.fp32_params, opt.fp32_tensors = f_res[0], f_res[1], len(f_res[0])
+    opt.emb_rowv_state, opt.emb_rowv_params, opt.emb_rowv_tensors = (
+        e_res[0],
+        e_res[1],
+        len(e_res[0]),
+    )
+
+
 def import_state_dict(
     opt: Any, state: dict[str, Any], mx: Any, *, strict_config: bool = True
 ) -> None:
-    """Validate Schema v1 checkpoint fail-closed and atomically replace optimizer state."""
-    unpacked = _validate_and_unpack(opt, state, mx, strict_config=strict_config)
-    opt.step_num, opt._last_lr = unpacked[0], unpacked[1]
-    opt.q_state, opt.zipsr_params = unpacked[2], unpacked[3]
-    opt.fp32_state, opt.fp32_params = unpacked[4], unpacked[5]
-    opt.zipsr_tensors = len(opt.q_state)
-    opt.fp32_tensors = len(opt.fp32_state)
+    """Validate Schema v1/v2 checkpoint fail-closed and atomically replace optimizer state."""
+    if not isinstance(state, dict) or set(state.keys()) != {"meta", "tensors"}:
+        raise ValueError("Checkpoint state must be a dict with exact keys {'meta', 'tensors'}")
+    meta, tensors = state["meta"], state["tensors"]
+    if not isinstance(tensors, dict):
+        raise ValueError("state['tensors'] must be a dict")
+    header = _validate_meta_header(meta, opt.config, strict_config=strict_config)
+    q_keys, fp32_keys, emb_keys, expected = _validate_key_lists(meta, header[0])
+    if set(tensors.keys()) != expected:
+        raise ValueError("Checkpoint tensor keys do not match meta key lists")
+    _validate_all_tensors(expected, tensors, meta, mx)
+    _commit_restored_state(
+        opt,
+        header,
+        _build_q_state(q_keys, tensors, mx),
+        _build_fp32_state(fp32_keys, tensors, mx),
+        _build_emb_rowv_state(emb_keys, tensors, mx),
+    )

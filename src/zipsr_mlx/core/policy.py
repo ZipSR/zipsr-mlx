@@ -96,6 +96,19 @@ _NORM_SEGMENTS: frozenset[str] = frozenset(
         "post_feedforward_layernorm",
     }
 )
+EMB_ROWV_BLOCK_C: int = 128
+SUPPORTED_EMB_STATE_MODES: tuple[str, ...] = ("fp32", "row_v_int8_m")
+_EMB_ROWV_EXACT_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "embed_tokens",
+        "tok_embeddings",
+        "word_embeddings",
+        "lm_head",
+        "wte",
+        "shared",
+    }
+)
+_EMB_ROWV_SUFFIXES: tuple[str, ...] = ("_embed", "_embeddings")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -120,6 +133,8 @@ class ZipSRConfig:
     seed: int = 42
     block_size: int = 128
     cautious_max_scale: float | None = None
+    emb_state_mode: str = "fp32"
+    emb_rowv_min_vocab: int = 32768
 
     def __post_init__(self) -> None:
         if not (math.isfinite(self.learning_rate) and self.learning_rate >= 0.0):
@@ -144,6 +159,19 @@ class ZipSRConfig:
                 raise ValueError(
                     f"cautious_max_scale must be finite and >= 1.0, got {self.cautious_max_scale}"
                 )
+        if self.emb_state_mode not in SUPPORTED_EMB_STATE_MODES:
+            raise ValueError(
+                f"emb_state_mode must be one of {SUPPORTED_EMB_STATE_MODES}, "
+                f"got {self.emb_state_mode!r}"
+            )
+        if (
+            isinstance(self.emb_rowv_min_vocab, bool)
+            or not isinstance(self.emb_rowv_min_vocab, int)
+            or self.emb_rowv_min_vocab < 1
+        ):
+            raise ValueError(
+                f"emb_rowv_min_vocab must be an int >= 1, got {self.emb_rowv_min_vocab!r}"
+            )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -291,3 +319,21 @@ def is_no_decay_param(name: str, shape: tuple[int, ...]) -> bool:
     return any(
         _segment_matches(s, _NORM_SEGMENTS, ("_norm", "_layernorm", "_rmsnorm")) for s in segs
     )
+
+
+def should_use_emb_rowv(path: str, shape: tuple[int, ...], cfg: ZipSRConfig) -> bool:
+    """Return True when a 2D embedding weight should route to Mode A emb_rowv."""
+    if cfg.emb_state_mode != "row_v_int8_m":
+        return False
+    if len(shape) != 2 or shape[0] <= 0 or shape[1] <= 0:
+        return False
+    if shape[0] < cfg.emb_rowv_min_vocab:
+        return False
+    segs = path.lower().split(".")
+    if segs[-1] == "bias" or _is_conv_3d_path(segs):
+        return False
+    if any(_segment_matches(s, _NORM_SEGMENTS, ("_norm", "_layernorm", "_rmsnorm")) for s in segs):
+        return False
+    if _is_final_output_head(segs):
+        return True
+    return any(_segment_matches(s, _EMB_ROWV_EXACT_SEGMENTS, _EMB_ROWV_SUFFIXES) for s in segs)

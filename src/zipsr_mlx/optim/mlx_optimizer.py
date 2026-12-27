@@ -25,8 +25,19 @@ from ..core.policy import (
     compute_cautious_min_phi,
     is_fp32_island,
     is_no_decay_param,
+    should_use_emb_rowv,
 )
 from ..kernels.metal_dispatch import build_adamw_dims_seed_flags, get_adamw_kernel
+from ._emb_rowv_ops import (
+    allocate_emb_rowv_state,
+    build_fallback_optimizer_base,
+    build_fparams_pair_graph,
+    collect_emb_rowv_state,
+    compute_bias_correction_graph,
+    export_mlx_optimizer_state_dict,
+    import_mlx_optimizer_state_dict,
+    launch_emb_rowv_graph,
+)
 from .adamw import _group_tied_params, _stable_param_seed, _sum_tied_grads
 
 LrOrSchedule = Union[float, Callable[[Any], Any]]
@@ -63,48 +74,7 @@ else:
     try:
         from mlx.optimizers import Optimizer as _OptimizerBase
     except ImportError:
-
-        class _OptimizerBase:
-            """Minimal CPU fallback matching mlx.optimizers.Optimizer when mlx is absent."""
-
-            def __init__(self, schedulers: dict[str, Callable[[Any], Any]] | None = None) -> None:
-                mx = _import_mx()
-                self._initialized = False
-                self._state: dict[str, Any] = {"step": mx.array(0, dtype=mx.uint64)}
-                self._schedulers: dict[str, Callable[[Any], Any]] = dict(schedulers or {})
-
-            @property
-            def state(self) -> dict[str, Any]:
-                return self._state
-
-            @state.setter
-            def state(self, state: dict[str, Any]) -> None:
-                self._initialized = False
-                self._state = state
-
-            @property
-            def step(self) -> Any:
-                return self._state["step"]
-
-            @property
-            def learning_rate(self) -> Any:
-                return self._state["learning_rate"]
-
-            @learning_rate.setter
-            def learning_rate(self, learning_rate: Any) -> None:
-                mx = _import_mx()
-                self._state["learning_rate"] = mx.array(learning_rate)
-
-            def update(self, model: Any, gradients: dict[str, Any]) -> None:
-                model.update(self.apply_gradients(gradients, model))
-
-            def _maybe_schedule(self, name: str, param: Any) -> None:
-                mx = _import_mx()
-                if callable(param):
-                    self._schedulers[name] = param
-                    self._state[name] = param(self.step)
-                else:
-                    self._state[name] = mx.array(param)
+        _OptimizerBase = build_fallback_optimizer_base(lambda: _import_mx())
 
 
 def _import_mx() -> Any:
@@ -129,7 +99,7 @@ def _is_leaf_array(obj: Any) -> bool:
 
 
 def _has_restored_state(st: dict[str, Any]) -> bool:
-    return ("w32" in st) or ("mq" in st)
+    return ("w32" in st) or ("mq" in st) or ("v_row" in st)
 
 
 def _skeleton_seq_item(val: Any, existing: Any) -> Any:
@@ -173,56 +143,26 @@ class _GraphStepContext:
     fparams_decay: Any
     fparams_nodecay: Any
     step_u: Any
+    step_u_2: Any
+    is_first_u32: Any
+    lr_f32: Any
+    inv_bc1: Any
+    inv_sqrt_bc2: Any
+    lr_wd: Any
     fp32_decay: tuple[Any, ...]
     fp32_nodecay: tuple[Any, ...]
     min_phi: Any
     mx: Any
 
 
-def _compute_bias_correction(step_f32: Any, cfg: ZipSRConfig, mx: Any) -> tuple[Any, Any]:
-    one = mx.array(1.0, dtype=mx.float32)
-    floor = mx.array(1e-30, dtype=mx.float32)
-    b1 = mx.array(cfg.beta1, dtype=mx.float32)
-    b2 = mx.array(cfg.beta2, dtype=mx.float32)
-    bc1 = mx.maximum(one - mx.power(b1, step_f32), floor)
-    bc2 = mx.maximum(one - mx.power(b2, step_f32), floor)
-    return one / bc1, one / mx.sqrt(bc2)
-
-
-def _build_step_u_graph(step_u64: Any, mx: Any) -> Any:
+def _build_step_u_parts(step_u64: Any, mx: Any) -> tuple[Any, Any, Any]:
     lo = step_u64.astype(mx.uint32)
     hi = (step_u64 // mx.array(4294967296, dtype=mx.uint64)).astype(mx.uint32)
     is_first = (step_u64 == mx.array(1, dtype=mx.uint64)).astype(mx.uint32)
-    return _stack_1d(mx, [lo, hi, is_first], mx.uint32)
-
-
-def _build_fparams_pair(
-    lr_f32: Any,
-    inv_bc1: Any,
-    inv_sqrt_bc2: Any,
-    cfg: ZipSRConfig,
-    mx: Any,
-) -> tuple[Any, Any, Any]:
-    wd = mx.array(cfg.weight_decay, dtype=mx.float32)
-    zero = mx.array(0.0, dtype=mx.float32)
-    lr_wd = lr_f32 * wd
-    min_phi = mx.array(compute_cautious_min_phi(cfg.cautious_max_scale, cfg.block_size), mx.float32)
-    head = [
-        lr_f32,
-        mx.array(cfg.beta1, dtype=mx.float32),
-        mx.array(cfg.beta2, dtype=mx.float32),
-        mx.array(cfg.eps, dtype=mx.float32),
-    ]
-    tail = [
-        inv_bc1,
-        inv_sqrt_bc2,
-        mx.array(1.0 - cfg.beta1, dtype=mx.float32),
-        mx.array(1.0 - cfg.beta2, dtype=mx.float32),
-    ]
     return (
-        _stack_1d(mx, [*head, wd, *tail, lr_wd, min_phi], mx.float32),
-        _stack_1d(mx, [*head, zero, *tail, zero, min_phi], mx.float32),
-        lr_wd,
+        _stack_1d(mx, [lo, hi, is_first], mx.uint32),
+        _stack_1d(mx, [lo, hi], mx.uint32),
+        is_first,
     )
 
 
@@ -233,8 +173,11 @@ def _build_graph_step_ctx(
     lr_f32 = (
         lr_arr.astype(mx.float32) if hasattr(lr_arr, "astype") else mx.array(lr_arr, mx.float32)
     )
-    inv_bc1, inv_sqrt_bc2 = _compute_bias_correction(safe_step.astype(mx.float32), cfg, mx)
-    fp_dec, fp_nd, lr_wd = _build_fparams_pair(lr_f32, inv_bc1, inv_sqrt_bc2, cfg, mx)
+    inv_bc1, inv_sqrt_bc2 = compute_bias_correction_graph(safe_step.astype(mx.float32), cfg, mx)
+    min_phi_val = compute_cautious_min_phi(cfg.cautious_max_scale, cfg.block_size)
+    fp_dec, fp_nd, lr_wd = build_fparams_pair_graph(
+        lr_f32, inv_bc1, inv_sqrt_bc2, cfg, mx, min_phi_val
+    )
     fp32_base = (
         mx.array(cfg.beta1, dtype=mx.float32),
         mx.array(1.0 - cfg.beta1, dtype=mx.float32),
@@ -245,10 +188,17 @@ def _build_graph_step_ctx(
         mx.array(cfg.eps, dtype=mx.float32),
         lr_f32,
     )
+    step_u_all = _build_step_u_parts(safe_step, mx)
     return _GraphStepContext(
         fparams_decay=fp_dec,
         fparams_nodecay=fp_nd,
-        step_u=_build_step_u_graph(safe_step, mx),
+        step_u=step_u_all[0],
+        step_u_2=step_u_all[1],
+        is_first_u32=step_u_all[2],
+        lr_f32=lr_f32,
+        inv_bc1=inv_bc1,
+        inv_sqrt_bc2=inv_sqrt_bc2,
+        lr_wd=lr_wd,
         fp32_decay=(*fp32_base, lr_wd),
         fp32_nodecay=(*fp32_base, mx.array(0.0, dtype=mx.float32)),
         min_phi=mx.array(
@@ -335,6 +285,8 @@ class ZipSRAdamWMLX(_OptimizerBase):
         fp32_island_fn: FP32IslandFn | None = None,
         fp32_island_cautious: bool = False,
         use_cpp_extension: bool = True,
+        emb_state_mode: str = "fp32",
+        emb_rowv_min_vocab: int = 32768,
     ) -> None:
         super().__init__()
         base_lr = 0.0 if callable(learning_rate) else float(learning_rate)
@@ -349,15 +301,33 @@ class ZipSRAdamWMLX(_OptimizerBase):
             n_rounds=int(n_rounds),
             seed=int(seed),
             cautious_max_scale=cautious_max_scale,
+            emb_state_mode=emb_state_mode,
+            emb_rowv_min_vocab=emb_rowv_min_vocab,
         )
         self._fp32_island_fn = fp32_island_fn
         self._fp32_island_cautious = bool(fp32_island_cautious)
         self._ext = _try_load_cpp_extension() if use_cpp_extension else None
+        self.base_weights_sha256: str | None = None
         self._leaf_meta: dict[str, dict[str, Any]] = {}
         self._dims_cache: dict[tuple[str, int], Any] = {}
         self._tied_canonical: dict[str, list[str]] = {}
         self._alias_to_canonical: dict[str, str] = {}
         self._maybe_schedule("learning_rate", learning_rate)
+
+    @property
+    def emb_rowv_state(self) -> dict[str, tuple[Any, Any, Any]]:
+        """Return Mode A emb_rowv leaf tuples on demand (zero duplicate retained refs)."""
+        return collect_emb_rowv_state(self._state)
+
+    def state_dict(self, *, base_weights_sha256: str | None = None) -> dict[str, Any]:
+        """Export Schema v1/v2 pure-JSON metadata and flat tensor dict (zero pickle)."""
+        return export_mlx_optimizer_state_dict(
+            self, _import_mx(), base_weights_sha256=base_weights_sha256
+        )
+
+    def load_state_dict(self, state: dict[str, Any], *, strict_config: bool = True) -> None:
+        """Validate and atomically restore Schema v1/v2 optimizer state (fail-closed)."""
+        import_mlx_optimizer_state_dict(self, state, _import_mx(), strict_config=strict_config)
 
     @property
     def using_cpp_extension(self) -> bool:
@@ -366,21 +336,32 @@ class ZipSRAdamWMLX(_OptimizerBase):
 
     def _classify_leaf(self, path: str, parameter: Any, mx: Any) -> dict[str, Any]:
         shape = tuple(parameter.shape)
-        island = (parameter.dtype != mx.bfloat16) or is_fp32_island(
-            path,
-            shape,
-            block_size=self.config.block_size,
-            fp32_island_fn=self._fp32_island_fn,
+        paths = self._tied_canonical.get(path, [path])
+        is_emb = parameter.dtype == mx.bfloat16 and any(
+            should_use_emb_rowv(p, shape, self.config) for p in paths
+        )
+        island = (not is_emb) and (
+            (parameter.dtype != mx.bfloat16)
+            or any(
+                is_fp32_island(
+                    p, shape, block_size=self.config.block_size, fp32_island_fn=self._fp32_island_fn
+                )
+                for p in paths
+            )
         )
         return {
             "is_island": island,
-            "no_decay": is_no_decay_param(path, shape),
+            "is_emb_rowv": is_emb,
+            "no_decay": any(is_no_decay_param(p, shape) for p in paths),
             "seed": _stable_param_seed(self.config.seed, path),
         }
 
     def _allocate_leaf_state(
         self, meta: dict[str, Any], parameter: Any, state: dict[str, Any], mx: Any
     ) -> None:
+        if meta.get("is_emb_rowv"):
+            allocate_emb_rowv_state(parameter, state, mx)
+            return
         if meta["is_island"]:
             w32 = parameter.astype(mx.float32)
             state["w32"] = w32
@@ -400,12 +381,13 @@ class ZipSRAdamWMLX(_OptimizerBase):
         shape = tuple(parameter.shape)
         return {
             "is_island": "w32" in state,
+            "is_emb_rowv": "v_row" in state,
             "no_decay": is_no_decay_param(path, shape),
             "seed": _stable_param_seed(self.config.seed, path),
         }
 
     def _cache_trunk_dims(self, path: str, meta: dict[str, Any], parameter: Any, mx: Any) -> None:
-        if meta["is_island"]:
+        if meta["is_island"] or meta.get("is_emb_rowv"):
             return
         numel = int(parameter.size)
         self._dims_cache[(path, numel)] = build_adamw_dims_seed_flags(
@@ -550,6 +532,17 @@ class ZipSRAdamWMLX(_OptimizerBase):
         meta: dict[str, Any],
         ctx: _GraphStepContext,
     ) -> Any:
+        if meta.get("is_emb_rowv"):
+            return launch_emb_rowv_graph(
+                self._ext,
+                g,
+                p,
+                st,
+                seed=meta["seed"],
+                no_decay=meta["no_decay"],
+                ctx=ctx,
+                cfg=self.config,
+            )
         if meta["is_island"]:
             sc = ctx.fp32_nodecay if meta["no_decay"] else ctx.fp32_decay
             return _apply_fp32_graph(

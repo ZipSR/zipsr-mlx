@@ -39,7 +39,8 @@ from .constants import (
     philox4x32_np,
     unpack_uint4_np,
 )
-from .muon_oracle import step_muon_bf16_sr_writeback_cpu_ref as step_muon_bf16_sr_writeback_cpu_ref
+from .emb_rowv_oracle import step_emb_rowv_bf16g_cpu_ref, step_emb_rowv_cpu_ref  # noqa: F401
+from .muon_oracle import step_muon_bf16_sr_writeback_cpu_ref  # noqa: F401
 from .policy import ZipSRConfig, compute_cautious_min_phi, compute_step_scalars
 
 

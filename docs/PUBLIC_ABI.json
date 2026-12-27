@@ -237,6 +237,18 @@
           "has_default": true,
           "kind": "KEYWORD_ONLY",
           "name": "use_cpp_extension"
+        },
+        {
+          "default_canonical": "'fp32'",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "emb_state_mode"
+        },
+        {
+          "default_canonical": "32768",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "emb_rowv_min_vocab"
         }
       ]
     },
@@ -309,6 +321,18 @@
           "has_default": true,
           "kind": "POSITIONAL_OR_KEYWORD",
           "name": "cautious_max_scale"
+        },
+        {
+          "default_canonical": "'fp32'",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "emb_state_mode"
+        },
+        {
+          "default_canonical": "32768",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "emb_rowv_min_vocab"
         }
       ]
     },
