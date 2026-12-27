@@ -17,6 +17,14 @@
 #include "mlx/stream.h"
 #include "mlx/utils.h"
 
+namespace MTL {
+class Library;
+}
+
+namespace mlx::core::metal {
+class Device;
+}
+
 namespace zipsr_mlx {
 
 // Static compile-time configuration ONLY (D-6).
@@ -94,6 +102,9 @@ class MmapNoCopyGuard {
 };
 
 std::string resolve_ext_dir();
+MTL::Library* load_zipsr_metal_library(
+    mlx::core::metal::Device& d,
+    const std::string& ext_dir);
 
 class ZipSRInplaceStepPrimitive : public mlx::core::Primitive {
  public:

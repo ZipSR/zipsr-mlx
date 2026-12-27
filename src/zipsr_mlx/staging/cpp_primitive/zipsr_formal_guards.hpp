@@ -123,11 +123,21 @@ inline constexpr std::array<DonationPair, 1> kMuonWbDonationPairs = {{
 }};
 inline constexpr std::array<std::size_t, 4> kMuonWbReadonlySlots = {{1u, 2u, 3u, 4u}};
 
+inline constexpr std::array<DonationPair, 4> kEmbRowvDonationPairs = {{
+    {0u, 0u},
+    {2u, 1u},
+    {3u, 2u},
+    {4u, 3u},
+}};
+inline constexpr std::array<std::size_t, 4> kEmbRowvReadonlySlots = {{1u, 5u, 6u, 7u}};
+
 static_assert(threadgroup_bounds_ok(64u, kSimdWidth, 2u), "Kernel 2/3 64t x 2e bounds");
 static_assert(threadgroup_bounds_ok(32u, kSimdWidth, 1u), "Kernel 3v 32t x 4 bounds");
+static_assert(threadgroup_bounds_ok(64u, kSimdWidth, 2u), "Kernel 5 emb_rowv 64t x 2e bounds");
 static_assert(buffer_slot_count_ok(14u), "Kernel 3 14/31 slots");
 static_assert(buffer_slot_count_ok(13u), "Kernel 2 13/31 static slots");
 static_assert(buffer_slot_count_ok(12u), "Kernel 4 12/31 static slots");
+static_assert(buffer_slot_count_ok(12u), "Kernel 5 emb_rowv 12/31 slots");
 static_assert(
     donation_map_excludes_readonly(kAdamWDonationPairs, kAdamWReadonlySlots, 9u, 5u),
     "AdamW donation map must never donate read-only slots");
@@ -137,6 +147,9 @@ static_assert(
 static_assert(
     donation_map_excludes_readonly(kMuonWbDonationPairs, kMuonWbReadonlySlots, 5u, 1u),
     "Muon K4 donation map must never donate read-only slots");
+static_assert(
+    donation_map_excludes_readonly(kEmbRowvDonationPairs, kEmbRowvReadonlySlots, 8u, 4u),
+    "emb_rowv K5 donation map must never donate read-only slots");
 
 // [FIX-MLX-1] & [BG-MLX-1]: Apple-header-free Path B math-mode configurator.
 // Uses integer constants (0 = MTLMathModeSafe, 1 = MTLMathFloatingPointFunctionsPrecise)

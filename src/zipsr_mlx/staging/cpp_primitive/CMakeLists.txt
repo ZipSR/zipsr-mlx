@@ -41,6 +41,7 @@ nanobind_add_module(
   NB_STATIC
   NB_DOMAIN mlx
   zipsr_mlx_primitive.cpp
+  zipsr_emb_rowv_primitive.cpp
   bindings.cpp
 )
 

@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "zipsr_emb_rowv_primitive.hpp"
 #include "zipsr_mlx_primitive.hpp"
 
 namespace nb = nanobind;
@@ -155,6 +156,41 @@ NB_MODULE(zipsr_mlx_ext, m) {
     std::vector<std::pair<std::size_t, std::size_t>> pairs;
     pairs.reserve(zipsr_mlx::kMuonWbDonationMap.size());
     for (const auto& entry : zipsr_mlx::kMuonWbDonationMap) {
+      pairs.emplace_back(entry.input_slot, entry.output_slot);
+    }
+    return pairs;
+  });
+
+  m.def(
+      "zipsr_emb_rowv_dense_step",
+      [](const mlx::core::array& p_bf16,
+         const mlx::core::array& g_in,
+         const mlx::core::array& v_row,
+         const mlx::core::array& m_q_i8,
+         const mlx::core::array& m_scale_i8,
+         const mlx::core::array& dims_seed_flags,
+         const mlx::core::array& fparams,
+         const mlx::core::array& step_u,
+         bool bf16_grad) {
+        zipsr_mlx::ZipSREmbRowvConfig cfg;
+        cfg.bf16_grad = bf16_grad;
+        return zipsr_mlx::zipsr_emb_rowv_dense_step(
+            p_bf16, g_in, v_row, m_q_i8, m_scale_i8, dims_seed_flags, fparams, step_u, cfg);
+      },
+      nb::arg("p_bf16"),
+      nb::arg("g_in"),
+      nb::arg("v_row"),
+      nb::arg("m_q_i8"),
+      nb::arg("m_scale_i8"),
+      nb::arg("dims_seed_flags"),
+      nb::arg("fparams"),
+      nb::arg("step_u"),
+      nb::arg("bf16_grad") = false);
+
+  m.def("emb_rowv_donation_map", []() {
+    std::vector<std::pair<std::size_t, std::size_t>> pairs;
+    pairs.reserve(zipsr_mlx::kEmbRowvDonationMap.size());
+    for (const auto& entry : zipsr_mlx::kEmbRowvDonationMap) {
       pairs.emplace_back(entry.input_slot, entry.output_slot);
     }
     return pairs;

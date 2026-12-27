@@ -551,6 +551,12 @@ std::string resolve_ext_dir() {
   return "";
 }
 
+MTL::Library* load_zipsr_metal_library(
+    mlx::core::metal::Device& d,
+    const std::string& ext_dir) {
+  return load_metal_library_path_a_or_b(d, ext_dir);
+}
+
 void ZipSRInplaceStepPrimitive::eval_cpu(
     const std::vector<mlx::core::array>& inputs,
     std::vector<mlx::core::array>& outputs) {

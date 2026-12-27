@@ -1193,3 +1193,292 @@ kernel void zipsr_muon_bf16_sr_wb_packed_kernel<ushort>(
     device const uint*,
     uint
 );
+
+// Kernel 5: Mode A dense emb_rowv (row-FP32 v_row + block-128 symmetric INT8 m + BF16-SR).
+// 64t x 2e, V threadgroups, arbitrary D >= 1 tail masking, 12/31 buffer slots.
+// Enforces [BC-U3-MLX-COLD]: separate s_sum_g2[2] and s_nz_u[2] (zero float bitwise OR),
+// separate s_sc_nz_u[2] for prior m_scale scan, and non-donated cold-row copy guard.
+// @formal:metal_kernel kernel=emb_rowv tg_threads=64 shared_array=s_sum_g2 shared_slots=2 require_device_fence=true
+template <typename GradT, bool ForceCopyOnCold = false>
+kernel void zipsr_emb_rowv_dense_kernel(
+    device const ushort* p_in          [[buffer(0)]],
+    device const GradT* g_in           [[buffer(1)]],
+    device const float* v_row_in       [[buffer(2)]],
+    device const char* m_q_in          [[buffer(3)]],
+    device const float* m_sc_in        [[buffer(4)]],
+    device const uint* dims_seed_flags [[buffer(5)]],
+    device const float* fparams        [[buffer(6)]],
+    device const uint* step_u          [[buffer(7)]],
+    device ushort* p_out               [[buffer(8)]],
+    device float* v_row_out            [[buffer(9)]],
+    device char* m_q_out               [[buffer(10)]],
+    device float* m_sc_out             [[buffer(11)]],
+    uint r                             [[threadgroup_position_in_grid]],
+    uint tid                           [[thread_index_in_threadgroup]]
+) {
+    // dims_seed_flags: [V, D, n_blk, seed_lo, seed_hi, is_first, n_rounds, in_place_donated]
+    uint rows = dims_seed_flags[0];
+    if (r >= rows) {
+        return;
+    }
+    uint cols = dims_seed_flags[1];
+    uint n_blk = dims_seed_flags[2];
+    uint seed_lo = dims_seed_flags[3];
+    uint seed_hi = dims_seed_flags[4];
+    uint is_first = dims_seed_flags[5];
+    uint n_rounds = dims_seed_flags[6];
+    uint in_place_donated = ForceCopyOnCold ? 0u : dims_seed_flags[7];
+
+    // fparams: [lr, beta1, one_m_beta1, beta2, one_m_beta2,
+    //           inv_bc1, inv_sqrt_bc2, eps, lr_wd, inv_cols]
+    float lr = fparams[0];
+    float beta1 = fparams[1];
+    float one_m_beta1 = fparams[2];
+    float beta2 = fparams[3];
+    float one_m_beta2 = fparams[4];
+    float inv_bc1 = fparams[5];
+    float inv_sqrt_bc2 = fparams[6];
+    float eps = fparams[7];
+    float lr_wd = fparams[8];
+    float inv_cols = fparams[9];
+
+    uint step_lo = step_u[0];
+    uint step_hi = step_u[1];
+
+    uint sg_id = tid >> 5u;
+    uint lane = tid & 31u;
+    ulong row_base = ulong(r) * ulong(cols);
+    ulong s_row_base = ulong(r) * ulong(n_blk);
+
+    threadgroup float s_sum_g2[2];
+    threadgroup uint s_nz_u[2];
+    threadgroup uint s_sc_nz_u[2];
+    threadgroup float s_amax[2];
+
+    // Pass 1: row-level sum(g^2) + exact non-zero bitmask guard ([BC-U3-MLX-COLD]).
+    float sum_g2_local = 0.0f;
+    bool nz_g_lane = false;
+    for (uint b = 0u; b < n_blk; ++b) {
+        uint c0 = b * 128u + tid * 2u;
+        uint c1 = c0 + 1u;
+        bool valid0 = (c0 < cols);
+        bool valid1 = (c1 < cols);
+        uint gb0 = valid0 ? load_grad_f32_bits(g_in[row_base + ulong(c0)]) : 0u;
+        uint gb1 = valid1 ? load_grad_f32_bits(g_in[row_base + ulong(c1)]) : 0u;
+        float g0 = valid0 ? as_type<float>(gb0) : 0.0f;
+        float g1 = valid1 ? as_type<float>(gb1) : 0.0f;
+        sum_g2_local += (g0 * g0) + (g1 * g1);
+        nz_g_lane = nz_g_lane ||
+                    (valid0 && ((gb0 & 0x7FFFFFFFu) != 0u)) ||
+                    (valid1 && ((gb1 & 0x7FFFFFFFu) != 0u));
+    }
+    float sg_sum = simd_sum(sum_g2_local);
+    uint sg_nz = simd_any(nz_g_lane) ? 1u : 0u;
+    if (lane == 0u) {
+        s_sum_g2[sg_id] = sg_sum;  // @formal:emb_b1_write
+        s_nz_u[sg_id] = sg_nz;     // @formal:emb_b1_write
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);  // @formal:emb_barrier1
+    float sum_g2 = s_sum_g2[0] + s_sum_g2[1];          // @formal:emb_b1_read
+    bool row_nz_g = (s_nz_u[0] | s_nz_u[1]) != 0u;     // @formal:emb_b1_read
+
+    float v_prev = (is_first != 0u) ? 0.0f : v_row_in[r];
+    bool is_cold = (!row_nz_g) && (sum_g2 == 0.0f) && (lr_wd == 0.0f) &&
+                   (v_prev == 0.0f) && (eps > 0.0f);
+    if (is_cold && (is_first == 0u)) {
+        bool nz_sc = false;
+        for (uint sb = tid; sb < n_blk; sb += 64u) {
+            if (m_sc_in[s_row_base + ulong(sb)] != 0.0f) {
+                nz_sc = true;
+            }
+        }
+        uint sg_sc = simd_any(nz_sc) ? 1u : 0u;
+        if (lane == 0u) {
+            s_sc_nz_u[sg_id] = sg_sc;  // @formal:emb_cold_write
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);  // @formal:emb_cold_barrier
+        if ((s_sc_nz_u[0] | s_sc_nz_u[1]) != 0u) {  // @formal:emb_cold_read
+            is_cold = false;
+        }
+    }
+
+    if (is_cold) {
+        if (in_place_donated != 0u) {
+            if (tid == 0u) {
+                v_row_out[r] = 0.0f;
+            }
+            return;
+        }
+        for (uint b = 0u; b < n_blk; ++b) {
+            uint c0 = b * 128u + tid * 2u;
+            uint c1 = c0 + 1u;
+            if (c0 < cols) {
+                ulong idx0 = row_base + ulong(c0);
+                p_out[idx0] = p_in[idx0];
+                m_q_out[idx0] = m_q_in[idx0];
+            }
+            if (c1 < cols) {
+                ulong idx1 = row_base + ulong(c1);
+                p_out[idx1] = p_in[idx1];
+                m_q_out[idx1] = m_q_in[idx1];
+            }
+        }
+        for (uint sb = tid; sb < n_blk; sb += 64u) {
+            m_sc_out[s_row_base + ulong(sb)] = m_sc_in[s_row_base + ulong(sb)];
+        }
+        if (tid == 0u) {
+            v_row_out[r] = 0.0f;
+        }
+        return;
+    }
+
+    // Pass 2: active row update, 64-bit Philox-4x32-7 BF16-SR, block-128 symmetric INT8 m.
+    float v_new = beta2 * v_prev + one_m_beta2 * (sum_g2 * inv_cols);
+    if (tid == 0u) {
+        v_row_out[r] = v_new;
+    }
+    float v_pos = (v_new != v_new) ? NAN : max(v_new, 0.0f);
+    float inv_den = 1.0f / (sqrt(v_pos) * inv_sqrt_bc2 + eps);
+    ulong pairs_per_row = (ulong(cols) + 1ul) >> 1ul;
+
+    for (uint b = 0u; b < n_blk; ++b) {
+        uint c0 = b * 128u + tid * 2u;
+        uint c1 = c0 + 1u;
+        bool valid0 = (c0 < cols);
+        bool valid1 = (c1 < cols);
+        ulong idx0 = row_base + ulong(c0);
+        ulong idx1 = row_base + ulong(c1);
+        float g0 = valid0 ? load_grad_f32(g_in[idx0]) : 0.0f;
+        float g1 = valid1 ? load_grad_f32(g_in[idx1]) : 0.0f;
+        float w0 = valid0 ? bf16_u16_to_fp32(p_in[idx0]) : 0.0f;
+        float w1 = valid1 ? bf16_u16_to_fp32(p_in[idx1]) : 0.0f;
+        float s_prev = (is_first != 0u) ? 0.0f : m_sc_in[s_row_base + ulong(b)];
+        float m_prev0 = ((is_first == 0u) && valid0) ? (float(m_q_in[idx0]) * s_prev) : 0.0f;
+        float m_prev1 = ((is_first == 0u) && valid1) ? (float(m_q_in[idx1]) * s_prev) : 0.0f;
+
+        float m_new0 = beta1 * m_prev0 + one_m_beta1 * g0;
+        float m_new1 = beta1 * m_prev1 + one_m_beta1 * g1;
+        float upd0 = (m_new0 * inv_bc1) * inv_den;
+        float upd1 = (m_new1 * inv_bc1) * inv_den;
+        float w_dec0 = w0 - lr_wd * w0;
+        float w_dec1 = w1 - lr_wd * w1;
+        float w_ideal0 = (lr != 0.0f) ? (w_dec0 - lr * upd0) : w_dec0;
+        float w_ideal1 = (lr != 0.0f) ? (w_dec1 - lr * upd1) : w_dec1;
+
+        ulong pair_idx = ulong(r) * pairs_per_row + ulong(b) * 64ul + ulong(tid);
+        uint ctr_lo = uint(pair_idx & 0xFFFFFFFFul);
+        uint ctr_hi = uint(pair_idx >> 32ul);
+        uint4 rnd = philox4x32_7(seed_lo, seed_hi, ctr_lo, ctr_hi, step_lo, step_hi, n_rounds);
+        if (valid0) {
+            p_out[idx0] = fp32_to_bf16_sr_u16(w_ideal0, rnd.x & 0xFFFFu);
+        }
+        if (valid1) {
+            p_out[idx1] = fp32_to_bf16_sr_u16(w_ideal1, (rnd.x >> 16u) & 0xFFFFu);
+        }
+
+        float lm0 = valid0 ? fabs(m_new0) : 0.0f;
+        float lm1 = valid1 ? fabs(m_new1) : 0.0f;
+        float lm = ((lm0 != lm0) || (lm1 != lm1)) ? NAN : max(lm0, lm1);
+        float sg_amax = simd_any(lm != lm) ? NAN : simd_max(lm);
+        if (lane == 0u) {
+            s_amax[sg_id] = sg_amax;  // @formal:emb_b2_write
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);  // @formal:emb_barrier2
+        float amax = ((s_amax[0] != s_amax[0]) || (s_amax[1] != s_amax[1]))
+                         ? NAN
+                         : max(s_amax[0], s_amax[1]);  // @formal:emb_b2_read
+        bool is_zero = (amax == 0.0f);
+        float s_new = is_zero ? 0.0f : ((amax != amax) ? NAN : max(amax * (1.0f / 127.0f), 1e-35f));
+        float s_div = is_zero ? 1.0f : s_new;
+        if (valid0) {
+            float sc0 = clamp(m_new0 / s_div, -127.0f, 127.0f);
+            bool nan0 = (sc0 != sc0);
+            float qf0 = (sc0 >= 0.0f) ? floor(sc0 + 0.5f) : ceil(sc0 - 0.5f);
+            m_q_out[idx0] = (is_zero || nan0) ? char(0) : char(int(qf0));
+        }
+        if (valid1) {
+            float sc1 = clamp(m_new1 / s_div, -127.0f, 127.0f);
+            bool nan1 = (sc1 != sc1);
+            float qf1 = (sc1 >= 0.0f) ? floor(sc1 + 0.5f) : ceil(sc1 - 0.5f);
+            m_q_out[idx1] = (is_zero || nan1) ? char(0) : char(int(qf1));
+        }
+        if (tid == 0u) {
+            m_sc_out[s_row_base + ulong(b)] = s_new;
+        }
+        if (b + 1u < n_blk) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+template [[host_name("zipsr_emb_rowv_dense_f32g")]]
+kernel void zipsr_emb_rowv_dense_kernel<float, false>(
+    device const ushort*,
+    device const float*,
+    device const float*,
+    device const char*,
+    device const float*,
+    device const uint*,
+    device const float*,
+    device const uint*,
+    device ushort*,
+    device float*,
+    device char*,
+    device float*,
+    uint,
+    uint
+);
+
+template [[host_name("zipsr_emb_rowv_dense_bf16g")]]
+kernel void zipsr_emb_rowv_dense_kernel<ushort, false>(
+    device const ushort*,
+    device const ushort*,
+    device const float*,
+    device const char*,
+    device const float*,
+    device const uint*,
+    device const float*,
+    device const uint*,
+    device ushort*,
+    device float*,
+    device char*,
+    device float*,
+    uint,
+    uint
+);
+
+template [[host_name("zipsr_emb_rowv_dense_f32g_copy")]]
+kernel void zipsr_emb_rowv_dense_kernel<float, true>(
+    device const ushort*,
+    device const float*,
+    device const float*,
+    device const char*,
+    device const float*,
+    device const uint*,
+    device const float*,
+    device const uint*,
+    device ushort*,
+    device float*,
+    device char*,
+    device float*,
+    uint,
+    uint
+);
+
+template [[host_name("zipsr_emb_rowv_dense_bf16g_copy")]]
+kernel void zipsr_emb_rowv_dense_kernel<ushort, true>(
+    device const ushort*,
+    device const ushort*,
+    device const float*,
+    device const char*,
+    device const float*,
+    device const uint*,
+    device const float*,
+    device const uint*,
+    device ushort*,
+    device float*,
+    device char*,
+    device float*,
+    uint,
+    uint
+);
