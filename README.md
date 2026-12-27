@@ -14,7 +14,7 @@
 >
 > - **Where `zipsr-mlx` wins**: Compressing persistent 2D/3D/4D trunk weight + optimizer state from **`12–16 B/p`** (FP32 AdamW) to **`3.0625 B/p`** (`ZipSRAdamW`) or **`~3.01 B/p`** (`ZipSRMuon`) with unbiased BF16 stochastic rounding — **preventing macOS unified-memory OOM and SSD swap cliffs** (e.g. `16 GB` M4 full-parameter `Qwen2.5-1.5B`, where `v0.1.3` peaks at **`10.262 GiB`** / **`1055–1094 ms/step`** vs stock `bf16_rtn` `11.921 GiB` / `1404.4 ms/step` and FP32 OOM, and runs `seq_len=512` with `grad_checkpoint` at `10.401 GiB`; or `64–512 GB` Max/Ultra `7B–70B` full-parameter runs) and avoiding BF16-RTN low-LR annealing dead zones.
 > - **Where stock `mx.compile` AdamW can still be faster**: When stock BF16/FP32 `mlx.optimizers.AdamW` already fits **comfortably inside physical RAM without paging** (e.g. `0.5B` on `16 GB`, or short-sequence `1.5B` on **`24 GB+` Macs** where macOS sets Metal `recommendedMaxWorkingSetSize` to `16.0 GiB`). Because `mx.fast.metal_kernel` cannot donate buffers in-place (`ml-explore/mlx#2547`) and `v0.1.x` runs chunked `mx.eval()` outside full-step `mx.compile`, stock single-graph compiled BF16 AdamW can achieve lower in-RAM step latency on well-provisioned Macs until our `v0.2.0` C++ `Primitive` lands.
-> - **Recommended `v0.1.3` setup on `16–24 GB` Macs**: Set **`mx.set_cache_limit(512 * 1024 * 1024)`**, pass **`consume_grads=True`** to `opt.step_model(model, grads, consume_grads=True); del grads`, use **`mlx>=0.30.1`** on Python `>=3.10` to unlock full in-place compiled FP32-island buffer donation (upstream `mlx <= 0.30.0` had an inverted `is_constant(i)` guard in `compiled.cpp`), enable `grad_checkpoint(model.layers[0])` for longer sequences, and **do not** lower `mx.set_wired_limit` below live peak memory.
+> - **Recommended `v0.1.4` setup on `16–24 GB` Macs**: Set **`mx.set_cache_limit(512 * 1024 * 1024)`**, pass **`consume_grads=True`** to `opt.step_model(model, grads, consume_grads=True); del grads`, use **`mlx>=0.30.1`** on Python `>=3.10` to unlock full in-place compiled FP32-island buffer donation (upstream `mlx <= 0.30.0` had an inverted `is_constant(i)` guard in `compiled.cpp`), pass explicit **`polar_express_variant="smooth_knee_8bit_1p02"`** when running `INT8-UE8M0` `ZipSRMuon` (aligned with `zipsr-adamw v0.2.9`), enable `grad_checkpoint(model.layers[0])` for longer sequences, and **do not** lower `mx.set_wired_limit` below live peak memory.
 
 # ZipSR-MLX
 
@@ -28,7 +28,7 @@ Apple Silicon Macs pair large unified memory (16–512 GB) with 120–800 GB/s s
   <img alt="ZipSR-MLX Apple M4 16 GB Scaling Overview" src="https://raw.githubusercontent.com/a2o-labs/zipsr-mlx/main/assets/hero-mechanism.svg" width="840">
 </p>
 
-*Codebase footprint (`v0.1.3`): `2,972` physical Python LOC (`2,497` non-blank/non-comment) in core `src/zipsr_mlx/{__init__.py,core,kernels,optim}`, `3,267` shipped Python LOC (`+295` in `cli/`), `3,340` total `src/zipsr_mlx/**/*.py` LOC (`+73` in wheel-excluded `staging/`), plus `608` LOC in `src/zipsr_mlx/kernels/zipsr_metal.metal`.*
+*Codebase footprint (`v0.1.4`): `2,999` physical Python LOC (`2,521` non-blank/non-comment) in core `src/zipsr_mlx/{__init__.py,core,kernels,optim}`, `3,294` shipped Python LOC (`+295` in `cli/`), `3,367` total `src/zipsr_mlx/**/*.py` LOC (`+73` in wheel-excluded `staging/`), plus `608` LOC in `src/zipsr_mlx/kernels/zipsr_metal.metal`.*
 
 ## Installation
 
@@ -43,8 +43,8 @@ pip install "zipsr-mlx[lm]"
 Secondary install options (GitHub Release wheel or local source checkout):
 
 ```bash
-# From the GitHub Release v0.1.3 wheel:
-pip install https://github.com/a2o-labs/zipsr-mlx/releases/download/v0.1.3/zipsr_mlx-0.1.3-py3-none-any.whl
+# From the GitHub Release v0.1.4 wheel:
+pip install https://github.com/a2o-labs/zipsr-mlx/releases/download/v0.1.4/zipsr_mlx-0.1.4-py3-none-any.whl
 
 # Or from a local source checkout:
 git clone https://github.com/a2o-labs/zipsr-mlx.git
@@ -86,9 +86,11 @@ print(opt.learning_rate, opt.memory_summary())
 #  "fp32_island_tensors": 142, "fp32_island_params": 233518592}
 ```
 
-### `v0.1.3` API Boundaries, Memory Tuning & `v0.2` Roadmap
+### `v0.1.4` API Boundaries, Memory Tuning & `v0.2` Roadmap
 
-- **`v0.1.3` memory & throughput fixes (all `0-ULP` bit-exact)**:
+- **`v0.1.4` cross-backend `Smooth-Knee` `Polar Express` sync (zero Metal kernel / `PUBLIC_ABI` diff)**:
+  - **Bit-exact alignment with `zipsr-adamw v0.2.9`**: `POLAR_EXPRESS_COEFFS` in `src/zipsr_mlx/optim/muon.py` adds optional prebaked `1.02` `"smooth_knee_8bit_1p02"` and `"smooth_knee_6bit_1p02"` enums (`30/30` IEEE-754 `float64` bit-identical to `zipsr-adamw v0.2.9`; zero extra state bytes, preserving shape-derived `3 + 1/128 + sizeof(v_dtype)/cols` 2D density and non-inferiority framing). `ZipSRMuonConfig` and `ZipSRMuon` keep default `"nanochat_prebaked_1p02"` for `100%` backward compatibility; for `INT8-UE8M0` `ZipSRMuon`, explicitly passing `polar_express_variant="smooth_knee_8bit_1p02"` is recommended (never double-divided by `1.01`/`1.02`; `float16` and `"smooth_knee_4bit_1p02"` hard-rejected with `ValueError`). Upgrading to **`mlx >= 0.30.1`** (Python `>= 3.10`) unlocks `T1-0` compiled FP32-island buffer donation.
+- **`v0.1.3` memory & throughput fixes (preserved verbatim in `v0.1.4`, all `0-ULP` bit-exact)**:
   - **FP32 island donation order (`T1-0`) + giant-island fusion**: `_core` now returns `(w_new, m_new, v_new, w_new.astype(out_dtype))` so FP32 outputs align with FP32 inputs for `compiled_allocate_outputs` in-place donation on **`mlx>=0.30.1`** (saving up to `-2.61 GiB` Step 2+ / `-3.04 GiB` with `consume_grads=True` on `Qwen2.5-1.5B` `embed_tokens`; upstream `mlx<=0.30.0` had an inverted `is_constant(i)` guard in `compiled.cpp:131,156`). Giant FP32 islands (`>= 1M` elements) also compile with `shapeless=False`, fusing `g.astype(mx.float32)` into a single `Compiled` kernel for an immediate **`-0.869 GiB`** reduction even on `mlx 0.29.3`.
   - **In-place caller gradient release (`T1-3`) & 3-metric CLI telemetry**: `step_model(..., consume_grads=True)` recursively clears consumed gradient leaves from nested `dict`/`list` `grads` trees before entering large FP32 islands (**`-2.441 GiB`** on `Qwen2.5-1.5B`, total **`-3.310 GiB`** peak drop `13.572 -> 10.262 GiB` on `mlx 0.29.3`!). `zipsr-mlx-bench` adds `--cache-limit-mb` and reports `active_gib`, `peak_gib`, and `cache_gib`.
   - **Chunked `K`-leaf `mx.eval()` + per-chunk `model.update` (`T1-1`) & hoisted `step_u` (`T1-2`)**: `ZipSRAdamW(..., eval_chunk_size=8)` updates trunk layers in `K`-leaf chunks with immediate per-chunk `model.update` (preventing `+2.44 GiB` weight doubling), coalesces all small FP32 islands (`< 1M` elements, e.g. `141` norms/biases) into `1` chunk, keeps giant FP32 islands (`>= 1M`) at `K=1`, and splits static `dims_seed_flags` (`6` `uint32`s cached per parameter) from `2` step-shared `step_u` buffers (`196 -> 2` micro-allocations/step, `9` inputs unchanged).
@@ -171,9 +173,9 @@ All four arms start from **`0.000 GiB` baseline active memory** (temporary token
 - **Important `mlx 0.29.3` vs `mlx >= 0.30.1` & `24 GB` M4 honesty note**: On `mlx v0.29.3..v0.30.0`, an upstream bug in `mlx/backend/common/compiled.cpp` (`is_donatable() && is_constant(i)` missing `!`, fixed in **`mlx v0.30.1`**) disables compiled buffer donation globally (verified via `mx.compile(sin(cos(a)))`); upgrading to **`mlx >= 0.30.1`** on Python `>= 3.10` activates `T1-0` FP32-island in-place donation for an **additional `-2.61` to `-3.04 GiB`** reduction (`~7.2–7.8 GiB` expected peak on `1.5B`). Conversely, on **`24 GB+` Macs** where `stock_adamw_bf16_rtn` (`11.921 GiB`) fits well below macOS's `16.0 GiB` Metal working-set limit without paging, stock single-graph `mx.compile` BF16 AdamW can still outpace `v0.1.x`'s chunked `mx.eval` loop in raw in-RAM step time until `v0.2.0` C++ `Primitive`.
 - **Target hardware sweet spot**: A `16 GB` Mac mini M4 is our strictest stress and bit-exactness floor; `zipsr-mlx` targets **`16–24 GB`** capacity-bound fine-tuning and **`64–512 GB` M3/M4 Max & Ultra** workstations running `7B–70B` full-parameter continual pretraining / RLVR, where the FP32 embedding island shrinks below `<5%`.
 
-## Live Metal 3.1 Bit-Exactness (`47/47` CPU, `12/12` Metal, `0-bit` SHA-256)
+## Live Metal 3.1 Bit-Exactness (`50/50` CPU, `14/14` Metal, `0-bit` SHA-256)
 
-All golden vectors in [`tests/fixtures/golden_vectors.json`](tests/fixtures/golden_vectors.json), `muon_int8_e8m0_golden.json` (`5/5`), and `muon_bf16_sr_cwd_golden.json` (`20/20`) are verified `0`-bit identical between the NumPy CPU oracle and live Apple M4 Metal 3.1 execution (`47/47` CPU on Python 3.12 and `12/12` Metal tests pass on `v0.1.3`, macOS 15.3.2, Python 3.9.6, MLX 0.29.3 — including `T1` `eval_chunk_size=1/8` & `consume_grads=False/True` `0-ULP` parity, hoisted `dims_seed_flags`/`step_u` `0-bit` parity, `ZipSRMuon` `Kernel 4` strict `SG-1` CWD, `0` FP32 ULP across all 4 `v5_bf16g`/`v5_f32g` step-2 combinations, bounded `cautious_max_scale` `{None, 4.0, 8.0}`, single-`NaN` / all-`NaN` / `-0.0f` / cold-block checks, and 3D `(384, 256, 256)` MoE `SwitchLinear` + `(384, 512)` `.gate.` router checks):
+All golden vectors in [`tests/fixtures/golden_vectors.json`](tests/fixtures/golden_vectors.json), `muon_int8_e8m0_golden.json` (`5/5`), and `muon_bf16_sr_cwd_golden.json` (`20/20`) are verified `0`-bit identical between the NumPy CPU oracle and live Apple M4 Metal 3.1 execution (`50/50` CPU on Python 3.12 and `14/14` Metal tests pass on `v0.1.4`, macOS 15.3.2, Python 3.9.6, MLX 0.29.3 — including `30/30` IEEE-754 `float64` `smooth_knee_8bit_1p02`/`smooth_knee_6bit_1p02` parity and live M4 `ZipSRMuon` `smooth_knee_8bit_1p02` smoke, `T1` `eval_chunk_size=1/8` & `consume_grads=False/True` `0-ULP` parity, hoisted `dims_seed_flags`/`step_u` `0-bit` parity, `ZipSRMuon` `Kernel 4` strict `SG-1` CWD, `0` FP32 ULP across all 4 `v5_bf16g`/`v5_f32g` step-2 combinations, bounded `cautious_max_scale` `{None, 4.0, 8.0}`, single-`NaN` / all-`NaN` / `-0.0f` / cold-block checks, and 3D `(384, 256, 256)` MoE `SwitchLinear` + `(384, 512)` `.gate.` router checks):
 
 | Kernel / Vector | SHA-256 (`4x16` hex) | Apple M4 Status |
 | :--- | :--- | :--- |

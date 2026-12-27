@@ -2,6 +2,17 @@
 
 All notable changes to `zipsr-mlx` are documented in this file.
 
+## [0.1.4] - 2026-12-27
+
+### Added & Synchronized
+- **Optional `smooth_knee_8bit_1p02` & `smooth_knee_6bit_1p02` `Polar Express` enums (`src/zipsr_mlx/optim/muon.py`)**: Added full `30/30` IEEE-754 `float64` prebaked `1.02` smooth-knee coefficient tables (`struct.pack("<d")` bit-exact with `zipsr-adamw v0.2.9` for cross-backend API parity).
+- **Backward compatibility & recommended `ZipSRMuon` setup (`optim/muon.py`, `README.md`, `llms.txt`)**: Preserved `polar_express_variant="nanochat_prebaked_1p02"` as the default across `ZipSRMuonConfig`, `ZipSRMuon`, and `polar_express_ortho` for `100%` backward compatibility; documented explicit `polar_express_variant="smooth_knee_8bit_1p02"` as recommended for `INT8-UE8M0` `ZipSRMuon` (zero extra state bytes; preserves shape-derived `3 + 1/128 + sizeof(v_dtype)/cols` 2D state density and non-inferiority framing without claiming statistical superiority over FP32 Muon).
+- **Hard runtime guards**: Prebaked `*_1p02` coefficients are never divided a second time by `1.01`/`1.02`; `float16` inputs and `work_dtype="float16"` remain hard-rejected with `ValueError`; `"smooth_knee_4bit_1p02"` remains intentionally held and rejected with `ValueError`.
+- **Zero Metal kernel / ABI diff & `mlx >= 0.30.1` note**: Zero changes to `src/zipsr_mlx/kernels/zipsr_metal.metal`, `src/zipsr_mlx/kernels/metal_dispatch.py`, or `docs/PUBLIC_ABI.json`; highlighted upgrading to `mlx >= 0.30.1` (Python `>= 3.10`) to unlock `T1-0` compiled FP32-island in-place buffer donation.
+
+### Verified on Linux CPU & Apple Mac mini M4 (`16.0 GiB`, macOS `15.3.2`, Python `3.9.6`, MLX `0.29.3`, `wired_limit` unmodified)
+- **Full gates & dual-platform tests**: `a2o_checkpatch.py --strict total=0 (clean)`, `ruff` / `mypy` clean (`16` source files, `0` issues), `30/30` IEEE-754 `float64` cross-repo bit-exactness, **`50/50` CPU tests** (Python `3.12`), and **`14/14` live Apple M4 Metal tests** (`0` failed, `0` skipped; including square/wide/tall BF16 `smooth_knee_8bit_1p02`/`6bit` checks and `ZipSRMuon(polar_express_variant="smooth_knee_8bit_1p02")` multi-step smoke).
+
 ## [0.1.3] - 2026-12-27
 
 ### Added & Optimized
