@@ -20,6 +20,7 @@ import json
 import mmap
 import os
 import struct
+import sys
 from pathlib import Path
 from typing import Any, Callable
 
@@ -30,6 +31,7 @@ PAGE_ALIGN_BYTES = 16384
 _PAD_PREFIX = "__zipsr_"
 
 _NP_TO_ST_DTYPE: dict[str, str] = {
+    "bool": "BOOL",
     "uint8": "U8",
     "int8": "I8",
     "uint16": "U16",
@@ -43,7 +45,19 @@ _NP_TO_ST_DTYPE: dict[str, str] = {
     "float64": "F64",
 }
 _ST_TO_NP_DTYPE: dict[str, np.dtype[Any]] = {
-    st: np.dtype(f"<{np.dtype(name).str[1:]}") for name, st in _NP_TO_ST_DTYPE.items()
+    "BOOL": np.dtype("bool"),
+    "U8": np.dtype("uint8"),
+    "I8": np.dtype("int8"),
+    "U16": np.dtype("<u2"),
+    "I16": np.dtype("<i2"),
+    "BF16": np.dtype("<u2"),
+    "U32": np.dtype("<u4"),
+    "I32": np.dtype("<i4"),
+    "U64": np.dtype("<u8"),
+    "I64": np.dtype("<i8"),
+    "F16": np.dtype("<f2"),
+    "F32": np.dtype("<f4"),
+    "F64": np.dtype("<f8"),
 }
 
 
@@ -70,22 +84,61 @@ def validate_mmap_shard_alignment(
         )
 
 
-def _canonical_array(arr: Any) -> tuple[str, tuple[int, ...], bytes]:
+def _is_bf16_object(arr: Any) -> bool:
+    dt = getattr(arr, "dtype", None)
+    return dt is not None and str(dt).lower().endswith("bfloat16")
+
+
+def _extract_bf16_u16(arr: Any) -> np.ndarray:
+    if isinstance(arr, np.ndarray):
+        if arr.dtype.itemsize != 2:
+            raise ValueError(f"BF16 tensor requires 2-byte elements, got {arr.dtype!r}")
+        return np.ascontiguousarray(arr).view(np.dtype("<u2"))
+    view_fn = getattr(arr, "view", None)
+    mx_mod = sys.modules.get("mlx.core")
+    if mx_mod is not None and callable(view_fn):
+        return np.ascontiguousarray(np.asarray(view_fn(mx_mod.uint16))).astype("<u2", copy=False)
+    np_arr = np.ascontiguousarray(np.asarray(arr))
+    if np_arr.dtype.itemsize != 2:
+        raise ValueError(f"BF16 tensor requires 2-byte elements, got {np_arr.dtype!r}")
+    return np_arr.view(np.dtype("<u2"))
+
+
+def _canonical_array(
+    arr: Any, dtype_override: str | None = None
+) -> tuple[str, tuple[int, ...], bytes]:
+    if dtype_override == "BF16" or _is_bf16_object(arr):
+        u16 = _extract_bf16_u16(arr)
+        return "BF16", tuple(int(d) for d in u16.shape), u16.tobytes()
     np_arr = np.ascontiguousarray(np.asarray(arr))
     dt_name = np_arr.dtype.name
     if dt_name not in _NP_TO_ST_DTYPE:
         raise ValueError(f"Unsupported safetensors dtype: {dt_name!r}")
-    le_arr = np_arr.astype(f"<{np_arr.dtype.str[1:]}", copy=False)
-    return _NP_TO_ST_DTYPE[dt_name], tuple(int(d) for d in le_arr.shape), le_arr.tobytes()
+    st_dt = _NP_TO_ST_DTYPE[dt_name]
+    if dtype_override is not None and dtype_override != st_dt:
+        raise ValueError(
+            f"Tensor dtype override {dtype_override!r} mismatches array dtype {st_dt!r}"
+        )
+    le_arr = (
+        np_arr
+        if st_dt in ("BOOL", "U8", "I8")
+        else np_arr.astype(f"<{np_arr.dtype.str[1:]}", copy=False)
+    )
+    return st_dt, tuple(int(d) for d in le_arr.shape), le_arr.tobytes()
 
 
-def compute_weights_sha256(tensors: dict[str, Any]) -> str:
+def compute_weights_sha256(
+    tensors: dict[str, Any],
+    *,
+    tensor_dtypes: dict[str, str] | None = None,
+) -> str:
     """Compute layout-invariant SHA-256 over canonical sorted non-pad tensors only."""
     h = hashlib.sha256()
+    dt_map = tensor_dtypes or {}
     for name in sorted(tensors.keys()):
         if name.startswith(_PAD_PREFIX) or name == "__metadata__":
             continue
-        st_dt, shape, raw = _canonical_array(tensors[name])
+        st_dt, shape, raw = _canonical_array(tensors[name], dtype_override=dt_map.get(name))
         header = f"{name}|{st_dt}|{','.join(str(d) for d in shape)}|{len(raw)}\n"
         h.update(header.encode("utf-8"))
         h.update(raw)
@@ -112,10 +165,11 @@ def _append_tensor_entry(
     arr: Any,
     cursor: int,
     align_bytes: int,
+    dtype_override: str | None = None,
 ) -> int:
     if name.startswith(_PAD_PREFIX) or name == "__metadata__":
         raise ValueError(f"Reserved tensor key not allowed in user payload: {name!r}")
-    st_dt, shape, raw = _canonical_array(arr)
+    st_dt, shape, raw = _canonical_array(arr, dtype_override=dtype_override)
     gap = _pad_len(cursor, align_bytes)
     if gap > 0:
         pname = f"__zipsr_pad_{len(chunks)}"
@@ -136,12 +190,16 @@ def _plan_layout(
     meta: dict[str, str],
     align_bytes: int,
     shard_pad_bytes: int,
+    tensor_dtypes: dict[str, str] | None = None,
 ) -> tuple[bytes, list[tuple[str, bytes]]]:
     entries: dict[str, Any] = {"__metadata__": dict(meta)}
     chunks: list[tuple[str, bytes]] = []
+    dt_map = tensor_dtypes or {}
     cursor = 0
     for name in sorted(tensors.keys()):
-        cursor = _append_tensor_entry(entries, chunks, name, tensors[name], cursor, align_bytes)
+        cursor = _append_tensor_entry(
+            entries, chunks, name, tensors[name], cursor, align_bytes, dt_map.get(name)
+        )
     if shard_pad_bytes <= 0:
         return _encode_padded_header(entries, align_bytes), chunks
     header_bytes, tail_bytes = _solve_shard_tail(entries, cursor, align_bytes, shard_pad_bytes)
@@ -198,18 +256,21 @@ def save_aligned_safetensors(
     metadata: dict[str, str] | None = None,
     align_bytes: int = TENSOR_ALIGN_BYTES,
     shard_pad_bytes: int = PAGE_ALIGN_BYTES,
+    tensor_dtypes: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Write safetensors with 256 B tensor offsets, 16384 B shard tail, and layout-invariant SHA-256."""
     if align_bytes < 0 or shard_pad_bytes < 0:
         raise ValueError("align_bytes and shard_pad_bytes must be >= 0")
-    weights_sha = compute_weights_sha256(tensors)
+    weights_sha = compute_weights_sha256(tensors, tensor_dtypes=tensor_dtypes)
     meta = {
         **{str(k): str(v) for k, v in (metadata or {}).items()},
         "weights_sha256": weights_sha,
         "zipsr_align_bytes": str(align_bytes),
         "zipsr_shard_pad_bytes": str(shard_pad_bytes),
     }
-    header_bytes, chunks = _plan_layout(tensors, meta, align_bytes, shard_pad_bytes)
+    header_bytes, chunks = _plan_layout(
+        tensors, meta, align_bytes, shard_pad_bytes, tensor_dtypes=tensor_dtypes
+    )
     out_path = Path(path)
     total_bytes = _write_safetensors_file(out_path, header_bytes, chunks)
     if shard_pad_bytes > 0:
@@ -233,12 +294,14 @@ class AlignedMmapCheckpoint:
         metadata: dict[str, str],
         tensor_offsets: dict[str, int],
         gpu_completion_fence: Callable[[], None] | None = None,
+        tensor_dtypes: dict[str, str] | None = None,
     ) -> None:
         self._mm: mmap.mmap | None = mm
         self._fd: int | None = fd
         self.tensors = tensors
         self.metadata = metadata
         self.tensor_offsets = tensor_offsets
+        self.tensor_dtypes = dict(tensor_dtypes or {})
         self._gpu_completion_fence = gpu_completion_fence
         self.closed = False
 
@@ -291,15 +354,17 @@ def _slice_one_tensor(
 
 def _slice_mmap_tensors(
     mm: mmap.mmap, data_start: int, file_size: int, header: dict[str, Any]
-) -> tuple[dict[str, np.ndarray], dict[str, int]]:
+) -> tuple[dict[str, np.ndarray], dict[str, int], dict[str, str]]:
     tensors: dict[str, np.ndarray] = {}
     offsets: dict[str, int] = {}
+    dtypes: dict[str, str] = {}
     data_len = file_size - data_start
     for key, spec in header.items():
         if key == "__metadata__" or key.startswith(_PAD_PREFIX):
             continue
         tensors[key], offsets[key] = _slice_one_tensor(mm, data_start, data_len, key, spec)
-    return tensors, offsets
+        dtypes[key] = str(spec["dtype"])
+    return tensors, offsets, dtypes
 
 
 def load_aligned_safetensors_mmap(
@@ -310,24 +375,21 @@ def load_aligned_safetensors_mmap(
     gpu_completion_fence: Callable[[], None] | None = None,
 ) -> AlignedMmapCheckpoint:
     """Validate 16384 B shard size BEFORE whole-file mmap(offset=0) and strip __zipsr_*pad* keys."""
-    shard_path = Path(path)
-    file_size = shard_path.stat().st_size
+    file_size = Path(path).stat().st_size
     validate_mmap_shard_alignment(file_size, page_align=page_align, mmap_offset=0)
 
-    fd = os.open(str(shard_path), os.O_RDONLY)
+    fd = os.open(str(path), os.O_RDONLY)
     mm: mmap.mmap | None = None
     tensors: dict[str, np.ndarray] = {}
     try:
         mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ, offset=0)
         data_start, header = _parse_safetensors_header(mm, file_size)
         meta = dict(header.get("__metadata__", {}))
-        tensors, offsets = _slice_mmap_tensors(mm, data_start, file_size, header)
+        tensors, offsets, dtypes = _slice_mmap_tensors(mm, data_start, file_size, header)
         if verify_sha256 and "weights_sha256" in meta:
-            got_sha = compute_weights_sha256(tensors)
-            if got_sha != meta["weights_sha256"]:
-                raise ValueError(
-                    f"Checkpoint weights_sha256 mismatch: expected {meta['weights_sha256']}, got {got_sha}"
-                )
+            expected_sha = meta["weights_sha256"]
+            if compute_weights_sha256(tensors, tensor_dtypes=dtypes) != expected_sha:
+                raise ValueError(f"Checkpoint weights_sha256 mismatch: expected {expected_sha}")
         return AlignedMmapCheckpoint(
             mm=mm,
             fd=fd,
@@ -335,6 +397,7 @@ def load_aligned_safetensors_mmap(
             metadata=meta,
             tensor_offsets=offsets,
             gpu_completion_fence=gpu_completion_fence,
+            tensor_dtypes=dtypes,
         )
     except Exception:
         tensors.clear()

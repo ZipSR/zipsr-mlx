@@ -128,10 +128,24 @@ def _is_leaf_array(obj: Any) -> bool:
     return not isinstance(obj, (dict, list, tuple))
 
 
+def _has_restored_state(st: dict[str, Any]) -> bool:
+    return ("w32" in st) or ("mq" in st)
+
+
+def _skeleton_seq_item(val: Any, existing: Any) -> Any:
+    if val is None:
+        return existing
+    if _is_leaf_array(val):
+        return existing if isinstance(existing, dict) else {}
+    return _ensure_state_skeleton(val, existing)
+
+
 def _ensure_state_skeleton(params: Any, state: Any) -> Any:
     if isinstance(params, dict):
         target = state if isinstance(state, dict) else {}
         for k, v in params.items():
+            if v is None:
+                continue
             if _is_leaf_array(v):
                 target.setdefault(k, {})
             else:
@@ -139,9 +153,8 @@ def _ensure_state_skeleton(params: Any, state: Any) -> Any:
         return target
     if isinstance(params, (list, tuple)):
         cur = list(state) if isinstance(state, (list, tuple)) else []
-        out: list[Any] = [
-            {} if _is_leaf_array(v) else _ensure_state_skeleton(v, cur[i] if i < len(cur) else None)
-            for i, v in enumerate(params)
+        out = [
+            _skeleton_seq_item(v, cur[i] if i < len(cur) else None) for i, v in enumerate(params)
         ]
         return type(params)(out)
     return state if isinstance(state, dict) else {}
@@ -215,10 +228,11 @@ def _build_fparams_pair(
 def _build_graph_step_ctx(
     step_u64: Any, lr_arr: Any, cfg: ZipSRConfig, mx: Any
 ) -> _GraphStepContext:
+    safe_step = mx.maximum(step_u64, mx.array(1, dtype=mx.uint64))
     lr_f32 = (
         lr_arr.astype(mx.float32) if hasattr(lr_arr, "astype") else mx.array(lr_arr, mx.float32)
     )
-    inv_bc1, inv_sqrt_bc2 = _compute_bias_correction(step_u64.astype(mx.float32), cfg, mx)
+    inv_bc1, inv_sqrt_bc2 = _compute_bias_correction(safe_step.astype(mx.float32), cfg, mx)
     fp_dec, fp_nd, lr_wd = _build_fparams_pair(lr_f32, inv_bc1, inv_sqrt_bc2, cfg, mx)
     fp32_base = (
         mx.array(cfg.beta1, dtype=mx.float32),
@@ -233,7 +247,7 @@ def _build_graph_step_ctx(
     return _GraphStepContext(
         fparams_decay=fp_dec,
         fparams_nodecay=fp_nd,
-        step_u=_build_step_u_graph(step_u64, mx),
+        step_u=_build_step_u_graph(safe_step, mx),
         fp32_decay=(*fp32_base, lr_wd),
         fp32_nodecay=(*fp32_base, mx.array(0.0, dtype=mx.float32)),
         mx=mx,
@@ -314,9 +328,9 @@ class ZipSRAdamWMLX(_OptimizerBase):
             "seed": _stable_param_seed(self.config.seed, path),
         }
 
-    def _init_leaf_state(self, path: str, parameter: Any, state: dict[str, Any], mx: Any) -> None:
-        meta = self._classify_leaf(path, parameter, mx)
-        self._leaf_meta[path] = meta
+    def _allocate_leaf_state(
+        self, meta: dict[str, Any], parameter: Any, state: dict[str, Any], mx: Any
+    ) -> None:
         if meta["is_island"]:
             w32 = parameter.astype(mx.float32)
             state["w32"] = w32
@@ -329,18 +343,50 @@ class ZipSRAdamWMLX(_OptimizerBase):
         state["ms"] = mx.zeros((nb,), dtype=mx.float32)
         state["vq"] = mx.zeros((numel // 2,), dtype=mx.uint8)
         state["vs"] = mx.zeros((nb,), dtype=mx.float32)
+
+    def _build_restored_meta(
+        self, path: str, parameter: Any, state: dict[str, Any]
+    ) -> dict[str, Any]:
+        shape = tuple(parameter.shape)
+        return {
+            "is_island": "w32" in state,
+            "no_decay": is_no_decay_param(path, shape),
+            "seed": _stable_param_seed(self.config.seed, path),
+        }
+
+    def _cache_trunk_dims(self, path: str, meta: dict[str, Any], parameter: Any, mx: Any) -> None:
+        if meta["is_island"]:
+            return
+        numel = int(parameter.size)
         self._dims_cache[(path, numel)] = build_adamw_dims_seed_flags(
             numel, meta["seed"], self.config, mx
         )
 
+    def _init_leaf_state(
+        self, path: str, parameter: Any, state: dict[str, Any], mx: Any
+    ) -> dict[str, Any]:
+        if _has_restored_state(state):
+            meta = self._build_restored_meta(path, parameter, state)
+        else:
+            meta = self._classify_leaf(path, parameter, mx)
+            self._allocate_leaf_state(meta, parameter, state, mx)
+        self._leaf_meta[path] = meta
+        self._cache_trunk_dims(path, meta, parameter, mx)
+        return meta
+
     def init_single(self, parameter: Any, state: dict[str, Any]) -> None:
-        """Initialize single-leaf optimizer state lazily (zero mx.eval)."""
+        """Initialize single-leaf optimizer state lazily without mutating restored state."""
+        if parameter is None or _has_restored_state(state):
+            return
         mx = _import_mx()
-        self._init_leaf_state("_single", parameter, state, mx)
+        meta = self._classify_leaf("_single", parameter, mx)
+        self._allocate_leaf_state(meta, parameter, state, mx)
 
     def _init_entry(self, path: str, val: Any, sub_state: Any, mx: Any) -> None:
+        if val is None:
+            return
         if _is_leaf_array(val):
-            if not sub_state:
+            if isinstance(sub_state, dict):
                 self._init_leaf_state(path, val, sub_state, mx)
             return
         self._walk_init(val, sub_state, path, mx)
@@ -348,11 +394,15 @@ class ZipSRAdamWMLX(_OptimizerBase):
     def _walk_init(self, params: Any, state: Any, prefix: str, mx: Any) -> None:
         if isinstance(params, dict):
             for k, v in params.items():
+                if v is None:
+                    continue
                 path = f"{prefix}.{k}" if prefix else str(k)
                 self._init_entry(path, v, state[k], mx)
             return
         if isinstance(params, (list, tuple)):
             for i, v in enumerate(params):
+                if v is None:
+                    continue
                 path = f"{prefix}.{i}" if prefix else str(i)
                 self._init_entry(path, v, state[i], mx)
 
@@ -363,6 +413,15 @@ class ZipSRAdamWMLX(_OptimizerBase):
         self._walk_init(parameters, self._state, "", mx)
         self._initialized = True
 
+    def _get_trunk_dims(self, path: str, numel: int, mx: Any, seed: int | None) -> Any:
+        dims_key = (path, numel)
+        dims_arr = self._dims_cache.get(dims_key)
+        if dims_arr is None:
+            eff_seed = self._leaf_meta[path]["seed"] if seed is None else seed
+            dims_arr = build_adamw_dims_seed_flags(numel, eff_seed, self.config, mx)
+            self._dims_cache[dims_key] = dims_arr
+        return dims_arr
+
     def _launch_trunk_graph(
         self,
         path: str,
@@ -371,16 +430,12 @@ class ZipSRAdamWMLX(_OptimizerBase):
         st: dict[str, Any],
         fp_arr: Any,
         ctx: _GraphStepContext,
+        seed: int | None = None,
     ) -> Any:
         mx = ctx.mx
         numel = int(p.size)
         is_bf16_g = getattr(g, "dtype", None) == mx.bfloat16
-        dims_key = (path, numel)
-        dims_arr = self._dims_cache.get(dims_key)
-        if dims_arr is None:
-            seed = self._leaf_meta[path]["seed"]
-            dims_arr = build_adamw_dims_seed_flags(numel, seed, self.config, mx)
-            self._dims_cache[dims_key] = dims_arr
+        dims_arr = self._get_trunk_dims(path, numel, mx, seed)
         if self._ext is not None:
             g_in = g.reshape((-1,)) if is_bf16_g else g.reshape((-1,)).astype(mx.float32)
             out = self._ext.zipsr_inplace_step(
@@ -424,24 +479,41 @@ class ZipSRAdamWMLX(_OptimizerBase):
         st["mq"], st["ms"], st["vq"], st["vs"] = out[1], out[2], out[3], out[4]
         return out[0].view(mx.bfloat16).reshape(p.shape)
 
-    def _apply_leaf(
-        self, path: str, g: Any, p: Any, st: dict[str, Any], ctx: _GraphStepContext
+    def _apply_leaf_with_meta(
+        self,
+        path: str,
+        g: Any,
+        p: Any,
+        st: dict[str, Any],
+        meta: dict[str, Any],
+        ctx: _GraphStepContext,
     ) -> Any:
-        if path not in self._leaf_meta or not st:
-            self._init_leaf_state(path, p, st, ctx.mx)
-        meta = self._leaf_meta[path]
         if meta["is_island"]:
             sc = ctx.fp32_nodecay if meta["no_decay"] else ctx.fp32_decay
             return _apply_fp32_graph(g, p, st, sc, ctx.mx)
         fp_arr = ctx.fparams_nodecay if meta["no_decay"] else ctx.fparams_decay
-        return self._launch_trunk_graph(path, g, p, st, fp_arr, ctx)
+        return self._launch_trunk_graph(path, g, p, st, fp_arr, ctx, seed=meta["seed"])
+
+    def _apply_leaf(
+        self, path: str, g: Any, p: Any, st: dict[str, Any], ctx: _GraphStepContext
+    ) -> Any:
+        if path not in self._leaf_meta or not st:
+            meta = self._init_leaf_state(path, p, st, ctx.mx)
+        else:
+            meta = self._leaf_meta[path]
+        return self._apply_leaf_with_meta(path, g, p, st, meta, ctx)
 
     def apply_single(self, gradient: Any, parameter: Any, state: dict[str, Any]) -> Any:
         """Apply one lazy graph update to a single parameter leaf (zero mx.eval)."""
         mx = _import_mx()
-        step_u64 = self.state["step"]
+        step_u64 = mx.maximum(self.state["step"], mx.array(1, dtype=mx.uint64))
         ctx = _build_graph_step_ctx(step_u64, self.learning_rate, self.config, mx)
-        return self._apply_leaf("_single", gradient, parameter, state, ctx)
+        if _has_restored_state(state):
+            meta = self._build_restored_meta("_single", parameter, state)
+        else:
+            meta = self._classify_leaf("_single", parameter, mx)
+            self._allocate_leaf_state(meta, parameter, state, mx)
+        return self._apply_leaf_with_meta("_single", gradient, parameter, state, meta, ctx)
 
     def _walk_apply(
         self, grads: Any, params: Any, state: Any, prefix: str, ctx: _GraphStepContext
@@ -484,7 +556,7 @@ class ZipSRAdamWMLX(_OptimizerBase):
         """Build full-model lazy update graph with zero internal mx.eval calls."""
         mx = _import_mx()
         if not self._initialized:
-            self.init(gradients)
+            self.init(parameters)
         for name, scheduler in self._schedulers.items():
             self.state[name] = scheduler(self.step)
         self.state["step"] = self.step + mx.array(1, dtype=mx.uint64)
