@@ -378,6 +378,9 @@ def build_fallback_optimizer_base(import_mx_fn: Any) -> type:
         def learning_rate(self, learning_rate: Any) -> None:
             self._state["learning_rate"] = import_mx_fn().array(learning_rate)
 
+        def apply_gradients(self, gradients: Any, model: Any) -> Any:
+            raise NotImplementedError
+
         def update(self, model: Any, gradients: dict[str, Any]) -> None:
             model.update(self.apply_gradients(gradients, model))
 

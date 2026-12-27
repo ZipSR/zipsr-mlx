@@ -160,7 +160,9 @@ def _preset_shapes(scale: str) -> list[tuple[str, tuple[int, ...]]]:
         ("q", (h, h)), ("k", (h, h)), ("v", (h, h)), ("o", (h, h)),
         ("gate", (h, ffn)), ("up", (h, ffn)), ("down", (ffn, h)),
     )  # fmt: skip
-    shapes = [(f"l{i}_{tag}", sh) for i in range(nl) for tag, sh in block_shapes]
+    shapes: list[tuple[str, tuple[int, ...]]] = [
+        (f"l{i}_{tag}", sh) for i in range(nl) for tag, sh in block_shapes
+    ]
     if scale == "1.5b-emb":
         shapes.append(("embed_tokens.weight", (151936, h)))
     return shapes

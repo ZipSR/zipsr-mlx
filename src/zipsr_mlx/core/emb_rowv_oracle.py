@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 
 from .constants import bf16_u16_to_fp32_np, fp32_to_bf16_sr_u16_np, philox4x32_np
@@ -142,27 +144,25 @@ def _emb_rowv_math(
     g2d: np.ndarray,
     v_prev: np.ndarray,
     m_prev: np.ndarray,
-    sc: object,
+    sc: Any,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
         sum_g2 = (g2d * g2d).sum(axis=1, dtype=np.float32)
         v_new = (
-            np.float32(sc.beta2) * v_prev  # type: ignore[attr-defined]
-            + np.float32(sc.one_m_beta2) * (sum_g2 * np.float32(1.0 / float(g2d.shape[1])))  # type: ignore[attr-defined]
+            np.float32(sc.beta2) * v_prev
+            + np.float32(sc.one_m_beta2) * (sum_g2 * np.float32(1.0 / float(g2d.shape[1])))
         ).astype(np.float32)
         v_pos = np.where(np.isnan(v_new), np.float32(np.nan), np.maximum(v_new, np.float32(0.0)))
         inv_den = (
-            np.float32(1.0) / (np.sqrt(v_pos) * np.float32(sc.inv_sqrt_bc2) + np.float32(sc.eps))  # type: ignore[attr-defined]
+            np.float32(1.0) / (np.sqrt(v_pos) * np.float32(sc.inv_sqrt_bc2) + np.float32(sc.eps))
         ).astype(np.float32)
         m_new = (np.float32(sc.beta1) * m_prev + np.float32(sc.one_m_beta1) * g2d).astype(
             np.float32
-        )  # type: ignore[attr-defined]
-        w_f32 = bf16_u16_to_fp32_np(p_u16)
-        w_dec = (w_f32 - np.float32(sc.lr_wd_host) * w_f32).astype(np.float32)  # type: ignore[attr-defined]
-        upd = ((m_new * np.float32(sc.inv_bc1)) * inv_den[:, None]).astype(np.float32)  # type: ignore[attr-defined]
-        w_ideal = (
-            (w_dec - np.float32(sc.lr) * upd).astype(np.float32) if sc.lr != 0.0 else w_dec  # type: ignore[attr-defined]
         )
+        w_f32 = bf16_u16_to_fp32_np(p_u16)
+        w_dec = (w_f32 - np.float32(sc.lr_wd_host) * w_f32).astype(np.float32)
+        upd = ((m_new * np.float32(sc.inv_bc1)) * inv_den[:, None]).astype(np.float32)
+        w_ideal = (w_dec - np.float32(sc.lr) * upd).astype(np.float32) if sc.lr != 0.0 else w_dec
     return sum_g2, v_new, m_new, w_ideal
 
 
