@@ -72,18 +72,42 @@ if(APPLE)
   if(_ZIPSR_SAFE_MATH_IDX EQUAL -1)
     message(FATAL_ERROR "METAL_COMPILE_FLAGS must contain -fmath-mode=safe")
   endif()
-  add_custom_command(
-    OUTPUT "${METAL_AIR}"
-    COMMAND xcrun -sdk macosx metal -std=metal3.1 -fmath-mode=safe -c "${METAL_SRC}" -o "${METAL_AIR}"
-    DEPENDS "${METAL_SRC}"
-    COMMENT "Compiling Metal 3.1 AIR with -fmath-mode=safe"
+  execute_process(
+    COMMAND xcrun -sdk macosx --find metal
+    RESULT_VARIABLE _ZIPSR_XCRUN_METAL_RC
+    OUTPUT_QUIET
+    ERROR_QUIET
   )
-  add_custom_command(
-    OUTPUT "${METAL_LIB}"
-    COMMAND xcrun -sdk macosx metallib "${METAL_AIR}" -o "${METAL_LIB}"
-    DEPENDS "${METAL_AIR}"
-    COMMENT "Linking colocated Metal 3.1 library zipsr_metal.metallib"
+  execute_process(
+    COMMAND xcrun -sdk macosx --find metallib
+    RESULT_VARIABLE _ZIPSR_XCRUN_METALLIB_RC
+    OUTPUT_QUIET
+    ERROR_QUIET
   )
-  add_custom_target(zipsr_metallib ALL DEPENDS "${METAL_LIB}")
-  add_dependencies(zipsr_mlx_ext zipsr_metallib)
+  if(_ZIPSR_XCRUN_METAL_RC EQUAL 0 AND _ZIPSR_XCRUN_METALLIB_RC EQUAL 0)
+    message(STATUS "ZipSR-MLX: Path A enabled (Xcode metal/metallib CLI found)")
+    add_custom_command(
+      OUTPUT "${METAL_AIR}"
+      COMMAND xcrun -sdk macosx metal -std=metal3.1 -fmath-mode=safe -c "${METAL_SRC}" -o "${METAL_AIR}"
+      DEPENDS "${METAL_SRC}"
+      COMMENT "Compiling Metal 3.1 AIR with -fmath-mode=safe"
+    )
+    add_custom_command(
+      OUTPUT "${METAL_LIB}"
+      COMMAND xcrun -sdk macosx metallib "${METAL_AIR}" -o "${METAL_LIB}"
+      DEPENDS "${METAL_AIR}"
+      COMMENT "Linking colocated Metal 3.1 library zipsr_metal.metallib"
+    )
+    add_custom_target(zipsr_metallib ALL DEPENDS "${METAL_LIB}")
+    add_dependencies(zipsr_mlx_ext zipsr_metallib)
+  elseif(ZIPSR_ALLOW_RUNTIME_METAL_COMPILE)
+    message(STATUS "ZipSR-MLX: Xcode metal/metallib unavailable; using Xcode-free Path B runtime Metal compile")
+    add_custom_command(
+      TARGET zipsr_mlx_ext POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${METAL_SRC}" "$<TARGET_FILE_DIR:zipsr_mlx_ext>/zipsr_metal.metal"
+      COMMENT "Copying zipsr_metal.metal for Path B runtime safe+precise compilation"
+    )
+  else()
+    message(FATAL_ERROR "Xcode metal/metallib CLI unavailable and ZIPSR_ALLOW_RUNTIME_METAL_COMPILE=OFF")
+  endif()
 endif()

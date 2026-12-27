@@ -110,15 +110,16 @@ inline bool is_disjoint_from_other_inputs(
 
 inline bool is_vec4_16b_aligned(
     const std::vector<mlx::core::array>& reads,
-    const std::vector<mlx::core::array>& outputs) noexcept {
+    const std::vector<mlx::core::array>& outputs,
+    std::size_t out_base) noexcept {
   const std::array<std::uintptr_t, 7> addrs = {{
       reinterpret_cast<std::uintptr_t>(reads[0].data<std::uint8_t>()),
       reinterpret_cast<std::uintptr_t>(reads[1].data<std::uint8_t>()),
       reinterpret_cast<std::uintptr_t>(reads[2].data<std::uint8_t>()),
       reinterpret_cast<std::uintptr_t>(reads[4].data<std::uint8_t>()),
-      reinterpret_cast<std::uintptr_t>(outputs[0].data<std::uint8_t>()),
-      reinterpret_cast<std::uintptr_t>(outputs[1].data<std::uint8_t>()),
-      reinterpret_cast<std::uintptr_t>(outputs[3].data<std::uint8_t>()),
+      reinterpret_cast<std::uintptr_t>(outputs[out_base + 0u].data<std::uint8_t>()),
+      reinterpret_cast<std::uintptr_t>(outputs[out_base + 1u].data<std::uint8_t>()),
+      reinterpret_cast<std::uintptr_t>(outputs[out_base + 3u].data<std::uint8_t>()),
   }};
   return guards::all_ptrs_vec4_aligned(addrs);
 }
@@ -186,8 +187,21 @@ std::string read_metal_source_file(const std::string& ext_dir) {
 }
 
 #ifdef __APPLE__
-// [FIX-MLX-1] & [BG-MLX-1]: Enforce MTLMathModeSafe (0) + MTLMathFloatingPointFunctionsPrecise (1)
-// strictly via dynamic Objective-C selector probes (zero non-dependent macOS 15 MTL::* references).
+struct CompileOptionsReleaser {
+  MTL::CompileOptions* ptr;
+  explicit CompileOptionsReleaser(MTL::CompileOptions* p) noexcept : ptr(p) {}
+  CompileOptionsReleaser(const CompileOptionsReleaser&) = delete;
+  CompileOptionsReleaser& operator=(const CompileOptionsReleaser&) = delete;
+  ~CompileOptionsReleaser() {
+    if (ptr != nullptr) {
+      ptr->release();
+    }
+  }
+};
+
+// [FIX-MLX-1], [FIX-MLX-5] & [BG-MLX-1]: Enforce MTLMathModeSafe (0) +
+// MTLMathFloatingPointFunctionsPrecise (1) via dynamic Objective-C selector probes
+// with NS::UInteger types and RAII-guarded release on both normal and throw paths.
 MTL::Library* compile_path_b_library(mlx::core::metal::Device& d, const std::string& ext_dir) {
   static std::once_flag once;
   static MTL::Library* cached = nullptr;
@@ -195,6 +209,7 @@ MTL::Library* compile_path_b_library(mlx::core::metal::Device& d, const std::str
     const std::string src_utf8 = read_metal_source_file(ext_dir);
     NS::String* ns_src = NS::String::string(src_utf8.c_str(), NS::UTF8StringEncoding);
     MTL::CompileOptions* opts = MTL::CompileOptions::alloc()->init();
+    CompileOptionsReleaser opts_guard{opts};
     opts->setLanguageVersion(MTL::LanguageVersion3_1);
     auto responds_fn = [](MTL::CompileOptions* o, const char* sel_name) -> bool {
       SEL sel = sel_registerName(sel_name);
@@ -204,14 +219,15 @@ MTL::Library* compile_path_b_library(mlx::core::metal::Device& d, const std::str
     };
     auto set_enum_fn = [](MTL::CompileOptions* o, const char* sel_name, std::size_t val) {
       SEL sel = sel_registerName(sel_name);
-      reinterpret_cast<void (*)(id, SEL, NSUInteger)>(objc_msgSend)(
-          reinterpret_cast<id>(o), sel, static_cast<NSUInteger>(val));
+      reinterpret_cast<void (*)(id, SEL, NS::UInteger)>(objc_msgSend)(
+          reinterpret_cast<id>(o), sel, static_cast<NS::UInteger>(val));
     };
     guards::configure_pathb_math_options(opts, responds_fn, set_enum_fn);
     NS::Error* err = nullptr;
     cached = d.mtl_device()->newLibrary(ns_src, opts, &err);
     // P3144R2: release Objective-C/metal-cpp objects via ->release(), never delete.
     opts->release();
+    opts_guard.ptr = nullptr;
     if (cached == nullptr) {
       const char* msg = err ? err->localizedDescription()->utf8String() : "unknown Metal compile error";
       throw std::runtime_error(std::string("Path B runtime Metal compile failed: ") + msg);
@@ -237,21 +253,24 @@ MTL::Library* load_metal_library_path_a_or_b(
 
 void validate_eval_inputs(
     const std::vector<mlx::core::array>& inputs,
+    std::size_t in_base,
     const std::vector<mlx::core::array>& outputs,
+    std::size_t out_base,
     const ZipSRStaticConfig& cfg) {
-  if (inputs.size() != kAdamWInputCount || outputs.size() != kAdamWOutputCount) {
+  if (in_base + kAdamWInputCount > inputs.size() ||
+      out_base + kAdamWOutputCount > outputs.size()) {
     throw std::invalid_argument(
-        "ZipSRInplaceStepPrimitive expects exactly 9 inputs and 5 outputs.");
+        "ZipSRInplaceStepPrimitive leaf offset out of bounds for 9 inputs and 5 outputs.");
   }
-  const auto& p_in = inputs[0];
-  const auto& g_in = inputs[1];
-  const auto& mq_in = inputs[2];
-  const auto& ms_in = inputs[3];
-  const auto& vq_in = inputs[4];
-  const auto& vs_in = inputs[5];
-  const auto& dims_seed_flags = inputs[6];
-  const auto& fparams = inputs[7];
-  const auto& step_u = inputs[8];
+  const auto& p_in = inputs[in_base + 0u];
+  const auto& g_in = inputs[in_base + 1u];
+  const auto& mq_in = inputs[in_base + 2u];
+  const auto& ms_in = inputs[in_base + 3u];
+  const auto& vq_in = inputs[in_base + 4u];
+  const auto& vs_in = inputs[in_base + 5u];
+  const auto& dims_seed_flags = inputs[in_base + 6u];
+  const auto& fparams = inputs[in_base + 7u];
+  const auto& step_u = inputs[in_base + 8u];
 
   const std::size_t numel = p_in.size();
   if (numel == 0u || (numel % 128u) != 0u) {
@@ -300,7 +319,9 @@ void validate_eval_inputs(
 
 void encode_single_adamw_leaf(
     const std::vector<mlx::core::array>& inputs,
+    std::size_t in_base,
     std::vector<mlx::core::array>& outputs,
+    std::size_t out_base,
     const ZipSRStaticConfig& cfg,
     const mlx::core::Stream& s,
     mlx::core::metal::Device& d,
@@ -310,12 +331,12 @@ void encode_single_adamw_leaf(
   bound_state_reads.reserve(kAdamWOutputCount);
   for (const auto& pair : kAdamWDonationMap) {
     bound_state_reads.push_back(
-        donate_or_allocate_output(inputs, pair.input_slot, outputs[pair.output_slot], s, d));
+        donate_or_allocate_output(inputs, in_base + pair.input_slot, outputs[out_base + pair.output_slot], s, d));
   }
-  mlx::core::array g_read = materialize_contiguous_gpu(inputs[1], s, d);
-  mlx::core::array dims_read = materialize_contiguous_gpu(inputs[6], s, d);
-  mlx::core::array fparams_read = materialize_contiguous_gpu(inputs[7], s, d);
-  mlx::core::array step_u_read = materialize_contiguous_gpu(inputs[8], s, d);
+  mlx::core::array g_read = materialize_contiguous_gpu(inputs[in_base + 1u], s, d);
+  mlx::core::array dims_read = materialize_contiguous_gpu(inputs[in_base + 6u], s, d);
+  mlx::core::array fparams_read = materialize_contiguous_gpu(inputs[in_base + 7u], s, d);
+  mlx::core::array step_u_read = materialize_contiguous_gpu(inputs[in_base + 8u], s, d);
 
   const std::vector<mlx::core::array> align_reads = {
       bound_state_reads[0],
@@ -324,7 +345,7 @@ void encode_single_adamw_leaf(
       bound_state_reads[2],
       bound_state_reads[3],
   };
-  const bool use_vec4 = is_vec4_16b_aligned(align_reads, outputs);
+  const bool use_vec4 = is_vec4_16b_aligned(align_reads, outputs, out_base);
   const char* kernel_name = use_vec4
       ? (cfg.bf16_grad ? "zipsr_adamw_nf4_dyn4_step_vec4_bf16g"
                        : "zipsr_adamw_nf4_dyn4_step_vec4_f32g")
@@ -338,16 +359,16 @@ void encode_single_adamw_leaf(
   enc.set_input_array(bound_state_reads[2], 3);
   enc.set_input_array(bound_state_reads[3], 4);
   enc.set_input_array(bound_state_reads[4], 5);
-  enc.set_output_array(outputs[0], 6);
-  enc.set_output_array(outputs[1], 7);
-  enc.set_output_array(outputs[2], 8);
-  enc.set_output_array(outputs[3], 9);
-  enc.set_output_array(outputs[4], 10);
+  enc.set_output_array(outputs[out_base + 0u], 6);
+  enc.set_output_array(outputs[out_base + 1u], 7);
+  enc.set_output_array(outputs[out_base + 2u], 8);
+  enc.set_output_array(outputs[out_base + 3u], 9);
+  enc.set_output_array(outputs[out_base + 4u], 10);
   enc.set_input_array(dims_read, 11);
   enc.set_input_array(fparams_read, 12);
   enc.set_input_array(step_u_read, 13);
 
-  const std::size_t n_blocks = inputs[0].size() / 128u;
+  const std::size_t n_blocks = inputs[in_base + 0u].size() / 128u;
   const std::size_t tg_threads = use_vec4 ? kAdamWVec4ThreadgroupSize : kAdamWThreadgroupSize;
   enc.dispatch_threadgroups(MTL::Size(n_blocks, 1, 1), MTL::Size(tg_threads, 1, 1));
 }
@@ -506,13 +527,17 @@ void ZipSRInplaceStepPrimitive::eval_cpu(
 void ZipSRInplaceStepPrimitive::eval_gpu(
     const std::vector<mlx::core::array>& inputs,
     std::vector<mlx::core::array>& outputs) {
-  validate_eval_inputs(inputs, outputs, cfg_);
+  if (inputs.size() != kAdamWInputCount || outputs.size() != kAdamWOutputCount) {
+    throw std::invalid_argument(
+        "ZipSRInplaceStepPrimitive expects exactly 9 inputs and 5 outputs.");
+  }
+  validate_eval_inputs(inputs, 0u, outputs, 0u, cfg_);
   auto s = stream();
   auto& d = mlx::core::metal::device(s.device);
   const std::string ext_dir = resolve_ext_dir();
   auto* lib = load_metal_library_path_a_or_b(d, ext_dir);
   auto& enc = d.get_command_encoder(s.index);
-  encode_single_adamw_leaf(inputs, outputs, cfg_, s, d, enc, lib);
+  encode_single_adamw_leaf(inputs, 0u, outputs, 0u, cfg_, s, d, enc, lib);
 }
 
 bool ZipSRInplaceStepPrimitive::is_equivalent(
@@ -700,16 +725,9 @@ void ZipSRBatchInplaceStepPrimitive::eval_gpu(
     throw std::invalid_argument(
         "ZipSRBatchInplaceStepPrimitive expects 9*N inputs and 5*N outputs.");
   }
-  std::vector<std::vector<mlx::core::array>> sliced_in(n_leaves);
-  std::vector<std::vector<mlx::core::array>> sliced_out(n_leaves);
   for (std::size_t i = 0u; i < n_leaves; ++i) {
-    const std::size_t ib = i * kAdamWInputCount;
-    const std::size_t ob = i * kAdamWOutputCount;
-    sliced_in[i].assign(inputs.begin() + static_cast<std::ptrdiff_t>(ib),
-                        inputs.begin() + static_cast<std::ptrdiff_t>(ib + kAdamWInputCount));
-    sliced_out[i].assign(outputs.begin() + static_cast<std::ptrdiff_t>(ob),
-                         outputs.begin() + static_cast<std::ptrdiff_t>(ob + kAdamWOutputCount));
-    validate_eval_inputs(sliced_in[i], sliced_out[i], cfgs_[i]);
+    validate_eval_inputs(
+        inputs, i * kAdamWInputCount, outputs, i * kAdamWOutputCount, cfgs_[i]);
   }
   if (n_leaves == 0u) {
     return;
@@ -718,17 +736,10 @@ void ZipSRBatchInplaceStepPrimitive::eval_gpu(
   auto& d = mlx::core::metal::device(s.device);
   auto* lib = load_metal_library_path_a_or_b(d, resolve_ext_dir());
   auto& enc = d.get_command_encoder(s.index);
-  {
-    mlx::core::metal::CommandEncoder::ConcurrentContext concurrent(enc);
-    for (std::size_t i = 0u; i < n_leaves; ++i) {
-      encode_single_adamw_leaf(sliced_in[i], sliced_out[i], cfgs_[i], s, d, enc, lib);
-    }
-  }
+  mlx::core::metal::CommandEncoder::ConcurrentContext concurrent(enc);
   for (std::size_t i = 0u; i < n_leaves; ++i) {
-    const std::size_t ob = i * kAdamWOutputCount;
-    for (std::size_t k = 0u; k < kAdamWOutputCount; ++k) {
-      outputs[ob + k] = sliced_out[i][k];
-    }
+    encode_single_adamw_leaf(
+        inputs, i * kAdamWInputCount, outputs, i * kAdamWOutputCount, cfgs_[i], s, d, enc, lib);
   }
 }
 

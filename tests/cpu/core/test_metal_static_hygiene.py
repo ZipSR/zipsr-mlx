@@ -325,3 +325,227 @@ int main() {
             assert proc.returncode == 0, f"extra={extra} stderr={proc.stderr}"
             run_proc = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False)
             assert run_proc.returncode == 0, f"extra={extra} run stderr={run_proc.stderr}"
+
+
+def test_fix_mlx5_ns_qualified_integers_and_compile_options_raii() -> None:
+    """[FIX-MLX-5]: Ban bare NSUInteger/NSInteger and enforce RAII CompileOptions release."""
+    import re
+
+    from conftest import REPO_ROOT
+
+    cpp_dir = REPO_ROOT / "src" / "zipsr_mlx" / "staging" / "cpp_primitive"
+    bare_ns_re = re.compile(r"(?<!NS::)\bNSU?Integer\b")
+    for path in sorted(cpp_dir.iterdir()):
+        if path.suffix in (".cpp", ".hpp"):
+            txt = path.read_text(encoding="utf-8")
+            hits = bare_ns_re.findall(txt)
+            assert not hits, f"Unqualified NS integer type in {path.name}: {hits}"
+
+    cpp = (cpp_dir / "zipsr_mlx_primitive.cpp").read_text(encoding="utf-8")
+    assert "NS::UInteger" in cpp
+    assert "struct CompileOptionsReleaser" in cpp
+    assert "~CompileOptionsReleaser()" in cpp
+    assert "ptr->release();" in cpp
+    assert "opts->release();" in cpp
+    idx_alloc = cpp.index("MTL::CompileOptions* opts = MTL::CompileOptions::alloc()->init();")
+    idx_guard = cpp.index("CompileOptionsReleaser opts_guard{opts};")
+    idx_cfg = cpp.index("guards::configure_pathb_math_options(opts")
+    assert idx_alloc < idx_guard < idx_cfg
+    assert "opts_guard.ptr = nullptr;" in cpp
+
+
+def test_fix_mlx6_batch_eval_gpu_offset_indexing_no_by_value_copies() -> None:
+    """[FIX-MLX-6]: Ensure batch eval_gpu indexes inputs/outputs by offset without copying."""
+    from conftest import REPO_ROOT
+
+    cpp = (
+        REPO_ROOT / "src" / "zipsr_mlx" / "staging" / "cpp_primitive" / "zipsr_mlx_primitive.cpp"
+    ).read_text(encoding="utf-8")
+    batch_body = cpp.split("ZipSRBatchInplaceStepPrimitive::eval_gpu(", maxsplit=1)[1].split(
+        "\n}\n", maxsplit=1
+    )[0]
+    for forbidden in ("sliced_in", "sliced_out", "inputs.begin()", "outputs.begin()"):
+        assert forbidden not in batch_body, f"Forbidden by-value copy token {forbidden!r}"
+    assert (
+        "encode_single_adamw_leaf(\n"
+        "        inputs, i * kAdamWInputCount, outputs, i * kAdamWOutputCount"
+        in batch_body
+        or "encode_single_adamw_leaf(inputs, i * kAdamWInputCount, outputs, i * kAdamWOutputCount"
+        in batch_body
+    )
+
+    leaf_body = cpp.split("encode_single_adamw_leaf(", maxsplit=1)[1].split("\n}\n", maxsplit=1)[0]
+    assert (
+        "donate_or_allocate_output(inputs, in_base + pair.input_slot, "
+        "outputs[out_base + pair.output_slot], s, d)" in leaf_body
+    )
+
+    vec4_body = cpp.split("is_vec4_16b_aligned(", maxsplit=1)[1].split("\n}\n", maxsplit=1)[0]
+    for slot in (0, 1, 3):
+        assert f"outputs[out_base + {slot}u]" in vec4_body
+
+
+def test_fix_mlx6_shared_ptr_use_count_offset_vs_by_value_gcc26() -> None:
+    """[FIX-MLX-6]: Prove offset indexing preserves use_count()==1 while slice copy breaks it."""
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    gxx = shutil.which("g++")
+    if gxx is None:
+        return
+    probe = r"""
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <memory>
+#include <vector>
+
+struct Arr {
+  std::shared_ptr<int> desc;
+  bool is_donatable() const noexcept { return desc.use_count() == 1; }
+};
+
+int main() {
+  constexpr std::size_t kIn = 9u;
+  constexpr std::size_t kLeaves = 3u;
+  constexpr std::array<std::size_t, 5> kStateSlots = {0u, 2u, 3u, 4u, 5u};
+  std::vector<Arr> inputs;
+  inputs.reserve(kLeaves * kIn);
+  for (std::size_t i = 0u; i < kLeaves * kIn; ++i) {
+    inputs.push_back(Arr{std::make_shared<int>(static_cast<int>(i))});
+  }
+
+  // Offset indexing preserves use_count() == 1 across all leaves.
+  for (std::size_t leaf = 0u; leaf < kLeaves; ++leaf) {
+    const std::size_t base = leaf * kIn;
+    for (std::size_t slot : kStateSlots) {
+      assert(inputs[base + slot].is_donatable());
+    }
+  }
+
+  // By-value slicing raises use_count() to 2 and destroys donation eligibility.
+  std::vector<std::vector<Arr>> sliced_in(kLeaves);
+  for (std::size_t leaf = 0u; leaf < kLeaves; ++leaf) {
+    const std::ptrdiff_t base = static_cast<std::ptrdiff_t>(leaf * kIn);
+    sliced_in[leaf].assign(inputs.begin() + base,
+                           inputs.begin() + base + static_cast<std::ptrdiff_t>(kIn));
+    for (std::size_t slot : kStateSlots) {
+      assert(sliced_in[leaf][slot].desc.use_count() == 2);
+      assert(!sliced_in[leaf][slot].is_donatable());
+    }
+  }
+  return 0;
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        bin_path = Path(td) / "probe_use_count"
+        for extra in ([], ["-fcontracts"]):
+            proc = subprocess.run(
+                [
+                    gxx,
+                    "-std=c++26",
+                    *extra,
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-x",
+                    "c++",
+                    "-",
+                    "-o",
+                    str(bin_path),
+                ],
+                input=probe,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"extra={extra} stderr={proc.stderr}"
+            run_proc = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False)
+            assert run_proc.returncode == 0, f"extra={extra} run stderr={run_proc.stderr}"
+
+
+def test_fix_mlx7_cmake_path_a_path_b_failclosed_and_setup_probe(monkeypatch) -> None:
+    """[FIX-MLX-7]: Verify CMake Path A/B/fail-closed branches and setup.py probe behavior."""
+    import importlib.util
+    import subprocess
+
+    from conftest import REPO_ROOT
+
+    cpp_dir = REPO_ROOT / "src" / "zipsr_mlx" / "staging" / "cpp_primitive"
+    cmake = (cpp_dir / "CMakeLists.txt").read_text(encoding="utf-8")
+    for required in (
+        "xcrun -sdk macosx --find metal",
+        "xcrun -sdk macosx --find metallib",
+        "elseif(ZIPSR_ALLOW_RUNTIME_METAL_COMPILE)",
+        "POST_BUILD",
+        "-E copy_if_different",
+        "$<TARGET_FILE_DIR:zipsr_mlx_ext>/zipsr_metal.metal",
+        'message(FATAL_ERROR "Xcode metal/metallib CLI unavailable and '
+        'ZIPSR_ALLOW_RUNTIME_METAL_COMPILE=OFF")',
+        "-std=metal3.1 -fmath-mode=safe",
+        "add_dependencies(zipsr_mlx_ext zipsr_metallib)",
+    ):
+        assert required in cmake, f"Missing CMake token: {required}"
+
+    idx_if = cmake.index("if(_ZIPSR_XCRUN_METAL_RC EQUAL 0 AND _ZIPSR_XCRUN_METALLIB_RC EQUAL 0)")
+    idx_elseif = cmake.index("elseif(ZIPSR_ALLOW_RUNTIME_METAL_COMPILE)")
+    idx_else = cmake.index("else()", idx_elseif)
+    assert idx_if < idx_elseif < idx_else
+    path_b_seg = cmake[idx_elseif:idx_else]
+    assert "xcrun -sdk macosx metal" not in path_b_seg
+    assert "xcrun -sdk macosx metallib" not in path_b_seg
+
+    setup_path = cpp_dir / "setup.py"
+    spec = importlib.util.spec_from_file_location("zipsr_cpp_primitive_setup", setup_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    monkeypatch.setattr(mod.shutil, "which", lambda _name: "/usr/bin/cmake")
+
+    def fake_run_missing_xcrun(cmd, **_kwargs):
+        if cmd[0] == "xcrun":
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run_missing_xcrun)
+    assert mod._probe_build_prereqs(allow_runtime_metal_compile=True) == []
+    assert mod._probe_build_prereqs(allow_runtime_metal_compile=False) == [
+        "xcrun-metal-sdk:metal",
+        "xcrun-metal-sdk:metallib",
+    ]
+
+    def fake_run_no_xcrun_binary(cmd, **_kwargs):
+        if cmd[0] == "xcrun":
+            raise FileNotFoundError("xcrun not found")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run_no_xcrun_binary)
+    assert mod._probe_build_prereqs(allow_runtime_metal_compile=True) == []
+    assert mod._probe_build_prereqs(allow_runtime_metal_compile=False) == [
+        "xcrun-metal-sdk:metal",
+        "xcrun-metal-sdk:metallib",
+    ]
+
+    monkeypatch.setattr(mod.shutil, "which", lambda _name: None)
+    assert "cmake" in mod._probe_build_prereqs(allow_runtime_metal_compile=True)
+
+    monkeypatch.setattr(mod.shutil, "which", lambda _name: "/usr/bin/cmake")
+
+    def fake_run_missing_mod(cmd, **_kwargs):
+        if cmd[0] == "xcrun":
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+        return subprocess.CompletedProcess(cmd, 1, "", "ModuleNotFoundError")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run_missing_mod)
+    assert mod._probe_build_prereqs(allow_runtime_metal_compile=True) == [
+        "python-module:mlx.core",
+        "python-module:nanobind",
+    ]
+
+    monkeypatch.setenv("ZIPSR_ALLOW_RUNTIME_METAL_COMPILE", "0")
+    assert mod._allow_runtime_metal_compile_from_env() is False
+    monkeypatch.delenv("ZIPSR_ALLOW_RUNTIME_METAL_COMPILE", raising=False)
+    assert mod._allow_runtime_metal_compile_from_env() is True
