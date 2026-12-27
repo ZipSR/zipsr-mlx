@@ -127,10 +127,30 @@ inline bool is_vec4_16b_aligned(
 inline mlx::core::array ensure_row_contiguous(
     const mlx::core::array& src,
     mlx::core::Stream s) {
-  if (src.flags().row_contiguous) {
+  // [M4-REG-2]: MLX 0.33.0 default-initializes Flags to {true, true, true} on unevaluated
+  // lazy arrays (mlx/array.h:499), so flags().row_contiguous is only reliable once available.
+  if (src.is_available() && src.flags().row_contiguous) {
     return src;
   }
   return mlx::core::contiguous(src, /*allow_col_major=*/false, s);
+}
+
+inline void release_non_owner_sibling_inputs(
+    const std::vector<mlx::core::array>& inputs,
+    std::vector<mlx::core::array>& outputs) {
+  // [M4-REG-3]: MLX 0.33.0 array::make_arrays copies `inputs` into every sibling output's
+  // ArrayDesc::inputs, inflating array_desc_.use_count() to outputs.size() even with zero
+  // external aliases. Skip when any output is a graph tracer (autodiff / compile tracing).
+  for (const auto& o : outputs) {
+    if (o.is_tracer()) {
+      return;
+    }
+  }
+  for (auto& o : outputs) {
+    if (&o.inputs() != &inputs && o.inputs().size() == inputs.size()) {
+      o.inputs().clear();
+    }
+  }
 }
 
 inline const mlx::core::array& require_row_contiguous(
@@ -549,6 +569,7 @@ void ZipSRInplaceStepPrimitive::eval_gpu(
         "ZipSRInplaceStepPrimitive expects exactly 9 inputs and 5 outputs.");
   }
   validate_eval_inputs(inputs, 0u, outputs, 0u, cfg_);
+  release_non_owner_sibling_inputs(inputs, outputs);
   auto s = stream();
   auto& d = mlx::core::metal::device(s.device);
   const std::string ext_dir = resolve_ext_dir();
@@ -596,6 +617,7 @@ void ZipSRMuonInt8Primitive::eval_gpu(
     const std::vector<mlx::core::array>& inputs,
     std::vector<mlx::core::array>& outputs) {
   validate_muon_int8_inputs(inputs, outputs, cfg_);
+  release_non_owner_sibling_inputs(inputs, outputs);
   auto s = stream();
   auto& d = mlx::core::metal::device(s.device);
 
@@ -758,6 +780,7 @@ void ZipSRBatchInplaceStepPrimitive::eval_gpu(
   if (n_leaves == 0u) {
     return;
   }
+  release_non_owner_sibling_inputs(inputs, outputs);
   auto s = stream();
   auto& d = mlx::core::metal::device(s.device);
   auto* lib = load_metal_library_path_a_or_b(d, resolve_ext_dir());

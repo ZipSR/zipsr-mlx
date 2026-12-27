@@ -634,3 +634,36 @@ def test_fix_mlx8_to_11_mlx033_nanobind_domain_and_public_contiguous_api(
     ):
         body = cpp.split(entry, maxsplit=1)[1].split("\n}\n", maxsplit=1)[0]
         assert "ensure_row_contiguous(" in body, f"{entry} missing ensure_row_contiguous"
+
+
+def test_m4_reg2_and_reg3_lazy_contiguous_and_sibling_donation_guards() -> None:
+    """[M4-REG-2/3]: Guard is_available() before flags().row_contiguous and sibling ref release."""
+    from conftest import REPO_ROOT
+
+    cpp = (
+        REPO_ROOT / "src" / "zipsr_mlx" / "staging" / "cpp_primitive" / "zipsr_mlx_primitive.cpp"
+    ).read_text(encoding="utf-8")
+
+    # [M4-REG-2]: Unevaluated lazy arrays default Flags to {true, true, true} in MLX 0.33.0.
+    erc = cpp.split("inline mlx::core::array ensure_row_contiguous(", maxsplit=1)[1].split(
+        "\n}\n", maxsplit=1
+    )[0]
+    assert "if (src.is_available() && src.flags().row_contiguous)" in erc
+    assert "mlx::core::contiguous(src, /*allow_col_major=*/false, s);" in erc
+
+    # [M4-REG-3]: Multi-output sibling ArrayDesc::inputs clearing guarded by !is_tracer() & non-owner.
+    rel = cpp.split("inline void release_non_owner_sibling_inputs(", maxsplit=1)[1].split(
+        "\n}\n", maxsplit=1
+    )[0]
+    assert "if (o.is_tracer())" in rel
+    assert "&o.inputs() != &inputs" in rel
+    assert "o.inputs().size() == inputs.size()" in rel
+    assert "o.inputs().clear();" in rel
+    assert cpp.count("release_non_owner_sibling_inputs(inputs, outputs);") == 3
+    for eval_sig in (
+        "void ZipSRInplaceStepPrimitive::eval_gpu(",
+        "void ZipSRMuonInt8Primitive::eval_gpu(",
+        "void ZipSRBatchInplaceStepPrimitive::eval_gpu(",
+    ):
+        body = cpp.split(eval_sig, maxsplit=1)[1].split("\n}\n", maxsplit=1)[0]
+        assert "release_non_owner_sibling_inputs(inputs, outputs);" in body
