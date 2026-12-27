@@ -29,6 +29,10 @@ core_soft_loc = 400
 core_hard_loc = 600
 noncore_soft_loc = 600
 noncore_hard_loc = 800
+cpp_soft_loc = 600
+cpp_hard_loc = 800
+metal_soft_loc = 1300
+metal_hard_loc = 1600
 max_tokens_per_line = 14.0
 shim_max_logical_loc = 60
 namespace_init_max_logical_loc = 40
@@ -41,4 +45,11 @@ fn_hard_locals = 15
 triton_fn_soft_loc = 150
 triton_fn_hard_loc = 240
 max_elif_chain = 4
-fossil_test_regex = '^test_(v\d+|m\d{2}|rc\d+|rt\d+|wave\d+|patch\d+|pr\d{3,}|p\d+_|pathA|redteam)'
+fossil_test_regex = '(?i)(?:(?:^|_)(?:v\d+|phase\d*|gate\d*|audit|fix|reg\d+|m4_reg\d*|stage\d*|wi\d+|redteam|wave\d+|patch\d+|rc\d+|rt\d+|pr\d{3,}|p\d+|path[a-z])(?:_|\.|(?=\d)|$)|_mock\.py$)'
+
+[antimock]
+max_stubs_per_optional_dep_file = 3
+optional_dep_allowlist = [
+    "tests/cpu/boundary/test_bench_cli_and_dispatch_boundary.py",
+    "tests/cpu/boundary/test_cpp_setup_and_ext_loader_boundary.py",
+]

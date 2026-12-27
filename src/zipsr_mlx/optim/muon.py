@@ -22,6 +22,8 @@ from typing import Any, Callable, Union
 
 import numpy as np
 
+from ..core.arch_tokens import MUON_EXCLUDED_SEGMENTS, MUON_EXCLUDED_SUFFIXES
+from ..core.constants import NS5_COEFFS, POLAR_EXPRESS_COEFFS
 from ..core.policy import (
     FP32IslandFn,
     _is_conv_3d_path,
@@ -29,7 +31,7 @@ from ..core.policy import (
     _is_moe_protected_param,
     _segment_matches,
     is_no_decay_param,
-)
+)  # fmt: skip
 from ..kernels.metal_dispatch import launch_muon_bf16_sr_writeback, launch_muon_int8
 from ._muon_sparse_tile import (
     VALID_ORTHO_PRECONDS,
@@ -38,70 +40,34 @@ from ._muon_sparse_tile import (
     compute_muon_memory_bytes,
     gather_sparse_subtile,
     is_sparse_tile_eligible,
+    prevalidate_muon_ckpt,
     resolve_muon_eff_lr_and_decay,
     select_sparse_tile_indices,
     validate_sta_muon_config,
     writeback_muon_sparse_tile,
+)  # fmt: skip
+from ._shared import (
+    emit_fp16_warning as _emit_fp16_warning,
+)  # fmt: skip
+from ._shared import (
+    fnv1a_64 as _fnv1a_64,
 )
-from .adamw import (
-    ZipSRAdamW,
-    _emit_fp16_warning,
-    _fnv1a_64,
-    _group_tied_params,
-    _import_mlx_utils,
-    _sum_tied_grads,
+from ._shared import (
+    group_tied_params as _group_tied_params,
 )
+from ._shared import (
+    import_mlx_utils as _import_mlx_utils,
+)
+from ._shared import (
+    sum_tied_grads as _sum_tied_grads,
+)
+from .adamw import ZipSRAdamW
 
 LrOrSchedule = Union[float, Callable[[int], float]]
 
-# Polar Express coefficients (arXiv:2505.16932v5) plus optional prebaked 1.02 smooth-knee
-# 8-bit/6-bit enums (recommended for INT8-UE8M0 ZipSRMuon: polar_express_variant="smooth_knee_8bit_1p02").
-# NEVER divide any *_1p02 variant a second time by 1.01 or 1.02; 4-bit is intentionally omitted.
-POLAR_EXPRESS_COEFFS: dict[str, tuple[tuple[float, float, float], ...]] = {
-    "nanochat_prebaked_1p02": (
-        (8.156554524902461, -22.48329292557795, 15.878769915207462),
-        (4.042929935166739, -2.808917465908714, 0.5000178451051316),
-        (3.8916678022926607, -2.772484153217685, 0.5060648178503393),
-        (3.285753657755655, -2.3681294933425376, 0.46449024233003106),
-        (2.3465413258596377, -1.7097828382687081, 0.42323551169305323),
-    ),
-    "paper_v5_1p01_unbuffered_last": (
-        (8.205160414005574, -22.901934987056048, 16.460724910180314),
-        (4.066395159942775, -2.861154086755143, 0.518399522669474),
-        (3.909594904437915, -2.823351735039516, 0.525036976939003),
-        (3.285564017198615, -2.415301959635945, 0.485294065527909),
-        (2.300652019954817, -1.6689039845747493, 0.4188073119525673),
-    ),
-    "smooth_knee_8bit_1p02": (
-        (5.16914933670535, -5.458679604344805, 0.7152506578368151),
-        (4.220687660909013, -2.789131269816539, 0.5063764415977041),
-        (2.375027047114492, -0.8977290981985204, 0.11991167167196295),
-        (2.5788511291265164, -1.127670075384295, 0.09549050476844934),
-        (2.2450830580065575, -1.5845122306118162, 0.3922058448115416),
-    ),
-    "smooth_knee_6bit_1p02": (
-        (6.34646874301518, -12.843894068332762, 8.358881275785349),
-        (1.7259322894870215, -0.9752680919831803, 0.16127647551032584),
-        (2.138448662767934, 0.0020910318944648756, -1.5041434836500984),
-        (1.4487628847153646, -1.8494137231463088, 0.7101523491141057),
-        (3.5362270281033847, -1.7555261026555669, -18.020838133970628),
-    ),
-}
-_NS5_COEFFS: tuple[float, float, float] = (3.4445, -4.7750, 2.0315)
-_MUON_EXCLUDED_SEGMENTS: frozenset[str] = frozenset(
-    {
-        "emb", "embed", "embedding", "embeddings", "tok_emb", "pos_emb",
-        "embed_tokens", "tok_embeddings", "word_embeddings", "position_embeddings",
-        "embed_positions", "embed_out", "lm_head", "wte", "wpe", "shared", "norm",
-        "final_norm", "ln_f", "ln_1", "ln_2", "layernorm", "rmsnorm", "input_layernorm",
-        "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm",
-        "router", "bias", "lora", "lora_a", "lora_b", "a_log", "d_skip", "dt_bias",
-        "shared_expert_gate",
-    }
-)  # fmt: skip
-_MUON_EXCLUDED_SUFFIXES: tuple[str, ...] = (
-    "_norm", "_layernorm", "_rmsnorm", "_embed", "_embeddings",
-)  # fmt: skip
+_NS5_COEFFS: tuple[float, float, float] = NS5_COEFFS
+_MUON_EXCLUDED_SEGMENTS: frozenset[str] = MUON_EXCLUDED_SEGMENTS
+_MUON_EXCLUDED_SUFFIXES: tuple[str, ...] = MUON_EXCLUDED_SUFFIXES
 _MUON_CKPT_FORMAT = "zipsr_mlx_muon_v1"
 _MUON_SCHEMA_VERSION = 1
 
@@ -332,14 +298,9 @@ def _partition_muon_aux(
 
 
 def _run_aux_groups(
-    model: Any,
-    aux: ZipSRAdamW,
-    aux_g: list[tuple[list[str], Any]],
-    flat_g: dict[str, Any],
-    aux_lr: float | None,
-    mx: Any,
-    tree_unflatten: Any,
-) -> None:
+    model: Any, aux: ZipSRAdamW, aux_g: list[tuple[list[str], Any]],
+    flat_g: dict[str, Any], aux_lr: float | None, mx: Any, tree_unflatten: Any,
+) -> None:  # fmt: skip
     aux._last_lr = aux._current_lr(aux.step_num) if aux_lr is None else float(aux_lr)
     aux_ctx = aux._build_step_ctx(mx, tree_unflatten)
     aux_sorted = aux._partition_groups(aux_g, mx)
@@ -417,10 +378,9 @@ class ZipSRMuon:
         if name not in self.muon_state:
             rows, cols = shape
             return (
-                True,
-                mx.zeros((rows, cols), dtype=mx.int8),
+                True, mx.zeros((rows, cols), dtype=mx.int8),
                 mx.full((rows, (cols + 127) // 128), 127, dtype=mx.uint8),
-            )
+            )  # fmt: skip
         mq_in, ms_in = self.muon_state.pop(name)
         return False, mq_in, ms_in
 
@@ -441,9 +401,8 @@ class ZipSRMuon:
         if name not in self._sparse_ages:
             n_cb = (shape[1] + 127) // 128
             self._sparse_ages[name] = (
-                np.zeros((shape[0],), dtype=np.uint32),
-                np.zeros((n_cb,), dtype=np.uint32),
-            )
+                np.zeros((shape[0],), dtype=np.uint32), np.zeros((n_cb,), dtype=np.uint32),
+            )  # fmt: skip
             self._sparse_steps[name] = 0
         return self._sparse_ages[name]
 
@@ -478,8 +437,7 @@ class ZipSRMuon:
         o_sub = polar_express_ortho(
             gather_sparse_subtile(upd_u16.view(mx.bfloat16), r_idx, c_idx, mx),
             variant=cfg.polar_express_variant, steps=cfg.ortho_steps,
-            work_dtype=cfg.work_dtype, ortho_method=cfg.ortho_method,
-            ortho_precond=cfg.ortho_precond,
+            work_dtype=cfg.work_dtype, ortho_method=cfg.ortho_method, ortho_precond=cfg.ortho_precond,
         )  # fmt: skip
         if cfg.use_normuon:
             o_sub, v_out = apply_sparse_normuon_post_ortho(
@@ -521,14 +479,9 @@ class ZipSRMuon:
         return p_new
 
     def _run_muon_groups(
-        self,
-        model: Any,
-        muon_g: list[tuple[list[str], Any]],
-        flat_g: dict[str, Any],
-        step_bc: int,
-        mx: Any,
-        tree_unflatten: Any,
-    ) -> None:
+        self, model: Any, muon_g: list[tuple[list[str], Any]],
+        flat_g: dict[str, Any], step_bc: int, mx: Any, tree_unflatten: Any,
+    ) -> None:  # fmt: skip
         while muon_g:
             paths, param = muon_g.pop(0)
             if (grad := _sum_tied_grads(paths, flat_g, mx)) is not None:
@@ -584,29 +537,14 @@ class ZipSRMuon:
         return {"meta": meta, "tensors": tensors, "aux": self.aux_optimizer.state_dict()}
 
     def load_state_dict(self, state: dict[str, Any], *, strict_config: bool = True) -> None:
-        """Fail-closed restore of Muon, optional NorMuon, sparse ages, and aux AdamW."""
-        meta, tensors = state.get("meta"), state.get("tensors")
-        if not isinstance(meta, dict) or not isinstance(tensors, dict):
-            raise ValueError("Invalid ZipSRMuon checkpoint structure")
-        if (
-            meta.get("schema_version") != _MUON_SCHEMA_VERSION
-            or meta.get("format") != _MUON_CKPT_FORMAT
-        ):
-            raise ValueError(f"Unsupported ZipSRMuon checkpoint header: {meta.get('format')!r}")
+        """Fail-closed atomic restore of Muon, NorMuon, sparse ages, and aux AdamW."""
+        meta, parsed = prevalidate_muon_ckpt(state, _MUON_SCHEMA_VERSION, _MUON_CKPT_FORMAT)
         if strict_config and meta.get("config") != dataclasses.asdict(self.config):
             raise ValueError("ZipSRMuon checkpoint config mismatch")
-        new_muon = {
-            n: (tensors[f"muon.{n}.mq"], tensors[f"muon.{n}.ms"]) for n in meta.get("muon_keys", [])
-        }
-        new_nm = {n: tensors[f"normuon.{n}.v"] for n in meta.get("normuon_keys", [])}
         self.aux_optimizer.load_state_dict(state["aux"], strict_config=strict_config)
-        self.muon_state, self.normuon_v = new_muon, new_nm
-        self._muon_weight_bytes = {
-            str(k): int(v) for k, v in (meta.get("weight_bytes") or {}).items()
-        }
-        self._sparse_ages = {
-            k: (np.asarray(v[0], dtype=np.uint32), np.asarray(v[1], dtype=np.uint32))
-            for k, v in (meta.get("sparse_ages") or {}).items()
-        }
-        self._sparse_steps = {str(k): int(v) for k, v in (meta.get("sparse_steps") or {}).items()}
-        self.step_num, self._last_lr = int(meta["step_num"]), float(meta["last_lr"])
+        self.muon_state = parsed["muon_state"]
+        self.normuon_v = parsed["normuon_v"]
+        self._muon_weight_bytes = parsed["weight_bytes"]
+        self._sparse_ages = parsed["sparse_ages"]
+        self._sparse_steps = parsed["sparse_steps"]
+        self.step_num, self._last_lr = parsed["step_num"], parsed["last_lr"]

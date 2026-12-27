@@ -20,6 +20,8 @@ import math
 import re
 from typing import Any
 
+import numpy as np
+
 SCHEMA_VERSION = 1
 SCHEMA_VERSION_V2 = 2
 SUPPORTED_SCHEMA_VERSIONS: tuple[int, ...] = (SCHEMA_VERSION, SCHEMA_VERSION_V2)
@@ -44,7 +46,7 @@ _STRICT_CONFIG_KEYS: tuple[str, ...] = (
 )
 _V2_OPT_CONFIG_DEFAULTS: dict[str, Any] = {
     "emb_state_mode": "fp32",
-    "emb_rowv_min_vocab": 32768,
+    "emb_rowv_min_vocab": 32000,
 }
 
 
@@ -59,10 +61,18 @@ def _validate_base_weights_sha256(raw: Any) -> str | None:
 
 
 def _is_array_like(val: Any, mx: Any) -> bool:
+    if isinstance(val, np.ndarray):
+        return True
     arr_cls = getattr(mx, "array", None)
     if isinstance(arr_cls, type):
         return isinstance(val, arr_cls)
     return hasattr(val, "shape") and hasattr(val, "dtype") and hasattr(val, "size")
+
+
+def _to_mx_array(val: Any, mx: Any) -> Any:
+    if isinstance(val, np.ndarray):
+        return mx.array(val)
+    return val
 
 
 def _pack_tensors(
@@ -218,7 +228,13 @@ def _validate_tensor_meta(
     if shapes.get(tkey) != [int(d) for d in arr.shape]:
         raise ValueError(f"Shape mismatch for {tkey!r}: {arr.shape} != {shapes.get(tkey)}")
     if dtypes.get(tkey) != str(arr.dtype):
-        raise ValueError(f"Dtype mismatch for {tkey!r}: {arr.dtype} != {dtypes.get(tkey)}")
+        np_ok = isinstance(arr, np.ndarray) and dtypes.get(tkey) in (
+            str(arr.dtype),
+            f"mlx.core.{arr.dtype.name}",
+            "bfloat16" if arr.dtype == np.dtype("<u2") else "",
+        )
+        if not np_ok:
+            raise ValueError(f"Dtype mismatch for {tkey!r}: {arr.dtype} != {dtypes.get(tkey)}")
 
 
 def _build_q_state(
@@ -317,13 +333,19 @@ def import_state_dict(
         raise ValueError("state['tensors'] must be a dict")
     header = _validate_meta_header(meta, opt.config, strict_config=strict_config)
     q_keys, fp32_keys, emb_keys, expected = _validate_key_lists(meta, header[0])
+    if emb_keys and not hasattr(opt, "emb_rowv_state"):
+        raise ValueError(
+            "Schema v2 checkpoint contains emb_rowv keys unsupported by ZipSRAdamW; "
+            "restore into ZipSRAdamWMLX(emb_state_mode='row_v_int8_m') instead."
+        )
     if set(tensors.keys()) != expected:
         raise ValueError("Checkpoint tensor keys do not match meta key lists")
     _validate_all_tensors(expected, tensors, meta, mx)
+    mx_tensors = {k: _to_mx_array(v, mx) for k, v in tensors.items()}
     _commit_restored_state(
         opt,
         header,
-        _build_q_state(q_keys, tensors, mx),
-        _build_fp32_state(fp32_keys, tensors, mx),
-        _build_emb_rowv_state(emb_keys, tensors, mx),
+        _build_q_state(q_keys, mx_tensors, mx),
+        _build_fp32_state(fp32_keys, mx_tensors, mx),
+        _build_emb_rowv_state(emb_keys, mx_tensors, mx),
     )

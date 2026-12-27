@@ -21,105 +21,35 @@ from typing import Callable, Optional
 
 import numpy as np
 
-FP32IslandFn = Callable[[str, tuple[int, ...]], Optional[bool]]
+from .arch_tokens import (
+    CAUTIOUS_EXEMPT_SEGMENTS,
+    CONV_3D_REJECT_PREFIXES,
+    CONV_3D_REJECT_SEGMENTS,
+    CONV_3D_REJECT_SUFFIXES,
+    EMB_ROWV_DENY_SEGMENTS,
+    EMB_ROWV_EXACT_SEGMENTS,
+    EMB_ROWV_SUFFIXES,
+    ISLAND_EXACT_SEGMENTS,
+    ISLAND_SUFFIXES,
+    MOE_CONTEXT_SEGMENTS,
+    MOE_PARAM_LEAVES,
+    NORM_SEGMENTS,
+    NORM_SUFFIXES,
+    TOP_OUTPUT_PARENTS,
+)
 
-_ISLAND_EXACT_SEGMENTS: frozenset[str] = frozenset(
-    {
-        "embed_tokens",
-        "tok_embeddings",
-        "word_embeddings",
-        "position_embeddings",
-        "embed_positions",
-        "lm_head",
-        "wte",
-        "wpe",
-        "shared",
-        "norm",
-        "final_norm",
-        "ln_f",
-        "ln_1",
-        "ln_2",
-        "layernorm",
-        "rmsnorm",
-        "input_layernorm",
-        "post_attention_layernorm",
-        "pre_feedforward_layernorm",
-        "post_feedforward_layernorm",
-        "router",
-    }
-)
-_TOP_OUTPUT_PARENTS: frozenset[str] = frozenset(
-    {"model", "transformer", "backbone", "language_model"}
-)
-_CONV_3D_REJECT_SEGMENTS: frozenset[str] = frozenset(
-    {
-        "conv",
-        "conv1",
-        "conv2",
-        "conv1d",
-        "conv2d",
-        "conv3d",
-        "conv_in",
-        "conv_out",
-        "dconv",
-        "dwconv",
-        "short_conv",
-        "patch_embed",
-        "patch_embedding",
-    }
-)
-_CONV_3D_REJECT_PREFIXES: tuple[str, ...] = ("conv_", "dconv_", "dwconv_")
-_CONV_3D_REJECT_SUFFIXES: tuple[str, ...] = ("_conv", "_conv1d", "_conv2d", "_dconv", "_dwconv")
-_MOE_CONTEXT_SEGMENTS: frozenset[str] = frozenset(
-    {"switch_mlp", "experts", "block_sparse_moe", "sparse_moe", "moe"}
-)
-_MOE_PARAM_LEAVES: frozenset[str] = frozenset({"bias", "scales", "biases"})
-_ISLAND_SUFFIXES: tuple[str, ...] = (
-    "_norm",
-    "_layernorm",
-    "_rmsnorm",
-    "_embed",
-    "_embeddings",
-)
-_NORM_SEGMENTS: frozenset[str] = frozenset(
-    {
-        "norm",
-        "final_norm",
-        "ln_f",
-        "ln_1",
-        "ln_2",
-        "layernorm",
-        "rmsnorm",
-        "input_layernorm",
-        "post_attention_layernorm",
-        "pre_feedforward_layernorm",
-        "post_feedforward_layernorm",
-    }
-)
+FP32IslandFn = Callable[[str, tuple[int, ...]], Optional[bool]]
 EMB_ROWV_BLOCK_C: int = 128
 SUPPORTED_EMB_STATE_MODES: tuple[str, ...] = ("fp32", "row_v_int8_m")
-_EMB_ROWV_EXACT_SEGMENTS: frozenset[str] = frozenset(
-    {
-        "embed_tokens",
-        "tok_embeddings",
-        "word_embeddings",
-        "lm_head",
-        "wte",
-        "shared",
-    }
-)
-_EMB_ROWV_SUFFIXES: tuple[str, ...] = ("_embed", "_embeddings")
 
 
 @dataclasses.dataclass(frozen=True)
 class ZipSRConfig:
     """Immutable hyperparameter configuration for ZipSR-MLX AdamW.
 
-    Note: ``cautious_max_scale`` defaults to ``None`` (unbounded block-128 scaling,
-    preserving v0.1.0 0-bit golden vectors). For sparse/RL/noisy fine-tuning, pass
-    ``cautious_max_scale=4.0`` (exact power-of-two ``min_phi=0.25``, healthy ``p=0.50``
-    false-clip probability ``2.08e-9``; ``8.0`` optional; avoid ``2.0`` which clips
-    ``46.5%`` of healthy blocks). ``m_nf4_sr`` stays ``False`` (NF4-RTN) by default.
+    ``cautious_max_scale`` defaults to ``None`` (unbounded block-128 scaling,
+    preserving golden vectors). For sparse/RL/noisy fine-tuning, pass
+    ``cautious_max_scale=4.0`` (``min_phi=0.25``). ``m_nf4_sr`` stays ``False``.
     """
 
     learning_rate: float = 1e-4
@@ -134,7 +64,7 @@ class ZipSRConfig:
     block_size: int = 128
     cautious_max_scale: float | None = None
     emb_state_mode: str = "fp32"
-    emb_rowv_min_vocab: int = 32768
+    emb_rowv_min_vocab: int = 32000
 
     def __post_init__(self) -> None:
         if not (math.isfinite(self.learning_rate) and self.learning_rate >= 0.0):
@@ -150,15 +80,7 @@ class ZipSRConfig:
         if self.n_rounds < 1:
             raise ValueError(f"n_rounds must be >= 1, got {self.n_rounds}")
         if self.cautious_max_scale is not None:
-            if isinstance(self.cautious_max_scale, bool):
-                raise ValueError(
-                    f"cautious_max_scale must be finite and >= 1.0, got bool {self.cautious_max_scale!r}"
-                )
-            cms = float(self.cautious_max_scale)
-            if not (math.isfinite(cms) and cms >= 1.0):
-                raise ValueError(
-                    f"cautious_max_scale must be finite and >= 1.0, got {self.cautious_max_scale}"
-                )
+            _validate_cautious_max_scale(self.cautious_max_scale)
         if self.emb_state_mode not in SUPPORTED_EMB_STATE_MODES:
             raise ValueError(
                 f"emb_state_mode must be one of {SUPPORTED_EMB_STATE_MODES}, "
@@ -172,6 +94,14 @@ class ZipSRConfig:
             raise ValueError(
                 f"emb_rowv_min_vocab must be an int >= 1, got {self.emb_rowv_min_vocab!r}"
             )
+
+
+def _validate_cautious_max_scale(val: float) -> None:
+    if isinstance(val, bool):
+        raise ValueError(f"cautious_max_scale must be finite and >= 1.0, got bool {val!r}")
+    cms = float(val)
+    if not (math.isfinite(cms) and cms >= 1.0):
+        raise ValueError(f"cautious_max_scale must be finite and >= 1.0, got {val}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -261,15 +191,15 @@ def _is_final_output_head(segs: list[str]) -> bool:
         return True
     return (
         len(segs) == 3
-        and segs[0] in _TOP_OUTPUT_PARENTS
+        and segs[0] in TOP_OUTPUT_PARENTS
         and segs[1] == "output"
         and segs[2] in ("weight", "bias")
     )
 
 
 def _is_moe_protected_param(segs: list[str], shape: tuple[int, ...]) -> bool:
-    has_moe_ctx = any(s in _MOE_CONTEXT_SEGMENTS for s in segs[:-1])
-    if segs[-1] in _MOE_PARAM_LEAVES and has_moe_ctx:
+    has_moe_ctx = any(s in MOE_CONTEXT_SEGMENTS for s in segs[:-1])
+    if segs[-1] in MOE_PARAM_LEAVES and has_moe_ctx:
         return True
     if "shared_expert_gate" in segs:
         return True
@@ -280,10 +210,21 @@ def _is_moe_protected_param(segs: list[str], shape: tuple[int, ...]) -> bool:
 
 def _is_conv_3d_path(segs: list[str]) -> bool:
     return any(
-        _segment_matches(s, _CONV_3D_REJECT_SEGMENTS, _CONV_3D_REJECT_SUFFIXES)
-        or s.startswith(_CONV_3D_REJECT_PREFIXES)
+        _segment_matches(s, CONV_3D_REJECT_SEGMENTS, CONV_3D_REJECT_SUFFIXES)
+        or s.startswith(CONV_3D_REJECT_PREFIXES)
         for s in segs
     )
+
+
+def is_cautious_exempt_param(name: str) -> bool:
+    """Return True if an FP32 island param must skip Cautious mean amplification."""
+    low = name.lower()
+    if low == "bias" or low.endswith(".bias"):
+        return True
+    segs = low.split(".")
+    if _is_final_output_head(segs) or _is_conv_3d_path(segs):
+        return True
+    return any(_segment_matches(s, CAUTIOUS_EXEMPT_SEGMENTS, ISLAND_SUFFIXES) for s in segs)
 
 
 def is_fp32_island(
@@ -305,7 +246,7 @@ def is_fp32_island(
         return True
     if _is_final_output_head(segs) or _is_moe_protected_param(segs, shape):
         return True
-    return any(_segment_matches(s, _ISLAND_EXACT_SEGMENTS, _ISLAND_SUFFIXES) for s in segs)
+    return any(_segment_matches(s, ISLAND_EXACT_SEGMENTS, ISLAND_SUFFIXES) for s in segs)
 
 
 def is_no_decay_param(name: str, shape: tuple[int, ...]) -> bool:
@@ -316,13 +257,11 @@ def is_no_decay_param(name: str, shape: tuple[int, ...]) -> bool:
     if low.endswith(".bias") or low == "bias":
         return True
     segs = low.split(".")
-    return any(
-        _segment_matches(s, _NORM_SEGMENTS, ("_norm", "_layernorm", "_rmsnorm")) for s in segs
-    )
+    return any(_segment_matches(s, NORM_SEGMENTS, NORM_SUFFIXES) for s in segs)
 
 
 def should_use_emb_rowv(path: str, shape: tuple[int, ...], cfg: ZipSRConfig) -> bool:
-    """Return True when a 2D embedding weight should route to Mode A emb_rowv."""
+    """Return True when a 2D token embedding weight should route to Mode A emb_rowv."""
     if cfg.emb_state_mode != "row_v_int8_m":
         return False
     if len(shape) != 2 or shape[0] <= 0 or shape[1] <= 0:
@@ -332,8 +271,10 @@ def should_use_emb_rowv(path: str, shape: tuple[int, ...], cfg: ZipSRConfig) -> 
     segs = path.lower().split(".")
     if segs[-1] == "bias" or _is_conv_3d_path(segs):
         return False
-    if any(_segment_matches(s, _NORM_SEGMENTS, ("_norm", "_layernorm", "_rmsnorm")) for s in segs):
+    if any(s in EMB_ROWV_DENY_SEGMENTS for s in segs):
+        return False
+    if any(_segment_matches(s, NORM_SEGMENTS, NORM_SUFFIXES) for s in segs):
         return False
     if _is_final_output_head(segs):
         return True
-    return any(_segment_matches(s, _EMB_ROWV_EXACT_SEGMENTS, _EMB_ROWV_SUFFIXES) for s in segs)
+    return any(_segment_matches(s, EMB_ROWV_EXACT_SEGMENTS, EMB_ROWV_SUFFIXES) for s in segs)

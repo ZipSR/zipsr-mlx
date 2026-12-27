@@ -405,3 +405,84 @@ def load_aligned_safetensors_mmap(
             mm.close()
         os.close(fd)
         raise
+
+
+def _np_to_mx_zero_copy(arr: np.ndarray, st_dtype: str, mx: Any) -> Any:
+    view_arr = mx.array(arr)
+    if st_dtype == "BF16":
+        return view_arr.view(mx.bfloat16)
+    return view_arr
+
+
+def save_optimizer_safetensors(
+    opt: Any,
+    path: str | Path,
+    *,
+    base_weights_sha256: str | None = None,
+    align_bytes: int = TENSOR_ALIGN_BYTES,
+    shard_pad_bytes: int = PAGE_ALIGN_BYTES,
+) -> dict[str, Any]:
+    """Save ZipSRAdamW / ZipSRAdamWMLX (Schema v1/v2) or ZipSRMuon state to aligned safetensors."""
+    try:
+        state = opt.state_dict(base_weights_sha256=base_weights_sha256)
+    except TypeError:
+        state = opt.state_dict()
+    meta_json = json.dumps(state["meta"], sort_keys=True, separators=(",", ":"))
+    meta_kv: dict[str, str] = {"zipsr_meta_json": meta_json}
+    tensors: dict[str, Any] = dict(state["tensors"])
+    if "aux" in state:
+        aux_state = state["aux"]
+        meta_kv["zipsr_aux_meta_json"] = json.dumps(
+            aux_state["meta"], sort_keys=True, separators=(",", ":")
+        )
+        for k, v in aux_state["tensors"].items():
+            tensors[f"aux::{k}"] = v
+    return save_aligned_safetensors(
+        path,
+        tensors,
+        metadata=meta_kv,
+        align_bytes=align_bytes,
+        shard_pad_bytes=shard_pad_bytes,
+    )
+
+
+def _unpack_safetensors_payload(
+    ckpt: AlignedMmapCheckpoint, mx: Any
+) -> dict[str, Any]:
+    main_t: dict[str, Any] = {}
+    aux_t: dict[str, Any] = {}
+    for k, np_arr in ckpt.tensors.items():
+        mx_arr = _np_to_mx_zero_copy(np_arr, ckpt.tensor_dtypes.get(k, ""), mx)
+        if k.startswith("aux::"):
+            aux_t[k[5:]] = mx_arr
+        else:
+            main_t[k] = mx_arr
+    all_mx = [*main_t.values(), *aux_t.values()]
+    if all_mx and callable(getattr(mx, "eval", None)):
+        mx.eval(*all_mx)
+    meta = json.loads(ckpt.metadata["zipsr_meta_json"])
+    if "zipsr_aux_meta_json" in ckpt.metadata:
+        return {
+            "meta": meta,
+            "tensors": main_t,
+            "aux": {"meta": json.loads(ckpt.metadata["zipsr_aux_meta_json"]), "tensors": aux_t},
+        }
+    return {"meta": meta, "tensors": main_t}
+
+
+def load_optimizer_safetensors(
+    opt: Any,
+    path: str | Path,
+    *,
+    strict_config: bool = True,
+    verify_sha256: bool = True,
+) -> dict[str, str]:
+    """Load aligned safetensors checkpoint zero-copy into ZipSRAdamW, ZipSRAdamWMLX, or ZipSRMuon."""
+    from ._shared import import_mx
+
+    mx = import_mx()
+    with load_aligned_safetensors_mmap(path, verify_sha256=verify_sha256) as ckpt:
+        if "zipsr_meta_json" not in ckpt.metadata:
+            raise ValueError("Missing 'zipsr_meta_json' metadata in optimizer safetensors")
+        opt.load_state_dict(_unpack_safetensors_payload(ckpt, mx), strict_config=strict_config)
+        return dict(ckpt.metadata)

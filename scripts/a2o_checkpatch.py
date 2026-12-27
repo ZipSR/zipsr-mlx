@@ -50,6 +50,7 @@ ALL_RULES: frozenset[str] = frozenset(
         "A2O-E06",
         "A2O-E07",
         "A2O-E08",
+        "A2O-E09",
         "A2O-W01",
         "A2O-W02",
         "A2O-W03",
@@ -57,7 +58,30 @@ ALL_RULES: frozenset[str] = frozenset(
     }
 )
 FORBIDDEN_INLINE_IGNORES: frozenset[str] = frozenset(
-    {"A2O-E01", "A2O-E02", "A2O-E03", "A2O-E04", "A2O-E05"}
+    {"A2O-E01", "A2O-E02", "A2O-E03", "A2O-E04", "A2O-E05", "A2O-E09"}
+)
+ZERO_BASELINE_EXEMPT_RULES: frozenset[str] = frozenset({"A2O-E05", "A2O-E09"})
+ANTIMOCK_BOUNDARY_ENUM: frozenset[str] = frozenset(
+    {"PLATFORM_PROBE", "OPTIONAL_IMPORT", "CLOCK_PERF", "IO_CORRUPTION"}
+)
+_ANTIMOCK_BOUNDARY_RE = re.compile(r"#\s*antimock-boundary:\s*([A-Za-z0-9_]+)")
+_FOSSIL_TEST_FN_RE = re.compile(
+    r"(?i)^test_(?:.*_)?(?:v\d+_|fix_|reg\d+_|m4_reg\d*|wi\d+_|mocked_|mock_)"
+)
+_FORBIDDEN_CORE_FAKE_CLASS_RE = re.compile(
+    r"(?i)^_?(?:[A-Za-z0-9_]*(?:Fake|Dummy|Mock)[A-Za-z0-9_]*|"
+    r"Stub(?:Array|Tensor|Arr|Opt|Optimizer|Mlx|Kernel|Primitive|Stream|Buffer|Metal|Device)[A-Za-z0-9_]*)$"
+)
+_STUB_CLASS_RE = re.compile(r"^_?Stub[A-Za-z0-9_]*")
+_FORBIDDEN_MOCK_OBJ_NAMES: frozenset[str] = frozenset(
+    {"MagicMock", "Mock", "AsyncMock", "create_autospec", "FakeTensorMode"}
+)
+_PATCH_ATTR_NAMES: frozenset[str] = frozenset({"patch", "object", "dict", "multiple"})
+_MOCK_ASSERT_METHOD_PREFIX = "assert_called"
+_MOCK_ASSERT_ATTRS: frozenset[str] = frozenset({"call_count", "call_args", "call_args_list"})
+_FLAG_ASSERT_NAMES: frozenset[str] = frozenset({"called", "call_count"})
+_REAL_ASSERT_CALL_TAILS: frozenset[str] = frozenset(
+    {"assert_close", "equal", "allclose", "isclose", "raises", "warns"}
 )
 REQUIRED_MANIFEST_KEYS: tuple[str, ...] = (
     "owner",
@@ -150,6 +174,12 @@ class Config:
     triton_fn_hard_loc: int
     max_elif_chain: int
     fossil_test_regex: re.Pattern[str]
+    cpp_soft_loc: int = 600
+    cpp_hard_loc: int = 800
+    metal_soft_loc: int = 1300
+    metal_hard_loc: int = 1600
+    max_stubs_per_optional_dep_file: int = 3
+    optional_dep_allowlist: frozenset[str] = frozenset()
 
 
 def _parse_iso_date(raw: str, ctx: str) -> dt.date:
@@ -195,11 +225,25 @@ def load_config(config_path: Path, repo_root: Path | None) -> Config:
     compat = raw.get("compat_exceptions", {})
     if not isinstance(compat, dict):
         raise CheckpatchFatalError("Config `[compat_exceptions]` must be a table")
+    antimock = raw.get("antimock", {})
+    if not isinstance(antimock, dict):
+        raise CheckpatchFatalError("Config `[antimock]` must be a table")
+    allow_raw = antimock.get("optional_dep_allowlist", [])
+    if not isinstance(allow_raw, list) or not all(isinstance(x, str) for x in allow_raw):
+        raise CheckpatchFatalError("`[antimock].optional_dep_allowlist` must be a list of strings")
+    for rel_item in allow_raw:
+        if not rel_item.startswith("tests/cpu/boundary/"):
+            raise CheckpatchFatalError(
+                f"`[antimock].optional_dep_allowlist` only permits tests/cpu/boundary/: {rel_item}"
+            )
+    max_stubs = int(antimock.get("max_stubs_per_optional_dep_file", 3))
+    if max_stubs < 0:
+        raise CheckpatchFatalError("`[antimock].max_stubs_per_optional_dep_file` must be >= 0")
 
     fossil_pat_raw = str(
         th.get(
             "fossil_test_regex",
-            r"^test_(v\d+|m\d{2}|rc\d+|rt\d+|wave\d+|patch\d+|pr\d{3,}|p\d+_|pathA|redteam)",
+            r"(?i)(?:(?:^|_)(?:v\d+|phase\d*|gate\d*|audit|fix|reg\d+|m4_reg\d*|stage\d*|wi\d+|redteam|wave\d+|patch\d+|rc\d+|rt\d+|pr\d{3,}|p\d+|path[a-z])(?:_|\.|(?=\d)|$)|_mock\.py$)",
         )
     )
     try:
@@ -245,6 +289,12 @@ def load_config(config_path: Path, repo_root: Path | None) -> Config:
         triton_fn_hard_loc=int(th.get("triton_fn_hard_loc", 240)),
         max_elif_chain=int(th.get("max_elif_chain", 4)),
         fossil_test_regex=fossil_re,
+        cpp_soft_loc=int(th.get("cpp_soft_loc", 600)),
+        cpp_hard_loc=int(th.get("cpp_hard_loc", 800)),
+        metal_soft_loc=int(th.get("metal_soft_loc", 1300)),
+        metal_hard_loc=int(th.get("metal_hard_loc", 1600)),
+        max_stubs_per_optional_dep_file=max_stubs,
+        optional_dep_allowlist=frozenset(allow_raw),
     )
 
 
@@ -1298,6 +1348,273 @@ def _check_canonical_dirs(cfg: Config) -> list[Finding]:
     return findings
 
 
+def _is_mock_assert_node(stmt: ast.AST) -> bool:
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        fn = stmt.value.func
+        return isinstance(fn, ast.Attribute) and fn.attr.startswith(_MOCK_ASSERT_METHOD_PREFIX)
+    if isinstance(stmt, ast.Assert):
+        for sub in ast.walk(stmt.test):
+            if isinstance(sub, ast.Attribute) and sub.attr in _MOCK_ASSERT_ATTRS:
+                return True
+        if isinstance(stmt.test, ast.Compare) and isinstance(stmt.test.left, ast.Name):
+            if stmt.test.left.id in _FLAG_ASSERT_NAMES:
+                return True
+    return False
+
+
+def _is_real_assert_call(node: ast.Call) -> bool:
+    fn = node.func
+    if isinstance(fn, ast.Attribute):
+        return fn.attr in _REAL_ASSERT_CALL_TAILS
+    if isinstance(fn, ast.Name):
+        return fn.id in _REAL_ASSERT_CALL_TAILS
+    return False
+
+
+def _collect_local_assert_helpers(tree: ast.Module) -> set[str]:
+    helpers: set[str] = set()
+    for stmt in tree.body:
+        if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if stmt.name.startswith("test_"):
+            continue
+        for sub in ast.walk(stmt):
+            if isinstance(sub, ast.Assert) and not _is_mock_assert_node(sub):
+                helpers.add(stmt.name)
+                break
+            if isinstance(sub, ast.Call) and _is_real_assert_call(sub):
+                helpers.add(stmt.name)
+                break
+    return helpers
+
+
+def _audit_test_ast_antimock(
+    tree: ast.Module, rel_path: str, cfg: Config, *, source: str = ""
+) -> list[Finding]:
+    """Audit a single `test_*.py` AST against anti-mock rules AM-1..AM-5 (`A2O-E09`)."""
+    findings: list[Finding] = []
+    rel_norm = rel_path.replace("\\", "/")
+    allowlisted = rel_norm in cfg.optional_dep_allowlist
+    stub_count = 0
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            mod = node.module
+            for alias in node.names:
+                nm = alias.name
+                if nm in _FORBIDDEN_MOCK_OBJ_NAMES or (
+                    mod == "torch._subclasses.fake_tensor" and nm == "FakeTensorMode"
+                ):
+                    findings.append(
+                        Finding(
+                            "A2O-E09",
+                            "ERROR",
+                            rel_norm,
+                            node.lineno,
+                            f"AM-1:{nm}",
+                            f"AM-1 forbidden mock import `{nm}` in {rel_norm}",
+                        )
+                    )
+                elif mod == "unittest.mock" and nm == "patch" and not allowlisted:
+                    findings.append(
+                        Finding(
+                            "A2O-E09",
+                            "ERROR",
+                            rel_norm,
+                            node.lineno,
+                            "AM-1:patch",
+                            f"AM-1 forbidden `unittest.mock.patch` outside allowlist in {rel_norm}",
+                        )
+                    )
+        elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_MOCK_OBJ_NAMES:
+            findings.append(
+                Finding(
+                    "A2O-E09",
+                    "ERROR",
+                    rel_norm,
+                    node.lineno,
+                    f"AM-1:{node.id}",
+                    f"AM-1 forbidden mock symbol `{node.id}` in {rel_norm}",
+                )
+            )
+        elif isinstance(node, ast.Attribute) and node.attr in _FORBIDDEN_MOCK_OBJ_NAMES:
+            findings.append(
+                Finding(
+                    "A2O-E09",
+                    "ERROR",
+                    rel_norm,
+                    node.lineno,
+                    f"AM-1:{node.attr}",
+                    f"AM-1 forbidden mock attribute `{node.attr}` in {rel_norm}",
+                )
+            )
+
+        if isinstance(node, ast.ClassDef):
+            if _FORBIDDEN_CORE_FAKE_CLASS_RE.match(node.name):
+                findings.append(
+                    Finding(
+                        "A2O-E09",
+                        "ERROR",
+                        rel_norm,
+                        node.lineno,
+                        f"AM-2:{node.name}",
+                        f"AM-2 forbidden fake core class `{node.name}` in {rel_norm}",
+                    )
+                )
+            elif _STUB_CLASS_RE.match(node.name):
+                stub_count += 1
+
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Name) and fn.id in {"SimpleNamespace", "patch"}:
+                stub_count += 1
+            elif isinstance(fn, ast.Attribute):
+                owner = fn.value.id if isinstance(fn.value, ast.Name) else ""
+                if owner == "monkeypatch" and fn.attr in {"setattr", "setitem"}:
+                    stub_count += 1
+                elif owner == "patch" and fn.attr in _PATCH_ATTR_NAMES:
+                    stub_count += 1
+                elif owner == "types" and fn.attr == "SimpleNamespace":
+                    stub_count += 1
+                elif owner == "mock" and fn.attr == "patch":
+                    stub_count += 1
+
+    if not allowlisted and stub_count > 0:
+        findings.append(
+            Finding(
+                "A2O-E09",
+                "ERROR",
+                rel_norm,
+                1,
+                "AM-3:stub_disallowed",
+                f"AM-3 found {stub_count} stub primitive(s) outside optional_dep_allowlist",
+            )
+        )
+    elif allowlisted:
+        if stub_count > cfg.max_stubs_per_optional_dep_file:
+            findings.append(
+                Finding(
+                    "A2O-E09",
+                    "ERROR",
+                    rel_norm,
+                    1,
+                    "AM-3:stub_cap",
+                    f"AM-3 found {stub_count} stub primitive(s) > cap {cfg.max_stubs_per_optional_dep_file}",
+                )
+            )
+        if stub_count > 0:
+            tags = _ANTIMOCK_BOUNDARY_RE.findall(source)
+            if not tags or any(t not in ANTIMOCK_BOUNDARY_ENUM for t in tags):
+                findings.append(
+                    Finding(
+                        "A2O-E09",
+                        "ERROR",
+                        rel_norm,
+                        1,
+                        "AM-3:missing_boundary",
+                        f"AM-3 missing/invalid `# antimock-boundary: <ENUM>` for {tags or 'none'}",
+                    )
+                )
+
+    assert_helpers = _collect_local_assert_helpers(tree)
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not node.name.startswith("test_"):
+            continue
+        m_asserts = 0
+        v_asserts = 0
+        calls_helper = False
+        for sub in ast.walk(node):
+            if _is_mock_assert_node(sub):
+                m_asserts += 1
+            elif isinstance(sub, ast.Assert):
+                v_asserts += 1
+            elif isinstance(sub, ast.Call):
+                if _is_real_assert_call(sub):
+                    v_asserts += 1
+                elif isinstance(sub.func, ast.Name) and sub.func.id in assert_helpers:
+                    calls_helper = True
+        if m_asserts > 0 and v_asserts == 0 and not calls_helper:
+            findings.append(
+                Finding(
+                    "A2O-E09",
+                    "ERROR",
+                    rel_norm,
+                    node.lineno,
+                    f"AM-4:{node.name}",
+                    f"AM-4 tautological mock-only test `{node.name}` ({m_asserts} mock assert, 0 real assert)",
+                )
+            )
+        elif v_asserts == 0 and not calls_helper:
+            findings.append(
+                Finding(
+                    "A2O-E09",
+                    "ERROR",
+                    rel_norm,
+                    node.lineno,
+                    f"AM-5:{node.name}",
+                    f"AM-5 empty/vacuous test `{node.name}` has 0 real assertions",
+                )
+            )
+    return findings
+
+
+def _count_native_logical_loc(source: str) -> int:
+    """Count non-blank, non-comment logical lines for C/C++/Metal files."""
+    no_block = re.sub(r"/\*.*?\*/", "", source, flags=re.DOTALL)
+    count = 0
+    for raw_line in no_block.splitlines():
+        code = raw_line.split("//", 1)[0].strip()
+        if code:
+            count += 1
+    return count
+
+
+def _check_native_loc(cfg: Config) -> list[Finding]:
+    """Extend A2O-E07/A2O-W01 LOC checks to .cpp/.hpp and .metal sources under package_root."""
+    findings: list[Finding] = []
+    exts = (".cpp", ".hpp", ".metal")
+    for path in sorted(cfg.package_root.rglob("*")):
+        if not path.is_file() or path.suffix not in exts:
+            continue
+        rel_pkg = path.relative_to(cfg.package_root).as_posix()
+        if _in_staging(rel_pkg, cfg.staging_dir_name):
+            continue
+        rel_repo = path.relative_to(cfg.repo_root).as_posix()
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise CheckpatchFatalError(f"Failed to read native source {rel_repo}: {exc}") from exc
+        logical_loc = _count_native_logical_loc(text)
+        is_metal = path.suffix == ".metal"
+        soft_cap = cfg.metal_soft_loc if is_metal else cfg.cpp_soft_loc
+        hard_cap = cfg.metal_hard_loc if is_metal else cfg.cpp_hard_loc
+        if logical_loc > hard_cap:
+            findings.append(
+                Finding(
+                    "A2O-E07",
+                    "ERROR",
+                    rel_repo,
+                    1,
+                    "native_hard_loc",
+                    f"Logical LOC {logical_loc} exceeds hard cap {hard_cap}",
+                )
+            )
+        elif logical_loc > soft_cap:
+            findings.append(
+                Finding(
+                    "A2O-W01",
+                    "WARN",
+                    rel_repo,
+                    1,
+                    "native_soft_loc",
+                    f"Logical LOC {logical_loc} exceeds soft cap {soft_cap}",
+                )
+            )
+    return findings
+
+
 def run_checks(cfg: Config, today: dt.date) -> list[Finding]:
     findings: list[Finding] = []
     trees: dict[str, ast.Module] = {}
@@ -1319,16 +1636,16 @@ def run_checks(cfg: Config, today: dt.date) -> list[Finding]:
         generated_map[rel] = marked_gen
         metrics_map[rel] = (line_counts, logical_loc, total_tokens)
 
-    # Also validate syntax + directives across tests/.
+    # Also validate syntax + directives + fossil/anti-mock gates across tests/.
     for test_path in _iter_py_files(cfg.tests_root):
         t_rel = test_path.relative_to(cfg.repo_root).as_posix()
         try:
             t_src = test_path.read_text(encoding="utf-8")
-            ast.parse(t_src, filename=t_rel)
+            t_tree = ast.parse(t_src, filename=t_rel)
         except (OSError, UnicodeDecodeError, SyntaxError) as exc:
             raise CheckpatchFatalError(f"Syntax/read error in {t_rel}: {exc}") from exc
         _parse_directives(t_src, t_rel, today)
-        if cfg.fossil_test_regex.match(test_path.name):
+        if cfg.fossil_test_regex.search(test_path.name):
             findings.append(
                 Finding(
                     "A2O-E05",
@@ -1339,9 +1656,26 @@ def run_checks(cfg: Config, today: dt.date) -> list[Finding]:
                     f"Fossil version/milestone/patch test filename: {test_path.name}",
                 )
             )
+        if test_path.name.startswith("test_") and test_path.suffix == ".py":
+            for node in ast.walk(t_tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if _FOSSIL_TEST_FN_RE.search(node.name):
+                        findings.append(
+                            Finding(
+                                "A2O-E05",
+                                "ERROR",
+                                t_rel,
+                                node.lineno,
+                                f"fossil_fn:{node.name}",
+                                f"Fossil test function name: {node.name}",
+                            )
+                        )
+            findings.extend(_audit_test_ast_antimock(t_tree, t_rel, cfg, source=t_src))
 
     # A2O-E01: PUBLIC_ABI snapshot verification.
     findings.extend(_check_abi_e01(trees, cfg))
+    # A2O-E07/W01: Native C++/Metal logical LOC verification.
+    findings.extend(_check_native_loc(cfg))
 
     # A2O-E06: Single canonical subsystem tree.
     findings.extend(_check_canonical_dirs(cfg))
@@ -1619,6 +1953,85 @@ def _render_text(
     return "\n".join(lines)
 
 
+def _run_plant_fault_selftest() -> int:
+    """Plant synthetic faults for every rule A2O-E01..A2O-E09 and verify 100% detection."""
+    import tempfile
+
+    expected_rules = {f"A2O-E0{i}" for i in range(1, 10)}
+    with tempfile.TemporaryDirectory(prefix="a2o_cp_fault_") as td:
+        root = Path(td)
+        pkg = root / "src" / "demo_pkg"
+        (pkg / "core").mkdir(parents=True)
+        (pkg / "kernels" / "sub" / "kernels").mkdir(parents=True)
+        (pkg / "staging" / "exp_feat").mkdir(parents=True)
+        (root / "tests").mkdir(parents=True)
+        (root / "docs").mkdir(parents=True)
+        (root / "docs" / "PUBLIC_ABI.json").write_text(
+            json.dumps({"top_level_all": ["missing_sym"], "top_level_exports": {}}),
+            encoding="utf-8",
+        )
+        (pkg / "__init__.py").write_text('__all__ = ["other_sym"]\n', encoding="utf-8")
+        (pkg / "core" / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "core" / "bad_core.py").write_text(
+            "from ..kernels import k_mod\n"
+            "from ..staging import st_mod\n"
+            + "\n".join(f"x_{i} = {i}" for i in range(12))
+            + "\n",
+            encoding="utf-8",
+        )
+        (pkg / "kernels" / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "kernels" / "k_mod.py").write_text("from ..core import bad_core\n", encoding="utf-8")
+        (pkg / "kernels" / "shim.py").write_text("from ..core import bad_core\n", encoding="utf-8")
+        (pkg / "kernels" / "big.cpp").write_text(
+            "\n".join(f"int v_{i} = {i};" for i in range(805)) + "\n", encoding="utf-8"
+        )
+        (pkg / "staging" / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "staging" / "st_mod.py").write_text("VAL = 1\n", encoding="utf-8")
+        (root / "tests" / "test_v099_fake.py").write_text(
+            "from types import SimpleNamespace\n"
+            "from unittest.mock import MagicMock\n"
+            "class _EmbFakeArray:\n    pass\n"
+            "def test_fix_mlx1_bad() -> None:\n    pass\n"
+            "def test_taut(m) -> None:\n    m.assert_called_once()\n"
+            "def test_mm() -> None:\n    x = MagicMock()\n    y = SimpleNamespace(a=1)\n    assert x is not None and y.a == 1\n",
+            encoding="utf-8",
+        )
+        cfg_file = root / ".a2o-checkpatch.toml"
+        cfg_file.write_text(
+            'package_root = "src/demo_pkg"\n'
+            'tests_root = "tests"\n'
+            'public_abi_snapshot = "docs/PUBLIC_ABI.json"\n'
+            'staging_dir = "staging"\n'
+            "[layers]\n"
+            'layer0_dirs = ["core"]\n'
+            'layer1_dirs = ["kernels"]\n'
+            "[thresholds]\n"
+            "core_soft_loc = 5\n"
+            "core_hard_loc = 10\n"
+            "cpp_soft_loc = 600\n"
+            "cpp_hard_loc = 800\n"
+            "metal_soft_loc = 1300\n"
+            "metal_hard_loc = 1600\n",
+            encoding="utf-8",
+        )
+        cfg = load_config(cfg_file, root)
+        found = run_checks(cfg, dt.date(2026, 12, 28))
+        rules_hit = {f.rule for f in found if f.rule in expected_rules}
+        am_hits = {
+            tag
+            for f in found
+            if f.rule == "A2O-E09"
+            for tag in ("AM-1", "AM-2", "AM-3", "AM-4", "AM-5")
+            if tag in f.message
+        }
+        all_ok = (rules_hit == expected_rules) and (len(am_hits) == 5)
+        print(
+            f"PLANT_FAULT_DETECTED={len(rules_hit)}/9 "
+            f"rules={','.join(sorted(rules_hit))} am={','.join(sorted(am_hits))}"
+        )
+        return 1 if all_ok else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="A2O Labs pure-stdlib checkpatch gate")
     parser.add_argument("--config", default=".a2o-checkpatch.toml")
@@ -1628,8 +2041,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--write-baseline", action="store_true")
     parser.add_argument("--ratchet", action="store_true")
     parser.add_argument("--strict", action="store_true")
+    parser.add_argument("--plant-fault", action="store_true")
     parser.add_argument("--format", choices=("text", "json"), default="text")
     args = parser.parse_args(argv)
+
+    if args.plant_fault:
+        return _run_plant_fault_selftest()
 
     try:
         today = (
@@ -1676,6 +2093,14 @@ def main(argv: list[str] | None = None) -> int:
                 raise CheckpatchFatalError(f"Invalid baseline JSON schema in {base_path}")
             cur_fps: dict[str, int] = summary["fingerprints"]
             old_fps: dict[str, int] = base_data["fingerprints"]
+            for fp, cnt in sorted(old_fps.items()):
+                if int(cnt) <= 0:
+                    continue
+                for zrule in ZERO_BASELINE_EXEMPT_RULES:
+                    if fp.startswith(f"{zrule}|"):
+                        raise CheckpatchFatalError(
+                            f"Zero-exemption rule {zrule} is forbidden in baseline: {fp}"
+                        )
             for fp in sorted(set(cur_fps) | set(old_fps)):
                 c = int(cur_fps.get(fp, 0))
                 o = int(old_fps.get(fp, 0))

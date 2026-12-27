@@ -159,6 +159,12 @@
           "has_default": true,
           "kind": "KEYWORD_ONLY",
           "name": "eval_chunk_size"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "fp32_island_cautious"
         }
       ]
     },
@@ -245,10 +251,16 @@
           "name": "emb_state_mode"
         },
         {
-          "default_canonical": "32768",
+          "default_canonical": "32000",
           "has_default": true,
           "kind": "KEYWORD_ONLY",
           "name": "emb_rowv_min_vocab"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_batch_primitive"
         }
       ]
     },
@@ -329,7 +341,7 @@
           "name": "emb_state_mode"
         },
         {
-          "default_canonical": "32768",
+          "default_canonical": "32000",
           "has_default": true,
           "kind": "POSITIONAL_OR_KEYWORD",
           "name": "emb_rowv_min_vocab"

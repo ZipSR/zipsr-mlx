@@ -19,11 +19,13 @@ import importlib.resources
 import importlib.util
 import inspect
 import re
+import warnings
 from typing import Any
 
 from ..core.policy import StepScalars, ZipSRConfig, compute_cautious_min_phi
 
 _KERNEL_CACHE: dict[str, Any] = {}
+_WARNED_NO_COMPILE_OPTIONS: bool = False
 
 
 def metal_kernels_available() -> bool:
@@ -97,6 +99,18 @@ def _supports_compile_options(mx: Any) -> bool:
         return "compile_options" in (getattr(fn, "__doc__", None) or "")
 
 
+def _warn_no_compile_options() -> None:
+    global _WARNED_NO_COMPILE_OPTIONS
+    if not _WARNED_NO_COMPILE_OPTIONS:
+        _WARNED_NO_COMPILE_OPTIONS = True
+        warnings.warn(
+            "mx.fast.metal_kernel lacks compile_options math_mode='safe'; "
+            "falling back to #pragma STDC FP_CONTRACT OFF guard only.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
+
 def _compile_cached(
     cache_key: str,
     input_names: list[str],
@@ -119,8 +133,10 @@ def _compile_cached(
         try:
             compiled = mx.fast.metal_kernel(**kwargs, compile_options={"math_mode": "safe"})
         except (TypeError, ValueError):
+            _warn_no_compile_options()
             compiled = mx.fast.metal_kernel(**kwargs)
     else:
+        _warn_no_compile_options()
         compiled = mx.fast.metal_kernel(**kwargs)
     _KERNEL_CACHE[cache_key] = compiled
     return compiled
@@ -209,19 +225,12 @@ def get_adamw_kernel(*, bf16_grad: bool = False) -> Any:
     return _compile_cached(
         cache_key,
         [
-            "p_in",
-            "g_in",
-            "mq_in",
-            "ms_in",
-            "vq_in",
-            "vs_in",
-            "dims_seed_flags",
-            "fparams",
-            "step_u",
+            "p_in", "g_in", "mq_in", "ms_in", "vq_in", "vs_in",
+            "dims_seed_flags", "fparams", "step_u",
         ],
         ["p_out", "mq_out", "ms_out", "vq_out", "vs_out"],
         body,
-    )
+    )  # fmt: skip
 
 
 def _validate_adamw_inputs(
@@ -261,8 +270,7 @@ def _validate_adamw_inputs(
 
 def build_adamw_fparams(scalars: StepScalars, cfg: ZipSRConfig, mx: Any) -> Any:
     """Build reusable 11-element FP32 parameter vector for one optimizer step."""
-    min_phi = compute_cautious_min_phi(cfg.cautious_max_scale, cfg.block_size)
-    vals = [*scalars.as_fparams_list(), min_phi]
+    vals = [*scalars.as_fparams_list(), compute_cautious_min_phi(cfg.cautious_max_scale, cfg.block_size)]
     arr_fn = getattr(mx, "array", None)
     return arr_fn(vals, dtype=mx.float32) if callable(arr_fn) else vals
 
@@ -270,43 +278,25 @@ def build_adamw_fparams(scalars: StepScalars, cfg: ZipSRConfig, mx: Any) -> Any:
 def build_adamw_dims_seed_flags(numel: int, seed: int, cfg: ZipSRConfig, mx: Any) -> Any:
     """Build cached 6-element uint32 static metadata array for a parameter."""
     vals = [
-        numel,
-        seed & 0xFFFFFFFF,
-        (seed >> 32) & 0xFFFFFFFF,
-        1 if cfg.use_cautious else 0,
-        1 if cfg.m_nf4_sr else 0,
-        cfg.n_rounds,
-    ]
+        numel, seed & 0xFFFFFFFF, (seed >> 32) & 0xFFFFFFFF,
+        1 if cfg.use_cautious else 0, 1 if cfg.m_nf4_sr else 0, cfg.n_rounds,
+    ]  # fmt: skip
     arr_fn = getattr(mx, "array", None)
     return arr_fn(vals, dtype=mx.uint32) if callable(arr_fn) else vals
 
 
 def build_adamw_step_u(step: int, is_first: bool, mx: Any) -> Any:
     """Build reusable 3-element uint32 step-counter vector shared across all trunk leaves."""
-    vals = [
-        step & 0xFFFFFFFF,
-        (step >> 32) & 0xFFFFFFFF,
-        1 if is_first else 0,
-    ]
+    vals = [step & 0xFFFFFFFF, (step >> 32) & 0xFFFFFFFF, 1 if is_first else 0]
     arr_fn = getattr(mx, "array", None)
     return arr_fn(vals, dtype=mx.uint32) if callable(arr_fn) else vals
 
 
 def launch_adamw_block128(
-    p_u16: Any,
-    g_f32: Any,
-    q_state: tuple[Any, Any, Any, Any],
-    *,
-    numel: int,
-    scalars: StepScalars,
-    seed: int,
-    step: int,
-    is_first: bool,
-    cfg: ZipSRConfig,
-    fparams: Any | None = None,
-    dims_seed_flags: Any | None = None,
-    step_u: Any | None = None,
-) -> tuple[Any, Any, Any, Any, Any]:
+    p_u16: Any, g_f32: Any, q_state: tuple[Any, Any, Any, Any], *, numel: int,
+    scalars: StepScalars, seed: int, step: int, is_first: bool, cfg: ZipSRConfig,
+    fparams: Any | None = None, dims_seed_flags: Any | None = None, step_u: Any | None = None,
+) -> tuple[Any, Any, Any, Any, Any]:  # fmt: skip
     """Launch one 64t block-128 ZipSR-AdamW step on Metal (native BF16 or FP32 grad)."""
     mx = _import_mlx()
     is_bf16_g = getattr(g_f32, "dtype", None) == mx.bfloat16
@@ -447,60 +437,33 @@ def get_emb_rowv_kernel(*, bf16_grad: bool = False) -> Any:
     return _compile_cached(
         cache_key,
         [
-            "p_in",
-            "g_in",
-            "v_row_in",
-            "m_q_in",
-            "m_sc_in",
-            "dims_seed_flags",
-            "fparams",
-            "step_u",
+            "p_in", "g_in", "v_row_in", "m_q_in", "m_sc_in",
+            "dims_seed_flags", "fparams", "step_u",
         ],
         ["p_out", "v_row_out", "m_q_out", "m_sc_out"],
         body,
-    )
+    )  # fmt: skip
 
 
 def build_emb_rowv_fparams(scalars: StepScalars, cols: int, mx: Any) -> Any:
     """Build 10-element FP32 scalar vector for Mode A dense emb_rowv Metal kernel."""
     vals = [
-        scalars.lr,
-        scalars.beta1,
-        scalars.one_m_beta1,
-        scalars.beta2,
-        scalars.one_m_beta2,
-        scalars.inv_bc1,
-        scalars.inv_sqrt_bc2,
-        scalars.eps,
-        scalars.lr_wd_host,
-        1.0 / float(cols),
-    ]
+        scalars.lr, scalars.beta1, scalars.one_m_beta1, scalars.beta2, scalars.one_m_beta2,
+        scalars.inv_bc1, scalars.inv_sqrt_bc2, scalars.eps, scalars.lr_wd_host, 1.0 / float(cols),
+    ]  # fmt: skip
     arr_fn = getattr(mx, "array", None)
     return arr_fn(vals, dtype=mx.float32) if callable(arr_fn) else vals
 
 
 def build_emb_rowv_dims_seed_flags(
-    rows: int,
-    cols: int,
-    seed: int,
-    is_first: bool,
-    cfg: ZipSRConfig,
-    mx: Any,
-    *,
-    in_place_donated: bool = False,
-) -> Any:
+    rows: int, cols: int, seed: int, is_first: bool, cfg: ZipSRConfig, mx: Any,
+    *, in_place_donated: bool = False,
+) -> Any:  # fmt: skip
     """Build 8-element uint32 metadata array for Mode A dense emb_rowv Metal kernel."""
-    n_blk = (cols + 127) // 128
     vals = [
-        rows,
-        cols,
-        n_blk,
-        seed & 0xFFFFFFFF,
-        (seed >> 32) & 0xFFFFFFFF,
-        1 if is_first else 0,
-        cfg.n_rounds,
-        1 if in_place_donated else 0,
-    ]
+        rows, cols, (cols + 127) // 128, seed & 0xFFFFFFFF, (seed >> 32) & 0xFFFFFFFF,
+        1 if is_first else 0, cfg.n_rounds, 1 if in_place_donated else 0,
+    ]  # fmt: skip
     arr_fn = getattr(mx, "array", None)
     return arr_fn(vals, dtype=mx.uint32) if callable(arr_fn) else vals
 

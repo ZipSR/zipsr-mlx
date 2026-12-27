@@ -20,10 +20,72 @@ from typing import Any
 
 import numpy as np
 
+from ..core.arch_tokens import ATTN_DENY_SEGS, FFN_ALLOW_SEGS, NON_FFN_SENSITIVE_SEGS
 from ..core.muon_oracle import step_muon_sparse_tile_bf16_sr_writeback_cpu_ref
+from ..core.policy import _is_moe_protected_param
 from ..kernels.metal_sparse_muon import launch_muon_sparse_tile_bf16_sr_writeback
 
 __all__ = ["step_muon_sparse_tile_bf16_sr_writeback_cpu_ref"]
+
+
+def _extract_muon_ckpt_tensors(
+    meta: dict[str, Any], tensors: dict[str, Any]
+) -> tuple[dict[str, tuple[Any, Any]], dict[str, Any]]:
+    muon_keys, nm_keys = meta.get("muon_keys", []), meta.get("normuon_keys", [])
+    if not isinstance(muon_keys, list) or not isinstance(nm_keys, list):
+        raise ValueError("ZipSRMuon muon_keys and normuon_keys must be lists")
+    new_muon: dict[str, tuple[Any, Any]] = {}
+    for n in muon_keys:
+        mq, ms = tensors[f"muon.{n}.mq"], tensors[f"muon.{n}.ms"]
+        if (
+            len(mq.shape) != 2
+            or len(ms.shape) != 2
+            or mq.shape[0] != ms.shape[0]
+            or ms.shape[1] != (int(mq.shape[1]) + 127) // 128
+        ):
+            raise ValueError(f"Invalid Muon tensor shapes for {n!r}: {mq.shape} vs {ms.shape}")
+        new_muon[n] = (mq, ms)
+    return new_muon, {n: tensors[f"normuon.{n}.v"] for n in nm_keys}
+
+
+def _validate_muon_ckpt_header(meta: Any, schema_ver: int, fmt: str) -> tuple[int, float]:
+    if meta.get("schema_version") != schema_ver or meta.get("format") != fmt:
+        raise ValueError(f"Unsupported ZipSRMuon checkpoint header: {meta.get('format')!r}")
+    step_raw, lr_raw = meta.get("step_num"), meta.get("last_lr")
+    if isinstance(step_raw, bool) or not isinstance(step_raw, int) or step_raw < 0:
+        raise ValueError(f"Invalid ZipSRMuon step_num: {step_raw!r}")
+    if (
+        isinstance(lr_raw, bool)
+        or not isinstance(lr_raw, (int, float))
+        or not math.isfinite(float(lr_raw))
+        or float(lr_raw) < 0.0
+    ):
+        raise ValueError(f"Invalid ZipSRMuon last_lr: {lr_raw!r}")
+    return int(step_raw), float(lr_raw)
+
+
+def prevalidate_muon_ckpt(
+    state: dict[str, Any], schema_ver: int, fmt: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Fail-closed pre-validation of ZipSRMuon checkpoint before any state mutation."""
+    meta, tensors, aux = state.get("meta"), state.get("tensors"), state.get("aux")
+    if not isinstance(meta, dict) or not isinstance(tensors, dict) or not isinstance(aux, dict):
+        raise ValueError("Invalid ZipSRMuon checkpoint structure (require meta, tensors, aux)")
+    step_i, lr_f = _validate_muon_ckpt_header(meta, schema_ver, fmt)
+    new_muon, new_nm = _extract_muon_ckpt_tensors(meta, tensors)
+    parsed = {
+        "muon_state": new_muon,
+        "normuon_v": new_nm,
+        "weight_bytes": {str(k): int(v) for k, v in (meta.get("weight_bytes") or {}).items()},
+        "sparse_ages": {
+            k: (np.asarray(v[0], dtype=np.uint32), np.asarray(v[1], dtype=np.uint32))
+            for k, v in (meta.get("sparse_ages") or {}).items()
+        },
+        "sparse_steps": {str(k): int(v) for k, v in (meta.get("sparse_steps") or {}).items()},
+        "step_num": step_i,
+        "last_lr": lr_f,
+    }
+    return meta, parsed
 
 VALID_ORTHO_PRECONDS: tuple[str, ...] = ("none", "aurora_diag")
 VALID_ADJUST_LR_MODES: tuple[str, ...] = ("match_shape", "moonlight", "rms_matched", "none")
@@ -35,20 +97,8 @@ MUON_RMS_MATCHED_TARGET_RMS: float = 0.2
 MUON_RMS_MATCHED_MAX_GAIN_MULT: float = 1.50
 MUON_RMS_MATCHED_MIN_RMS: float = 1e-8
 
-_ATTN_DENY_SEGS: frozenset[str] = frozenset(
-    {
-        "q_proj", "k_proj", "v_proj", "o_proj", "qkv", "qkv_proj",
-        "wq", "wk", "wv", "wo", "wqkv", "c_attn", "attn", "self_attn",
-        "attention", "out_proj",
-    }
-)  # fmt: skip
-_FFN_ALLOW_SEGS: frozenset[str] = frozenset(
-    {
-        "gate_proj", "up_proj", "down_proj", "gate_up_proj",
-        "w1", "w2", "w3", "fc1", "fc2", "c_fc", "c_proj",
-        "mlp", "ffn", "feed_forward", "wi", "wi_0", "wi_1",
-    }
-)  # fmt: skip
+_ATTN_DENY_SEGS: frozenset[str] = ATTN_DENY_SEGS
+_FFN_ALLOW_SEGS: frozenset[str] = FFN_ALLOW_SEGS
 
 
 def validate_sta_muon_config(cfg: Any) -> None:
@@ -128,9 +178,11 @@ def is_sparse_tile_eligible(
     rows, cols = int(shape[0]), int(shape[1])
     if min(rows, cols) < 256 or cols < 256:
         return False
+    segs = name.lower().split(".")
+    if _is_moe_protected_param(segs, shape) or any(s in NON_FFN_SENSITIVE_SEGS for s in segs):
+        return False
     if not ffn_only:
         return True
-    segs = name.lower().split(".")
     if any(s in _ATTN_DENY_SEGS for s in segs):
         return False
     return any(s in _FFN_ALLOW_SEGS for s in segs)

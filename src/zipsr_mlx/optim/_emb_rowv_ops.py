@@ -11,32 +11,90 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Graph-mode helpers for Mode A dense emb_rowv routing and checkpoint v2."""
+"""Graph-mode helpers for Mode A dense emb_rowv routing, exact bias correction, and ckpt v2."""
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
-from ..core.policy import ZipSRConfig
+import numpy as np
+
+from ..core.policy import ZipSRConfig, compute_step_scalars
 from ..kernels.metal_dispatch import get_emb_rowv_kernel
+from ._shared import stack_1d, validate_grad_shape, validate_numel_bounds
 from .checkpoint import export_state_dict, import_state_dict
 
-
-def _stack_1d(mx: Any, items: list[Any], dtype: Any) -> Any:
-    casted = [x.astype(dtype) if hasattr(x, "astype") else mx.array(x, dtype=dtype) for x in items]
-    stack_fn = getattr(mx, "stack", None)
-    return stack_fn(casted) if callable(stack_fn) else mx.array(casted, dtype=dtype)
+_BC_LUT_SIZE: int = 256
+_BC_LUT_CACHE: dict[tuple[int, float, float], tuple[Any, Any]] = {}
 
 
-def compute_bias_correction_graph(step_f32: Any, cfg: ZipSRConfig, mx: Any) -> tuple[Any, Any]:
-    """Compute lazy FP32 bias-correction reciprocals for AdamW graph updates."""
+def _get_bc_lut(cfg: ZipSRConfig, mx: Any) -> tuple[Any, Any]:
+    key = (id(mx), float(cfg.beta1), float(cfg.beta2))
+    cached = _BC_LUT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    inv_bc1 = [1.0]
+    inv_s_bc2 = [1.0]
+    for s in range(1, _BC_LUT_SIZE + 1):
+        sc = compute_step_scalars(cfg, s)
+        inv_bc1.append(sc.inv_bc1)
+        inv_s_bc2.append(sc.inv_sqrt_bc2)
+    pair = (mx.array(inv_bc1, dtype=mx.float32), mx.array(inv_s_bc2, dtype=mx.float32))
+    _BC_LUT_CACHE[key] = pair
+    return pair
+
+
+def _split_log_pair(beta: float) -> tuple[float, float]:
+    if beta <= 0.0:
+        return 0.0, 0.0
+    val = math.log(beta)
+    hi = float(np.float32(val))
+    lo = float(np.float32(val - float(hi)))
+    return hi, lo
+
+
+def _neg_expm1_step(hi_s: Any, lo_s: Any, beta: float, mx: Any) -> Any:
+    if beta <= 0.0:
+        return mx.array(1.0, dtype=mx.float32)
+    log_hi, log_lo = _split_log_pair(beta)
+    x = (
+        hi_s * mx.array(log_hi, dtype=mx.float32)
+        + hi_s * mx.array(log_lo, dtype=mx.float32)
+        + lo_s * mx.array(log_hi, dtype=mx.float32)
+        + lo_s * mx.array(log_lo, dtype=mx.float32)
+    )
+    expm1_fn = getattr(mx, "expm1", None)
+    raw = -expm1_fn(x) if callable(expm1_fn) else (mx.array(1.0, dtype=mx.float32) - mx.exp(x))
+    return mx.maximum(raw, mx.array(1e-30, dtype=mx.float32))
+
+
+def _split_step_u64(step_val: Any, mx: Any) -> tuple[Any, Any, Any]:
+    u64_dt = getattr(mx, "uint64", mx.uint32)
+    s_u64 = step_val.astype(u64_dt) if hasattr(step_val, "astype") else mx.array(step_val, u64_dt)
+    s_u64 = mx.maximum(s_u64, mx.array(1, dtype=u64_dt))
+    div24 = mx.array(16777216, dtype=u64_dt)
+    hi_s = (s_u64 // div24).astype(mx.float32) * mx.array(16777216.0, dtype=mx.float32)
+    lo_s = (s_u64 % div24).astype(mx.float32)
+    return s_u64, hi_s, lo_s
+
+
+def compute_bias_correction_graph(step_val: Any, cfg: ZipSRConfig, mx: Any) -> tuple[Any, Any]:
+    """Compute graph-safe bias-correction reciprocals with 0-ULP LUT (1..256) and split expm1."""
     one = mx.array(1.0, dtype=mx.float32)
-    floor = mx.array(1e-30, dtype=mx.float32)
-    b1 = mx.array(cfg.beta1, dtype=mx.float32)
-    b2 = mx.array(cfg.beta2, dtype=mx.float32)
-    bc1 = mx.maximum(one - mx.power(b1, step_f32), floor)
-    bc2 = mx.maximum(one - mx.power(b2, step_f32), floor)
-    return one / bc1, one / mx.sqrt(bc2)
+    if cfg.beta1 == 0.0 and cfg.beta2 == 0.0:
+        return one, one
+    u64_dt = getattr(mx, "uint64", mx.uint32)
+    s_u64, hi_s, lo_s = _split_step_u64(step_val, mx)
+    lut1, lut2 = _get_bc_lut(cfg, mx)
+    idx_cap = mx.minimum(s_u64, mx.array(_BC_LUT_SIZE, dtype=u64_dt)).astype(mx.int32)
+    in_lut = s_u64 <= mx.array(_BC_LUT_SIZE, dtype=u64_dt)
+    return (
+        mx.where(in_lut, lut1[idx_cap], one / _neg_expm1_step(hi_s, lo_s, float(cfg.beta1), mx)),
+        mx.where(
+            in_lut, lut2[idx_cap], one / mx.sqrt(_neg_expm1_step(hi_s, lo_s, float(cfg.beta2), mx))
+        ),
+    )
 
 
 def build_fparams_pair_graph(
@@ -65,8 +123,8 @@ def build_fparams_pair_graph(
         mx.array(1.0 - cfg.beta2, dtype=mx.float32),
     ]
     return (
-        _stack_1d(mx, [*head, wd, *tail, lr_wd, min_phi], mx.float32),
-        _stack_1d(mx, [*head, zero, *tail, zero, min_phi], mx.float32),
+        stack_1d(mx, [*head, wd, *tail, lr_wd, min_phi], mx.float32),
+        stack_1d(mx, [*head, zero, *tail, zero, min_phi], mx.float32),
         lr_wd,
     )
 
@@ -95,16 +153,11 @@ def build_emb_rowv_fparams_graph(cols: int, lr_wd: Any, ctx: Any, cfg: ZipSRConf
         lr_wd,
         mx.array(1.0 / float(cols), dtype=mx.float32),
     ]
-    return _stack_1d(mx, vals, mx.float32)
+    return stack_1d(mx, vals, mx.float32)
 
 
 def build_emb_rowv_dims_graph(
-    rows: int,
-    cols: int,
-    seed: int,
-    n_rounds: int,
-    in_place_donated: bool,
-    ctx: Any,
+    rows: int, cols: int, seed: int, n_rounds: int, in_place_donated: bool, ctx: Any
 ) -> Any:
     """Build lazy 8-element uint32 metadata array for Mode A dense emb_rowv."""
     mx = ctx.mx
@@ -119,7 +172,7 @@ def build_emb_rowv_dims_graph(
         n_rounds,
         1 if in_place_donated else 0,
     ]
-    return _stack_1d(mx, vals, mx.uint32)
+    return stack_1d(mx, vals, mx.uint32)
 
 
 def _emb_fallback_launch(
@@ -158,8 +211,11 @@ def launch_emb_rowv_graph(
     no_decay: bool,
     ctx: Any,
     cfg: ZipSRConfig,
+    path: str = "embed",
 ) -> Any:
     """Dispatch Mode A dense emb_rowv via C++26 Primitive (zero reshape) or Metal fallback."""
+    validate_grad_shape(path, p, g)
+    validate_numel_bounds(path, int(p.size))
     mx = ctx.mx
     is_bf16_g = getattr(g, "dtype", None) == mx.bfloat16
     fp_arr = build_emb_rowv_fparams_graph(
@@ -230,16 +286,10 @@ class _MlxStateAdapter:
         self, opt: Any, buckets: tuple[dict[str, Any], dict[str, Any], dict[str, Any]]
     ) -> None:
         self.config = opt.config
-        self.step_num = (
-            int(opt.state["step"].item())
-            if hasattr(opt.state["step"], "item")
-            else int(opt.state["step"])
-        )
-        self._last_lr = (
-            float(opt.learning_rate.item())
-            if hasattr(opt.learning_rate, "item")
-            else float(opt.learning_rate)
-        )
+        st_step = opt.state["step"]
+        self.step_num = int(st_step.item()) if hasattr(st_step, "item") else int(st_step)
+        lr_val = opt.learning_rate
+        self._last_lr = float(lr_val.item()) if hasattr(lr_val, "item") else float(lr_val)
         self.q_state, self.fp32_state, self.emb_rowv_state = buckets
         self.zipsr_params = sum(int(v[0].size) * 2 for v in self.q_state.values())
         self.fp32_params = sum(int(v[0].size) for v in self.fp32_state.values())
@@ -295,7 +345,7 @@ def import_mlx_optimizer_state_dict(
 
 
 def build_fallback_optimizer_base(import_mx_fn: Any) -> type:
-    """Construct CPU fallback Optimizer base class when mlx.optimizers is absent."""
+    """Construct CPU fallback Optimizer base class mirroring live MLX state.setter semantics."""
 
     class _FallbackOptimizer:
         def __init__(self, schedulers: dict[str, Any] | None = None) -> None:
@@ -310,7 +360,8 @@ def build_fallback_optimizer_base(import_mx_fn: Any) -> type:
 
         @state.setter
         def state(self, state: dict[str, Any]) -> None:
-            self._initialized = False
+            # Mirror live mlx.optimizers.Optimizer: assigning state marks optimizer initialized.
+            self._initialized = True
             self._state = state
 
         @property
@@ -329,10 +380,22 @@ def build_fallback_optimizer_base(import_mx_fn: Any) -> type:
             model.update(self.apply_gradients(gradients, model))
 
         def _maybe_schedule(self, name: str, param: Any) -> None:
+            mx = import_mx_fn()
             if callable(param):
                 self._schedulers[name] = param
-                self._state[name] = param(self.step)
+                self._state[name] = _eval_scheduler(param, self.step, mx)
             else:
-                self._state[name] = import_mx_fn().array(param)
+                self._state[name] = mx.array(param)
 
     return _FallbackOptimizer
+
+
+def _eval_scheduler(scheduler: Any, step: Any, mx: Any) -> Any:
+    try:
+        val = scheduler(step)
+    except TypeError:
+        step_i = int(step.item()) if hasattr(step, "item") else int(step)
+        val = scheduler(step_i)
+    if hasattr(val, "astype") and hasattr(val, "dtype"):
+        return val
+    return mx.array(float(val), dtype=mx.float32)
