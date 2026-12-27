@@ -622,3 +622,199 @@ def test_bench_cli_cache_limit_and_three_memory_metrics(
     assert row["peak_gb"] == 1.6
     with pytest.raises(SystemExit, match="--cache-limit-mb"):
         bench_mod.main(["--cache-limit-mb", "-1"])
+
+
+def test_large_fp32_island_split_4x1_compile_early_release_and_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify M4-REG-1: large FP32 islands use 4x 1-output compiles with early del and parity."""
+    from zipsr_mlx.core.policy import compute_step_scalars
+    from zipsr_mlx.optim import adamw as adamw_mod
+
+    _install_fake_mlx(monkeypatch)
+    mx = sys.modules["mlx.core"]
+    monkeypatch.setattr(adamw_mod, "_SMALL_ISLAND_MAX_NUMEL", 256)
+
+    compiled: list[tuple[str, bool]] = []
+    calls: list[tuple[str, bool, bool]] = []
+    stage_hooks: dict[str, Any] = {}
+    eval_sizes: list[int] = []
+    eval_hooks: list[Any] = []
+
+    def _spy_compile(fn: Any, *, shapeless: bool = False) -> Any:
+        compiled.append((fn.__name__, bool(shapeless)))
+
+        def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            hook = stage_hooks.get(fn.__name__)
+            if hook is not None:
+                hook()
+            res = fn(*args, **kwargs)
+            calls.append((fn.__name__, isinstance(res, tuple), bool(shapeless)))
+            return res
+
+        return _wrapped
+
+    def _spy_eval(*args: Any) -> None:
+        eval_sizes.append(len(args))
+        for hook in eval_hooks:
+            hook(args)
+
+    monkeypatch.setattr(mx, "compile", _spy_compile, raising=False)
+    monkeypatch.setattr(mx, "eval", _spy_eval)
+
+    def _run_large_parity(out_dtype: str) -> None:
+        rng = np.random.default_rng(7 if out_dtype == "bfloat16" else 11)
+        p0_np = rng.standard_normal((4, 128)).astype(np.float32)
+        g1_np = rng.standard_normal((4, 128)).astype(np.float32) * np.float32(0.1)
+        g2_np = rng.standard_normal((4, 128)).astype(np.float32) * np.float32(0.1)
+
+        compiled.clear()
+        calls.clear()
+        eval_sizes.clear()
+        stage_hooks.clear()
+        eval_hooks.clear()
+
+        class _SingleModel:
+            def __init__(self, p_arr: _FakeArray) -> None:
+                self.params: dict[str, Any] = {"embed_tokens": p_arr}
+
+            def trainable_parameters(self) -> dict[str, Any]:
+                return self.params
+
+            def update(self, upd: dict[str, Any]) -> None:
+                self.params.update(upd)
+
+        model = _SingleModel(_FakeArray(p0_np.copy(), out_dtype))
+        opt = ZipSRAdamW(learning_rate=1e-3, weight_decay=0.05, eval_chunk_size=8)
+        g1 = {"embed_tokens": _FakeArray(g1_np.copy(), out_dtype)}
+        opt.step_model(model, g1, consume_grads=True)
+        assert g1 == {}
+        assert compiled == [
+            ("_c_m", False),
+            ("_c_v", False),
+            ("_c_w", False),
+            ("_c_p", False),
+        ]
+        assert calls == [
+            ("_c_m", False, False),
+            ("_c_v", False, False),
+            ("_c_w", False, False),
+            ("_c_p", False, False),
+        ]
+        assert eval_sizes == [4]
+
+        # Compare step 1 against reference 4-output compiled kernel.
+        ref_fn = _get_compiled_fp32_step(mx, out_dtype, shapeless=False)
+        sc1 = compute_step_scalars(opt.config, step=1, lr_override=1e-3)
+        st_t1, _ = adamw_mod._make_fp32_scalar_tuples(sc1, mx)
+        rw0 = _FakeArray(p0_np.copy(), "float32")
+        rm0 = _FakeArray(np.zeros_like(p0_np), "float32")
+        rv0 = _FakeArray(np.zeros_like(p0_np), "float32")
+        rw1, rm1, rv1, rp1 = ref_fn(rw0, rm0, rv0, _FakeArray(g1_np.copy(), out_dtype), *st_t1)
+        w1, m1, v1 = opt.fp32_state["embed_tokens"]
+        assert np.array_equal(w1.arr, rw1.arr)
+        assert np.array_equal(m1.arr, rm1.arr)
+        assert np.array_equal(v1.arr, rv1.arr)
+        assert np.array_equal(model.params["embed_tokens"].arr, rp1.arr)
+
+        # Verify eager release of old state and grad refs during step 2.
+        ref_w = weakref.ref(w1)
+        ref_m = weakref.ref(m1)
+        ref_v = weakref.ref(v1)
+        del w1, m1, v1
+        g2_arr = _FakeArray(g2_np.copy(), out_dtype)
+        ref_g2 = weakref.ref(g2_arr)
+        g2 = {"embed_tokens": g2_arr}
+        del g2_arr
+
+        checks: dict[str, bool] = {}
+        stage_hooks["_c_v"] = lambda: checks.__setitem__("m_dead_in_cv", ref_m() is None)
+        stage_hooks["_c_p"] = lambda: checks.__setitem__(
+            "wv_dead_in_cp", ref_w() is None and ref_v() is None
+        )
+        eval_hooks.append(
+            lambda args: checks.__setitem__(
+                "all_dead_at_eval",
+                len(args) == 4
+                and ref_m() is None
+                and ref_v() is None
+                and ref_w() is None
+                and ref_g2() is None,
+            )
+        )
+        calls.clear()
+        eval_sizes.clear()
+        opt.step_model(model, g2, consume_grads=True)
+        assert g2 == {}
+        assert calls == [
+            ("_c_m", False, False),
+            ("_c_v", False, False),
+            ("_c_w", False, False),
+            ("_c_p", False, False),
+        ]
+        assert eval_sizes == [4]
+        assert checks == {
+            "m_dead_in_cv": True,
+            "wv_dead_in_cp": True,
+            "all_dead_at_eval": True,
+        }
+
+        sc2 = compute_step_scalars(opt.config, step=2, lr_override=1e-3)
+        st_t2, _ = adamw_mod._make_fp32_scalar_tuples(sc2, mx)
+        rw2, rm2, rv2, rp2 = ref_fn(rw1, rm1, rv1, _FakeArray(g2_np.copy(), out_dtype), *st_t2)
+        w2, m2, v2 = opt.fp32_state["embed_tokens"]
+        assert np.array_equal(w2.arr, rw2.arr)
+        assert np.array_equal(m2.arr, rm2.arr)
+        assert np.array_equal(v2.arr, rv2.arr)
+        assert np.array_equal(model.params["embed_tokens"].arr, rp2.arr)
+        assert model.params["embed_tokens"].dtype == out_dtype
+
+    _run_large_parity("bfloat16")
+    _run_large_parity("float32")
+
+    # Small island (< 256) keeps the single 4-output shapeless=True compiled fast path.
+    calls.clear()
+    stage_hooks.clear()
+    eval_hooks.clear()
+    small_model = types.SimpleNamespace(
+        params={"ln": _FakeArray(np.ones((128,), dtype=np.float32), "bfloat16")},
+        trainable_parameters=lambda: small_model.params,
+        update=lambda upd: small_model.params.update(upd),
+    )
+    opt_small = ZipSRAdamW(learning_rate=1e-3, weight_decay=0.0, eval_chunk_size=8)
+    opt_small.step_model(
+        small_model,
+        {"ln": _FakeArray(np.full((128,), 0.1, dtype=np.float32), "bfloat16")},
+        consume_grads=True,
+    )
+    assert calls == [("_core", True, True)]
+
+    # Direct _step_fp32_param drops incoming p and g refs before mx.eval.
+    direct_checks: list[bool] = []
+    p_ref_holder: list[weakref.ref[Any]] = []
+    g_ref_holder: list[weakref.ref[Any]] = []
+
+    def _track(val: float, holder: list[weakref.ref[Any]]) -> _FakeArray:
+        obj = _FakeArray(np.full((4, 128), val, dtype=np.float32), "bfloat16")
+        holder.append(weakref.ref(obj))
+        return obj
+
+    def _call_direct() -> Any:
+        opt_d = ZipSRAdamW(learning_rate=1e-3, weight_decay=0.05)
+        sc = compute_step_scalars(opt_d.config, step=1, lr_override=1e-3)
+        st_t, _ = adamw_mod._make_fp32_scalar_tuples(sc, mx)
+        eval_hooks.append(
+            lambda _args: direct_checks.append(
+                p_ref_holder[0]() is None and g_ref_holder[0]() is None
+            )
+        )
+        return opt_d._step_fp32_param(
+            "embed_tokens",
+            _track(1.0, p_ref_holder),
+            _track(0.1, g_ref_holder),
+            st_t,
+            mx,
+        )
+
+    _call_direct()
+    assert direct_checks == [True]

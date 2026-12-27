@@ -38,6 +38,7 @@ from .checkpoint import export_state_dict, import_state_dict
 LrOrSchedule = Union[float, Callable[[int], float]]
 
 _FP32_STEP_CACHE: dict[tuple[int, str, bool], Any] = {}
+_FP32_SPLIT_STEP_CACHE: dict[tuple[int, str], tuple[Any, Any, Any, Any]] = {}
 _SMALL_ISLAND_MAX_NUMEL = 1_000_000
 
 
@@ -96,6 +97,49 @@ def _get_compiled_fp32_step(mx: Any, out_dtype: Any, *, shapeless: bool = True) 
     fn = compile_fn(_core, shapeless=shapeless) if callable(compile_fn) else _core
     _FP32_STEP_CACHE[key] = fn
     return fn
+
+
+def _get_compiled_fp32_split_steps(mx: Any, out_dtype: Any) -> tuple[Any, Any, Any, Any]:
+    key = (id(mx), str(out_dtype))
+    cached = _FP32_SPLIT_STEP_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    def _c_m(m32, g, b1, omb1):
+        return b1 * m32 + omb1 * g.astype(mx.float32)
+
+    def _c_v(v32, g, b2, omb2):
+        g32 = g.astype(mx.float32)
+        return b2 * v32 + omb2 * (g32 * g32)
+
+    def _c_w(w32, m_new, v_new, ibc1, isbc2, eps, lr, lr_wd):
+        return w32 - lr_wd * w32 - lr * (m_new * ibc1) / (mx.sqrt(v_new) * isbc2 + eps)
+
+    def _c_p(w_new):
+        return w_new.astype(out_dtype)
+
+    compile_fn = getattr(mx, "compile", None)
+    raw = (_c_m, _c_v, _c_w, _c_p)
+    steps: Any = tuple(compile_fn(f, shapeless=False) for f in raw) if callable(compile_fn) else raw
+    _FP32_SPLIT_STEP_CACHE[key] = steps
+    return steps
+
+
+def _run_fp32_split_step(
+    bufs: list[Any],
+    scalar_tuple: tuple[Any, ...],
+    mx: Any,
+    out_dtype: Any,
+) -> tuple[Any, Any, Any, Any]:
+    steps = _get_compiled_fp32_split_steps(mx, out_dtype)
+    m32_new = steps[0](bufs[1], bufs[3], *scalar_tuple[:2])
+    bufs[1] = None
+    v32_new = steps[1](bufs[2], bufs[3], *scalar_tuple[2:4])
+    bufs[2] = None
+    bufs[3] = None
+    w32_new = steps[2](bufs[0], m32_new, v32_new, *scalar_tuple[4:])
+    bufs[0] = None
+    return w32_new, m32_new, v32_new, steps[3](w32_new)
 
 
 def _group_tied_params(
@@ -421,30 +465,34 @@ class ZipSRAdamW:
         if name in self.fp32_state:
             _validate_cached_fp32_state(name, self.fp32_state[name], tuple(p.shape), mx)
 
+    def _pop_fp32_state(self, name: str, p: Any, mx: Any) -> list[Any]:
+        if name in self.fp32_state:
+            return list(self.fp32_state.pop(name))
+        self.fp32_tensors += 1
+        self.fp32_params += int(p.size)
+        w32 = p.astype(mx.float32)
+        return [w32, mx.zeros_like(w32), mx.zeros_like(w32)]
+
     def _launch_fp32_leaf(
         self, name: str, p: Any, g: Any, scalar_tuple: tuple[Any, ...], mx: Any
     ) -> tuple[Any, Any, Any, Any]:
-        if name in self.fp32_state:
-            w32, m32, v32 = self.fp32_state.pop(name)
-        else:
-            self.fp32_tensors += 1
-            self.fp32_params += int(p.size)
-            w32 = p.astype(mx.float32)
-            m32 = mx.zeros_like(w32)
-            v32 = mx.zeros_like(w32)
-        step_fn = _get_compiled_fp32_step(
-            mx, p.dtype, shapeless=int(p.size) < _SMALL_ISLAND_MAX_NUMEL
+        spec = (int(p.size) >= _SMALL_ISLAND_MAX_NUMEL, p.dtype)
+        bufs = self._pop_fp32_state(name, p, mx)
+        del p
+        bufs.append(g)
+        del g
+        if spec[0]:
+            return _run_fp32_split_step(bufs, scalar_tuple, mx, spec[1])
+        return _get_compiled_fp32_step(mx, spec[1], shapeless=True)(
+            bufs[0], bufs[1], bufs[2], bufs[3], *scalar_tuple
         )
-        w32_new, m32_new, v32_new, p_new = step_fn(w32, m32, v32, g, *scalar_tuple)
-        del w32, m32, v32, g
-        return w32_new, m32_new, v32_new, p_new
 
     def _step_fp32_param(
         self, name: str, p: Any, g: Any, scalar_tuple: tuple[Any, ...], mx: Any
     ) -> Any:
         self._validate_fp32_leaf(name, p, g, mx)
         w32_new, m32_new, v32_new, p_new = self._launch_fp32_leaf(name, p, g, scalar_tuple, mx)
-        del g
+        del p, g
         mx.eval(w32_new, m32_new, v32_new, p_new)
         self.fp32_state[name] = (w32_new, m32_new, v32_new)
         return p_new
