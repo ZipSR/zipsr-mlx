@@ -270,7 +270,10 @@ def _validate_adamw_inputs(
 
 def build_adamw_fparams(scalars: StepScalars, cfg: ZipSRConfig, mx: Any) -> Any:
     """Build reusable 11-element FP32 parameter vector for one optimizer step."""
-    vals = [*scalars.as_fparams_list(), compute_cautious_min_phi(cfg.cautious_max_scale, cfg.block_size)]
+    vals = [
+        *scalars.as_fparams_list(),
+        compute_cautious_min_phi(cfg.cautious_max_scale, cfg.block_size),
+    ]
     arr_fn = getattr(mx, "array", None)
     return arr_fn(vals, dtype=mx.float32) if callable(arr_fn) else vals
 

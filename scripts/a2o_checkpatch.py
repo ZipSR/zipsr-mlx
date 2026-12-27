@@ -562,7 +562,7 @@ def _extract_dict_str_tuple_map(tree: ast.Module, name: str) -> dict[str, tuple[
             if any(isinstance(t, ast.Name) and t.id == name for t in stmt.targets):
                 val = stmt.value
         if isinstance(val, ast.Dict):
-            for k, v in zip(val.keys, val.values):
+            for k, v in zip(val.keys, val.values, strict=True):
                 if (
                     isinstance(k, ast.Constant)
                     and isinstance(k.value, str)
@@ -717,7 +717,7 @@ def _ast_params_from_func(
                 "default_canonical": None,
             }
         )
-    for kw_arg, kw_def in zip(a.kwonlyargs, a.kw_defaults):
+    for kw_arg, kw_def in zip(a.kwonlyargs, a.kw_defaults, strict=True):
         has_def, def_c = _ast_canon_default(kw_def)
         out.append(
             {
@@ -823,7 +823,7 @@ def _resolve_ast_symbol(
 def _params_match_abi(ast_params: list[dict[str, Any]], exp_params: list[dict[str, Any]]) -> bool:
     if len(ast_params) != len(exp_params):
         return False
-    for got, exp in zip(ast_params, exp_params):
+    for got, exp in zip(ast_params, exp_params, strict=True):
         if (
             got["name"] != exp["name"]
             or got["kind"] != exp["kind"]
@@ -1974,9 +1974,7 @@ def _run_plant_fault_selftest() -> int:
         (pkg / "core" / "__init__.py").write_text("", encoding="utf-8")
         (pkg / "core" / "bad_core.py").write_text(
             "from ..kernels import k_mod\n"
-            "from ..staging import st_mod\n"
-            + "\n".join(f"x_{i} = {i}" for i in range(12))
-            + "\n",
+            "from ..staging import st_mod\n" + "\n".join(f"x_{i} = {i}" for i in range(12)) + "\n",
             encoding="utf-8",
         )
         (pkg / "kernels" / "__init__.py").write_text("", encoding="utf-8")

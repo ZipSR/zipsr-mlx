@@ -68,7 +68,7 @@ def test_metal_muon_int8_5x_golden_and_bf16_grad_parity() -> None:
         mx.array(g_bf_u16).view(mx.bfloat16), mq_in, ms_in, beta=0.95, is_first=True
     )
     mx.eval(*o_f, *o_b)
-    for af, ab in zip(o_f, o_b):
+    for af, ab in zip(o_f, o_b, strict=True):
         assert sha256_grouped(np.array(af).tobytes()) == sha256_grouped(np.array(ab).tobytes())
 
 

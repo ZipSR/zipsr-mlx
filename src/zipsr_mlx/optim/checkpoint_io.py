@@ -447,9 +447,7 @@ def save_optimizer_safetensors(
     )
 
 
-def _unpack_safetensors_payload(
-    ckpt: AlignedMmapCheckpoint, mx: Any
-) -> dict[str, Any]:
+def _unpack_safetensors_payload(ckpt: AlignedMmapCheckpoint, mx: Any) -> dict[str, Any]:
     main_t: dict[str, Any] = {}
     aux_t: dict[str, Any] = {}
     for k, np_arr in ckpt.tensors.items():

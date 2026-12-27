@@ -330,7 +330,9 @@ def _verify_k3_barriers_smt2(
 """
 
 
-def _build_thm_vec4_multisid_smt2(*, tg_threads: int = 128, fault_bpt_off_by_one: bool = False) -> str:
+def _build_thm_vec4_multisid_smt2(
+    *, tg_threads: int = 128, fault_bpt_off_by_one: bool = False
+) -> str:
     bpt = (tg_threads // 32) + (1 if fault_bpt_off_by_one else 0)
     return f"""(set-logic QF_LIA)
 (declare-const n_tg Int)
@@ -485,7 +487,10 @@ def test_z3_planted_faults_must_produce_counterexamples() -> None:
     assert _run_z3_smt2(_build_thm_alias3_bounds_smt2(tg_threads=128))[0] == "sat"
     # Planted fault 4b: O1 multi-SIMD invalid tg_threads=96 or blocks_per_tg off-by-one.
     assert _run_z3_smt2(_build_thm_vec4_multisid_smt2(tg_threads=96))[0] == "sat"
-    assert _run_z3_smt2(_build_thm_vec4_multisid_smt2(tg_threads=128, fault_bpt_off_by_one=True))[0] == "sat"
+    assert (
+        _run_z3_smt2(_build_thm_vec4_multisid_smt2(tg_threads=128, fault_bpt_off_by_one=True))[0]
+        == "sat"
+    )
     # Planted fault 5: drop_barrier on Barrier 1, Barrier 2, and mem_device scope -> race caught.
     assert _run_z3_smt2(_verify_k3_barriers_smt2(metal, drop_b1=True))[0] == "sat"
     assert _run_z3_smt2(_verify_k3_barriers_smt2(metal, drop_b2=True))[0] == "sat"

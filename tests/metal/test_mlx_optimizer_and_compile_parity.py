@@ -50,7 +50,8 @@ def test_metal_zipsr_adamw_mlx_is_optimizer_subclass_and_compiles_shapeless() ->
     )
     mx.eval(model.parameters())
 
-    opt = ZipSRAdamWMLX(learning_rate=2e-3, weight_decay=0.01, seed=42)
+    opt = ZipSRAdamWMLX(learning_rate=2e-3, weight_decay=0.01, seed=42, use_batch_primitive=True)
+    assert opt.using_cpp_extension is True
     opt.init(model.trainable_parameters())
     assert isinstance(opt, optim.Optimizer)
     assert set(opt.state["w1"]["weight"].keys()) == {"mq", "ms", "vq", "vs"}
@@ -121,7 +122,7 @@ def test_metal_kernel3_bc_u3_cold_and_bf16g_cautious_cap_zero_bit_parity() -> No
         )
         mx.eval(*out_bf16)
         dtypes = (np.uint16, np.uint8, np.float32, np.uint8, np.float32)
-        for got_mx, ref_np, dt in zip(out_bf16, ref_bf16, dtypes):
+        for got_mx, ref_np, dt in zip(out_bf16, ref_bf16, dtypes, strict=True):
             assert np.array_equal(np.array(got_mx, dtype=dt), ref_np)
 
         g_f32 = (g_u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
@@ -138,7 +139,7 @@ def test_metal_kernel3_bc_u3_cold_and_bf16g_cautious_cap_zero_bit_parity() -> No
             cfg=cfg,
         )
         mx.eval(*out_f32)
-        for got_mx, ref_np, dt in zip(out_f32, ref_f32, dtypes):
+        for got_mx, ref_np, dt in zip(out_f32, ref_f32, dtypes, strict=True):
             assert np.array_equal(np.array(got_mx, dtype=dt), ref_np)
 
 
@@ -156,3 +157,20 @@ def test_metal_16kib_aligned_checkpoint_mmap_roundtrip() -> None:
             for k, v in payload.items():
                 assert ckpt.tensor_offsets[k] % 256 == 0
                 assert np.array_equal(ckpt.tensors[k], v)
+
+
+def test_metal_shared_view_refuses_inplace_donation() -> None:
+    """Verify THM-ALIAS-1: shared caller view prevents in-place buffer mutation."""
+    import mlx.core as mx
+
+    opt = ZipSRAdamWMLX(learning_rate=1e-3, weight_decay=0.0, seed=42)
+    assert opt.using_cpp_extension is True
+    p = mx.zeros((16, 16), dtype=mx.bfloat16)
+    alias_ref = p  # Extra caller refcount (> 1) must block donation.
+    g = mx.ones((16, 16), dtype=mx.bfloat16) * 0.01
+    st: dict[str, mx.array] = {}
+    mx.eval(p, g)
+    out = opt.apply_single(g, p, st)
+    mx.eval(out)
+    assert np.all(np.array(alias_ref.astype(mx.float32)) == 0.0)
+    assert not np.all(np.array(out.astype(mx.float32)) == 0.0)

@@ -130,7 +130,7 @@ def test_metal_muon_and_adamw_exact_sha256() -> None:
     mx.eval(*out_a)
     dtypes = (np.uint16, np.uint8, np.float32, np.uint8, np.float32)
     digest = sha256_grouped(
-        b"".join(np.array(x, dtype=dt).tobytes() for x, dt in zip(out_a, dtypes))
+        b"".join(np.array(x, dtype=dt).tobytes() for x, dt in zip(out_a, dtypes, strict=True))
     )
     assert digest == g["adamw_block128_nf4_dyn4"]["sha256_grouped"]
 
@@ -295,7 +295,7 @@ def test_metal_adamw_nan_neg0_and_cold_block_parity() -> None:
             cfg=cfg,
         )
         mx.eval(*out_m)
-        for got_mx, ref_np, dt in zip(out_m, ref, dtypes):
+        for got_mx, ref_np, dt in zip(out_m, ref, dtypes, strict=True):
             got_np = np.array(got_mx, dtype=dt)
             if dt == np.float32:
                 assert np.array_equal(got_np, ref_np, equal_nan=True)

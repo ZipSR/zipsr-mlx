@@ -134,10 +134,10 @@ def test_metal_chunk_eval_and_consume_grads_zero_ulp_parity() -> None:
                 b = np.array(cmp_p[k], dtype=np.float32).view(np.uint32)
                 assert np.array_equal(a, b), f"FP32 bit mismatch on {k}"
         for k in opt_ref.q_state:
-            for a_arr, b_arr in zip(opt_ref.q_state[k], opt_cmp.q_state[k]):
+            for a_arr, b_arr in zip(opt_ref.q_state[k], opt_cmp.q_state[k], strict=True):
                 assert np.array_equal(np.array(a_arr), np.array(b_arr)), f"q_state mismatch on {k}"
         for k in opt_ref.fp32_state:
-            for a_arr, b_arr in zip(opt_ref.fp32_state[k], opt_cmp.fp32_state[k]):
+            for a_arr, b_arr in zip(opt_ref.fp32_state[k], opt_cmp.fp32_state[k], strict=True):
                 a_u = np.array(a_arr, dtype=np.float32).view(np.uint32)
                 b_u = np.array(b_arr, dtype=np.float32).view(np.uint32)
                 assert np.array_equal(a_u, b_u), f"fp32_state mismatch on {k}"
@@ -153,8 +153,8 @@ def _parse_mlx_version_tuple(raw: str) -> tuple[int, int, int]:
     return (parts[0], parts[1], parts[2])
 
 
-def test_metal_t1_0_and_t1_3_fp32_island_inplace_donation() -> None:
-    """Verify giant FP32 island fusion, T1-3 grad release, and T1-0 donation on MLX >= 0.30.1."""
+def test_metal_fp32_island_inplace_donation_and_grad_release() -> None:
+    """Verify giant FP32 island fusion, grad release, and in-place donation on MLX >= 0.30.1."""
     import mlx.core as mx
     import mlx.nn as nn
 
@@ -267,5 +267,5 @@ def test_metal_hoisted_dims_seed_flags_and_step_u_zero_bit_parity() -> None:
     )
     mx.eval(*out2)
     dtypes = (np.uint16, np.uint8, np.float32, np.uint8, np.float32)
-    for got_mx, ref_np, dt in zip(out2, ref2, dtypes):
+    for got_mx, ref_np, dt in zip(out2, ref2, dtypes, strict=True):
         assert np.array_equal(np.array(got_mx, dtype=dt), ref_np)

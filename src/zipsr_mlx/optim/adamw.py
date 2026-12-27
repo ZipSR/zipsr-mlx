@@ -352,7 +352,10 @@ class ZipSRAdamW:
             return True
         return any(
             is_fp32_island(
-                p_path, shape, block_size=self.config.block_size, fp32_island_fn=self._fp32_island_fn
+                p_path,
+                shape,
+                block_size=self.config.block_size,
+                fp32_island_fn=self._fp32_island_fn,
             )
             for p_path in paths
         )
@@ -364,7 +367,10 @@ class ZipSRAdamW:
         shape = tuple(p.shape)
         in_island = any(
             is_fp32_island(
-                p_path, shape, block_size=self.config.block_size, fp32_island_fn=self._fp32_island_fn
+                p_path,
+                shape,
+                block_size=self.config.block_size,
+                fp32_island_fn=self._fp32_island_fn,
             )
             for p_path in paths
         )

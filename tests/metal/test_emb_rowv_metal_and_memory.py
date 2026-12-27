@@ -90,8 +90,8 @@ def test_metal_emb_rowv_golden_zero_bit_parity_and_tails() -> None:
             assert sha256_grouped(blob) == expected_sha, f"{case_name} step={si} mismatch"
 
 
-def test_metal_emb_rowv_edge_classes_and_transposed_m4_reg2() -> None:
-    """Verify Classes A-D, NaN/Inf/-0.0, and C++ Primitive [M4-REG-2] transposed inputs."""
+def test_metal_emb_rowv_edge_classes_and_transposed_views() -> None:
+    """Verify Classes A-D, NaN/Inf/-0.0, and C++ Primitive transposed contiguous inputs."""
     import mlx.core as mx
 
     cfg = ZipSRConfig(
@@ -125,7 +125,9 @@ def test_metal_emb_rowv_edge_classes_and_transposed_m4_reg2() -> None:
         cfg=cfg,
     )
     mx.eval(*out)
-    for got_mx, ref_np, dt in zip(out, ref, (np.uint16, np.float32, np.int8, np.float32)):
+    for got_mx, ref_np, dt in zip(
+        out, ref, (np.uint16, np.float32, np.int8, np.float32), strict=True
+    ):
         got_np = np.array(got_mx, dtype=dt)
         if dt == np.float32:
             assert np.array_equal(got_np, ref_np, equal_nan=True)
@@ -171,10 +173,10 @@ def test_metal_emb_rowv_cpp_ext_compile_and_vocab_memory_latency() -> None:
         learning_rate=1e-3,
         weight_decay=0.0,
         emb_state_mode="row_v_int8_m",
-        emb_rowv_min_vocab=32768,
+        emb_rowv_min_vocab=32000,
     )
-    if not opt.using_cpp_extension or not hasattr(opt._ext, "zipsr_emb_rowv_dense_step"):
-        pytest.skip("Compiled zipsr_mlx_ext with zipsr_emb_rowv_dense_step required")
+    assert opt.using_cpp_extension is True
+    assert hasattr(opt._ext, "zipsr_emb_rowv_dense_step")
 
     v_dim, d_dim = 151936, 1536
     n_blk = (d_dim + 127) // 128

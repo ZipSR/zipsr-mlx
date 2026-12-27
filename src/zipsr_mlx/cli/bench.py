@@ -244,7 +244,9 @@ def _bench_synthetic_scale(
     del model, grads, opt
     gc.collect()
     _clear_mlx_cache(mx)
-    return _build_bench_row(scale, total_params, times_ms, mem, (backend, use_ext, compile_path), ram_gb)
+    return _build_bench_row(
+        scale, total_params, times_ms, mem, (backend, use_ext, compile_path), ram_gb
+    )
 
 
 def _parse_scales(raw: str) -> list[str]:

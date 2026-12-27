@@ -98,9 +98,7 @@ def _build_step_u_parts(step_u64: Any, mx: Any) -> tuple[Any, Any, Any]:
     return stack_1d(mx, [lo, hi, is_first], mx.uint32), stack_1d(mx, [lo, hi], mx.uint32), is_first
 
 
-def build_graph_step_ctx(
-    step_u64: Any, lr_arr: Any, cfg: ZipSRConfig, mx: Any
-) -> GraphStepContext:
+def build_graph_step_ctx(step_u64: Any, lr_arr: Any, cfg: ZipSRConfig, mx: Any) -> GraphStepContext:
     u64_dt = getattr(mx, "uint64", mx.uint32)
     safe_step = mx.maximum(step_u64, mx.array(1, dtype=u64_dt))
     lr_f32 = (
@@ -276,6 +274,11 @@ def dispatch_batch_entries(
     outs = ext.zipsr_inplace_step_batch(li, bf16_g, caut, sr, rnd)
     updated: dict[KeyPath, Any] = {}
     for entry, out in zip(batch_entries, outs, strict=True):
-        entry[3]["mq"], entry[3]["ms"], entry[3]["vq"], entry[3]["vs"] = out[1], out[2], out[3], out[4]
+        entry[3]["mq"], entry[3]["ms"], entry[3]["vq"], entry[3]["vs"] = (
+            out[1],
+            out[2],
+            out[3],
+            out[4],
+        )
         updated[entry[0]] = out[0]
     return updated

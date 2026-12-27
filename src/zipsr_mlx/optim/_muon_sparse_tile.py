@@ -90,6 +90,7 @@ def prevalidate_muon_ckpt(
     }
     return meta, parsed
 
+
 VALID_ORTHO_PRECONDS: tuple[str, ...] = ("none", "aurora_diag")
 VALID_ADJUST_LR_MODES: tuple[str, ...] = ("match_shape", "moonlight", "rms_matched", "none")
 VALID_SPARSE_TILE_MODES: tuple[str, ...] = ("2d", "1d_short")

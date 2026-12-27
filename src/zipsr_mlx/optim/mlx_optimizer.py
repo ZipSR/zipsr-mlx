@@ -332,7 +332,14 @@ class ZipSRAdamWMLX(_OptimizerBase):
         return dims_arr
 
     def _launch_trunk_graph(
-        self, path_s: str, g: Any, p: Any, st: dict[str, Any], fp_arr: Any, ctx: GraphStepContext, seed: int
+        self,
+        path_s: str,
+        g: Any,
+        p: Any,
+        st: dict[str, Any],
+        fp_arr: Any,
+        ctx: GraphStepContext,
+        seed: int,
     ) -> Any:
         validate_grad_shape(path_s, p, g)
         numel = int(p.size)
@@ -364,7 +371,13 @@ class ZipSRAdamWMLX(_OptimizerBase):
         return out[0] if self._ext is not None else out[0].view(mx.bfloat16).reshape(p.shape)
 
     def _apply_leaf_with_meta(
-        self, path_s: str, g: Any, p: Any, st: dict[str, Any], meta: dict[str, Any], ctx: GraphStepContext
+        self,
+        path_s: str,
+        g: Any,
+        p: Any,
+        st: dict[str, Any],
+        meta: dict[str, Any],
+        ctx: GraphStepContext,
     ) -> Any:
         fp16_dt = getattr(ctx.mx, "float16", None)
         if fp16_dt is not None and getattr(p, "dtype", None) == fp16_dt:
