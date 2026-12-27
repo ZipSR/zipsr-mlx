@@ -150,7 +150,7 @@ bool can_donate_array(const mlx::core::array& in_arr) noexcept {
       in_arr.buffer().ptr() != nullptr,
       in_arr.flags().row_contiguous,
   };
-  return can_donate_descriptor(guard);
+  return guards::can_donate_descriptor(guard);
 }
 
 mlx::core::array ensure_row_contiguous(

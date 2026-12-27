@@ -64,13 +64,12 @@ def test_kernel_vec4_multisid_constant_buffers_and_staging_removed() -> None:
         "constant uint* dims_seed_flags",
         "constant float* fparams",
         "constant uint* step_u",
-        "blocks_per_tg = tg_size >> 5u",
-        "simd_shuffle(",
-        "simd_broadcast_first(",
+        "philox4x32_7_unrolled(",
         "simdgroup_barrier(mem_flags::mem_device)",
         "simd_all(cold_lane)",
     ):
         assert req in k3v, f"Missing Kernel 3v token: {req}"
+    assert "[[max_total_threads_per_threadgroup(32)]]" in src
     assert "| 256u" not in k3v
 
 

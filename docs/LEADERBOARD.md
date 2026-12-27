@@ -3,45 +3,46 @@
 `zipsr-mlx` verifies masterless 4-bit AdamW scaling (**`3.0625 B/p`** persistent 2D trunk footprint; **`8.125 B/p`** per-step kernel traffic with native BF16 gradients) across Apple Silicon unified-memory tiers.
 Submissions from **64 GB, 128 GB, 192 GB, 256 GB, and 512 GB** Macs are welcome!
 
-> **IMPORTANT — Isolated 2D Trunk Micro-Benchmark vs End-to-End `mlx-lm` Full-Loop Training**:
-> `zipsr-mlx-bench` measures **isolated 2D transformer-trunk optimizer steps only** (no `233.5M`-param FP32 embedding island and no forward/backward activation graphs). End-to-end `mlx-lm` full-parameter training peaks and step latencies are higher than these micro-benchmark rows (for example, on `16 GB` M4 `Qwen2.5-1.5B` `seq_len=64`, `v0.1.3` full-loop reaches `10.262 GiB` peak / `1055–1094 ms/step` with `consume_grads=True` and `cache_limit=512 MiB`, vs `6.884 GiB` / `397.09 ms` in the isolated `1.5b` trunk sweep below). See [`README.md`](../README.md) Sections 2–3 for real end-to-end `mlx-lm` comparisons.
+> **IMPORTANT — Isolated Trunk Micro-Benchmark vs End-to-End `mlx-lm` Full-Loop Training**:
+> `zipsr-mlx-bench` measures **isolated optimizer steps only** (no forward/backward activation graphs). Full-loop offline `mlx-lm` training peaks and step latencies are summarized separately below.
 
 ## How to Submit a Verified Row
 
-1. Install `zipsr-mlx` from PyPI, a GitHub Release wheel, or source checkout on macOS (Apple Silicon, MLX `>=0.29`, Python `>=3.9`):
+1. Install `zipsr-mlx` on macOS (Apple Silicon, Python `>=3.10`, MLX `>=0.30.1`) and build the optional C++26 zero-CoW extension:
 
    ```bash
-   pip install zipsr-mlx
-   zipsr-mlx-bench --cpu-selftest --scales 124m,500m,1.5b --cache-limit-mb 512 --emit-leaderboard-row
+   pip install "zipsr-mlx[cpp]"
+   zipsr-mlx-build-ext
+   zipsr-mlx-bench --backend cpp_ext --scales 500m,1.5b,moe-switch --cache-limit-mb 512 --emit-leaderboard-row
+   zipsr-mlx-bench --backend cpp_ext --emb-state-mode row_v_int8_m --scales 1.5b-emb --cache-limit-mb 512 --emit-leaderboard-row
    # Add 7b, 14b, or 32b on >=32 GB / 64 GB / 128 GB unified-memory Macs
    ```
 
 2. Open a [Benchmark Submission issue](https://github.com/a2o-labs/zipsr-mlx/issues/new?template=benchmark_submission.yml) with the emitted Markdown row and JSON output.
 
-## Verified Baseline — `zipsr-mlx-bench` CLI (`v0.1.3`, `--cache-limit-mb 512`)
+## Verified Apple M4 (16.0 GiB) — C++26 Zero-CoW Extension (`mlx 0.33.0`, Path B `safe+precise`, `wired_limit_modified=false`)
 
-Measured on an **Apple Mac mini M4 (16.0 GiB)** (`macOS 15.3.2`, `Python 3.9.6`, `MLX 0.29.3`, `wired_limit` unmodified) with `zipsr-mlx-bench --cpu-selftest --scales 124m,500m,1.5b --cache-limit-mb 512 --emit-leaderboard-row` (isolated 2D transformer-block presets `q/k/v/o` + SwiGLU `gate/up/down`, `eval_chunk_size=8` with per-chunk `model.update`):
+Measured on an **Apple Mac mini M4 (16.0 GiB, `applegpu_g16g`)** (`macOS 15.3.2`, `Python 3.12.13`, `MLX 0.33.0`, `AppleClang 17.0.0 -std=c++26`, `--cache-limit-mb 512`). Path A `.metallib` is locally `not_checked` (CLT-only macOS without Xcode).
 
-| Hardware (RAM) | Scale | Params | Active (GiB) | Peak (GiB) | Cache (GiB) | Peak / Active | Median Step (`v0.1.3`) | `v0.1.2` Step | `v0.1.0` Step |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Apple M4` (16.0 GB) | `124m` | 123.9M | 0.586 | 0.615 | 0.308 | 1.050x | **106.94 ms** | 124.32 ms | 119.73 ms |
-| `Apple M4` (16.0 GB) | `500m` | 503.3M | 2.373 | 2.433 | 0.451 | 1.025x | **249.47 ms** | 286.01 ms | 320.62 ms |
-| `Apple M4` (16.0 GB) | `1.5b` | 1420.3M | 6.700 | 6.884 | 0.482 | 1.027x | **397.09 ms** | 428.92 ms | 628.16 ms |
+| Hardware (RAM) | Scale | Backend | Params | Active (GiB) | Peak (GiB) | Cache (GiB) | Peak / Active | Median Step (ms) | p95 (ms) | Eff. GB/s |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Apple M4` (16.0 GiB) | `500m` | `cpp_ext` (`K=16`) | 503.3M | 2.373 | 2.373 | 0.391 | **1.000x** | **61.51** | 62.57 | **66.49** |
+| `Apple M4` (16.0 GiB) | `1.5b` | `cpp_ext` (`K=16`) | 1420.3M | 6.700 | 6.700 | 0.480 | **1.000x** | **158.96** | 159.98 | **72.60** |
+| `Apple M4` (16.0 GiB) | `1.5b` | `metal_py` (legacy) | 1420.3M | 6.700 | 7.108 | 0.486 | 1.061x | 364.94 | 373.96 | 31.62 |
+| `Apple M4` (16.0 GiB) | `moe-switch` | `cpp_ext` (`K=16`) | 839.4M | 3.965 | 3.972 | 0.399 | **1.002x** | **97.47** | 98.82 | **69.97** |
+| `Apple M4` (16.0 GiB) | `1.5b-emb` | `cpp_ext` (`row_v_int8_m`) | 1653.7M | 7.794 | 7.794 | 0.480 | **1.000x** | **186.09** | 186.80 | **72.20** |
 
-## Reference Baseline — Stage-0 Chunked `mx.eval` Scaling (Apple M4 16 GB, MLX 0.29.3)
+## Hard-Offline Multi-Architecture E2E Summary (`scripts/bench_e2e_offline.py`, Apple M4 16.0 GiB)
 
-| Scale | Mode | Active (GB) | Peak (GB) | Peak / Active | Step (ms) | Effective GB/s |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `124M` | Stock FP32 AdamW | 1.85 | 3.902 | 2.109x | 167.8 | 20.69 |
-| `124M` | ZipSR whole-graph CoW | 0.818 | 1.173 | 1.435x | 35.689 | 35.18 |
-| `124M` | ZipSR chunked eval | 0.818 | 0.84 | 1.027x | 43.037 | 29.17 |
-| `500M` | Stock FP32 AdamW | 7.451 | 14.262 | 1.914x | 10847.246 | 1.29 |
-| `500M` | ZipSR whole-graph CoW | 3.29 | 4.716 | 1.434x | 144.227 | 35.1 |
-| `500M` | ZipSR chunked eval | 3.29 | 3.334 | 1.014x | 145.41 | 34.82 |
-| `1.5B` | Stock FP32 AdamW | 22.352 (est.) | OOM on 16 GB | -- | -- | -- |
-| `1.5B` | ZipSR chunked eval | 9.868 | 9.957 | 1.009x | 420.636 | 36.11 |
-
-*Note: `124M` measures the in-RAM bandwidth speedup (**`3.90x`**); `500M` (`74.6x`) reflects avoiding macOS unified-memory swap thrashing when FP32 AdamW peaks at `14.262 GB` (`1.29 GB/s`).*
+| Model | Arm | `seq_len` / Steps | Active (GiB) | Peak (GiB) | Median ms/step | Drift (`s10-s3`) |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| `Qwen2.5-1.5B` | `stock_adamw_bf16_rtn` | 64 / 20 | 8.626 | 13.431 | 8,237.09 | -477.8 MB |
+| `Qwen2.5-1.5B` | `ZipSRAdamW` (`metal_py`) | 64 / 20 | 6.784 | 11.589 | 1,500.09 | **0 B** |
+| `Qwen2.5-1.5B` | `ZipSRAdamWMLX` (`fp32_emb`) | 64 / 20 | 6.784 | 11.589 | 1,221.89 | **0 B** |
+| `Qwen2.5-1.5B` | `ZipSRAdamWMLX` (`row_v_int8_m`, `mx.compile`) | 64 / 20 | **4.401** | 11.415 | **896.87** | **0 B** |
+| `Qwen2.5-1.5B` | `ZipSRAdamWMLX` (`row_v_int8_m`, `grad_ckpt`) | 512 / 10 | **4.401** | **9.205** | 2,728.04 | **0 B** |
+| `TinyLlama-1.1B` | `row_v_int8_m` (`emb_rowv_tensors=2`) | 64 / 10 | **3.135** | **6.255** | **760.55** | **0 B** |
+| `Qwen2.5-0.5B` | `row_v_int8_m` (`emb_rowv_tensors=1`) | 64 / 10 | **1.410** | **3.655** | **389.12** | **0 B** |
 
 ## Open Community Slots
 

@@ -232,7 +232,10 @@ def _bench_synthetic_scale(
     model, grads = _build_synth_pair(scale, mx, nn)
     total_params = sum(math.prod(sh) for _, sh in _preset_shapes(scale))
     opt = ZipSRAdamWMLX(
-        learning_rate=1e-4, use_cpp_extension=(backend != "metal_py"), emb_state_mode=emb_state_mode
+        learning_rate=1e-4,
+        use_cpp_extension=(backend != "metal_py"),
+        emb_state_mode=emb_state_mode,
+        use_batch_primitive=(backend != "metal_py"),
     )
     opt.update(model, grads)
     mx.eval(model.parameters(), opt.state)

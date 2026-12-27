@@ -402,7 +402,7 @@ def test_cpp_primitive_static_defects_d1_to_d8_closed() -> None:
     assert "MTL::Size(128" not in all_cpp
     assert "MTL::Size(n_tg, 1, 1), MTL::Size(tg_threads, 1, 1)" in adamw_cpp
     assert "CommandEncoder::ConcurrentContext" in batch_cpp
-    assert "max_leaf_numel < kAdamWConcurrentMaxNumel" in batch_cpp
+    assert "all_chunk_disjoint" in batch_cpp
     assert "BufferDisjointnessIndex" in common_hpp and "BufferDisjointnessIndex" in batch_cpp
 
     # D-2 & [BC-2A-DONATE-MAP]: exact 5-pair map and 14/31 packed buffer slots.

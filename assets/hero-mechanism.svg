@@ -9,52 +9,50 @@
   <rect x="2" y="36" width="876" height="10" fill="#E7E6E3"/>
   <line x1="2" y1="46" x2="878" y2="46" stroke="#C5C2BA" stroke-width="1"/>
 
-  <text class="mono" x="24" y="28" font-size="12" font-weight="700" fill="#181A1F">[ A2O LABS · ZIPSR-MLX v0.1.2 ]  M4 16GB MEASURED (2026-12-27)</text>
-  <text class="mono" x="856" y="28" text-anchor="end" font-size="11.5" font-weight="700" fill="#047857">[ 0 PYTORCH · PURE METAL · 2,056 CORE LOC ]</text>
+  <text class="mono" x="24" y="28" font-size="12" font-weight="700" fill="#181A1F">[ A2O LABS · ZIPSR-MLX · C++26 ZERO-CoW ]  M4 16 GiB (2026-12-28)</text>
+  <text class="mono" x="856" y="28" text-anchor="end" font-size="11.5" font-weight="700" fill="#047857">[ 0 PYTORCH · 72.60 GB/s · 196/196 0-BIT ]</text>
 
-  <!-- Left Panel: 16 GB Unified Memory Horizontal Red Line -->
-  <text class="mono" x="32" y="74" font-size="12" font-weight="700" fill="#181A1F">1. 1.5B MICRO-BENCH PEAK vs 16GB CEILING</text>
+  <!-- Left Panel: 1.5B Micro-Bench (C++26 vs legacy metal_py) -->
+  <text class="mono" x="32" y="74" font-size="12" font-weight="700" fill="#181A1F">1. 1.5B TRUNK STEP (ms) — C++26 vs METAL_PY</text>
   <line x1="32" y1="252" x2="412" y2="252" stroke="#8C8A82" stroke-width="1.4"/>
-  <rect x="86" y="113.4" width="84" height="138.6" rx="3" fill="#FEE2E2" stroke="#DC2626" stroke-width="1.5"/>
-  <rect x="248" y="210.2" width="84" height="41.8" rx="3" fill="#D1FAE5" stroke="#059669" stroke-width="1.5"/>
+  <rect x="86" y="108" width="84" height="144" rx="3" fill="#FEE2E2" stroke="#DC2626" stroke-width="1.5"/>
+  <rect x="248" y="189.3" width="84" height="62.7" rx="3" fill="#D1FAE5" stroke="#059669" stroke-width="1.5"/>
 
-  <line x1="32" y1="152.8" x2="412" y2="152.8" stroke="#DC2626" stroke-width="2" stroke-dasharray="6 4"/>
-  <rect x="252" y="132" width="158" height="18" rx="2" fill="#DC2626"/>
-  <text class="mono" x="331" y="141" text-anchor="middle" dominant-baseline="central" font-size="10" font-weight="700" fill="#FFFFFF">16.0 GB UNIFIED LIMIT</text>
+  <text class="mono" x="128" y="96" text-anchor="middle" font-size="12" font-weight="700" fill="#B91C1C">364.94 ms</text>
+  <text class="mono" x="128" y="128" text-anchor="middle" font-size="10" font-weight="600" fill="#991B1B">31.62 GB/s · 1.061x</text>
 
-  <text class="mono" x="128" y="102" text-anchor="middle" font-size="12" font-weight="700" fill="#B91C1C">22.35 GB [OOM]</text>
-  <text class="mono" x="290" y="191" text-anchor="middle" font-size="12" font-weight="700" fill="#047857">6.74 GB PASS</text>
-  <text class="mono" x="290" y="204" text-anchor="middle" font-size="9.8" font-weight="600" fill="#065F46">[1.006x · 428.9ms · 1.46x]</text>
+  <text class="mono" x="290" y="160" text-anchor="middle" font-size="12.5" font-weight="700" fill="#047857">158.96 ms</text>
+  <text class="mono" x="290" y="176" text-anchor="middle" font-size="10.2" font-weight="700" fill="#065F46">[72.60 GB/s · 1.000x · 2.30x]</text>
 
-  <text class="sans" x="128" y="272" text-anchor="middle" font-size="12.5" font-weight="600" fill="#3E4149">FP32 AdamW (1.5B)</text>
-  <text class="sans" x="290" y="272" text-anchor="middle" font-size="12.5" font-weight="700" fill="#181A1F">ZipSR-MLX (1.5B)</text>
+  <text class="sans" x="128" y="272" text-anchor="middle" font-size="12.5" font-weight="600" fill="#3E4149">Legacy metal_py</text>
+  <text class="sans" x="290" y="272" text-anchor="middle" font-size="12.5" font-weight="700" fill="#181A1F">C++26 K=16 Batch</text>
 
   <!-- Center Blueprint Divider -->
   <line x1="440" y1="62" x2="440" y2="280" stroke="#B8B5AC" stroke-width="1.2" stroke-dasharray="4 4"/>
 
-  <!-- Right Panel: 500M Swap Cliff 74.6x Collapse -->
-  <text class="mono" x="468" y="74" font-size="12" font-weight="700" fill="#181A1F">2. 500M STEP LATENCY: AVOIDING THE SWAP CLIFF</text>
+  <!-- Right Panel: Qwen2.5-1.5B Offline E2E (Active GiB & Step Time) -->
+  <text class="mono" x="468" y="74" font-size="12" font-weight="700" fill="#181A1F">2. QWEN2.5-1.5B E2E (seq=64, 16 GiB M4)</text>
   <line x1="468" y1="252" x2="848" y2="252" stroke="#8C8A82" stroke-width="1.4"/>
-  <rect x="522" y="112" width="84" height="140" rx="3" fill="#FEE2E2" stroke="#DC2626" stroke-width="1.5"/>
-  <rect x="692" y="248.5" width="84" height="3.5" rx="1.5" fill="#059669"/>
+  <rect x="522" y="114" width="84" height="138" rx="3" fill="#FEE2E2" stroke="#DC2626" stroke-width="1.5"/>
+  <rect x="692" y="237" width="84" height="15" rx="2" fill="#059669"/>
 
-  <text class="mono" x="564" y="95" text-anchor="middle" font-size="12" font-weight="700" fill="#B91C1C">10,847.2 ms</text>
-  <text class="mono" x="564" y="108" text-anchor="middle" font-size="10" fill="#991B1B">(14.26 GB · macOS Swap)</text>
+  <text class="mono" x="564" y="95" text-anchor="middle" font-size="12" font-weight="700" fill="#B91C1C">8,237.1 ms</text>
+  <text class="mono" x="564" y="108" text-anchor="middle" font-size="10" fill="#991B1B">(8.63 act / 13.43 pk GiB)</text>
 
-  <rect x="668" y="176" width="132" height="24" rx="4" fill="#059669"/>
-  <text class="mono" x="734" y="188" text-anchor="middle" dominant-baseline="central" font-size="11.5" font-weight="700" fill="#FFFFFF">[ 74.6x FASTER ]</text>
-  <text class="mono" x="734" y="218" text-anchor="middle" font-size="12" font-weight="700" fill="#047857">145.4 ms</text>
-  <text class="mono" x="734" y="234" text-anchor="middle" font-size="10" font-weight="600" fill="#065F46">(3.33 GB · 4.28x lower)</text>
+  <rect x="668" y="168" width="132" height="24" rx="4" fill="#059669"/>
+  <text class="mono" x="734" y="180" text-anchor="middle" dominant-baseline="central" font-size="11.5" font-weight="700" fill="#FFFFFF">[ 9.18x FASTER ]</text>
+  <text class="mono" x="734" y="210" text-anchor="middle" font-size="12" font-weight="700" fill="#047857">896.9 ms</text>
+  <text class="mono" x="734" y="226" text-anchor="middle" font-size="10" font-weight="600" fill="#065F46">(4.40 GiB active · 0 drift)</text>
 
-  <text class="sans" x="564" y="272" text-anchor="middle" font-size="12.5" font-weight="600" fill="#3E4149">FP32 AdamW (500M)</text>
-  <text class="sans" x="734" y="272" text-anchor="middle" font-size="12.5" font-weight="700" fill="#181A1F">ZipSR-MLX (500M)</text>
+  <text class="sans" x="564" y="272" text-anchor="middle" font-size="12.5" font-weight="600" fill="#3E4149">Stock BF16-RTN</text>
+  <text class="sans" x="734" y="272" text-anchor="middle" font-size="12.5" font-weight="700" fill="#181A1F">ZipSR row_v_int8_m</text>
 
   <!-- Bottom Archival Telemetry Footer -->
   <rect x="24" y="290" width="832" height="54" rx="6" fill="#E7E6E3" stroke="#C5C2BA" stroke-width="1" stroke-dasharray="3 2"/>
   <text class="mono" x="36" y="311" font-size="10.2" font-weight="600" fill="#181A1F">
-    Qwen2.5-1.5B (20s): 2.40 s/step cautious (1.69x v0.1.1 / 3.26x v0.1.0)  |  6/6 SHA-256 Bit-Exact
+    500m: 61.51 ms · moe-switch: 97.47 ms · 1.5b-emb: 186.09 ms · TinyLlama -1.34 GiB · Qwen-0.5B -1.39 GiB
   </text>
-  <text class="mono" x="36" y="331" font-size="10.5" fill="#575A62">
-    [PROJECTED / OPEN FOR PR]  64GB M4 Pro -&gt; 7B  ·  128GB M4 Max -&gt; 14B  ·  256GB -&gt; 32B  ·  512GB M3 Ultra -&gt; 70B
+  <text class="mono" x="36" y="331" font-size="10.3" fill="#575A62">
+    Path B safe+precise · wired_limit_modified=false · 98/98 CPU+Z3 · 20/20 Metal (0 warn) · Path A not_checked
   </text>
 </svg>

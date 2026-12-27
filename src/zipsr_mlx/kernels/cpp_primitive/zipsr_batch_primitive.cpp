@@ -51,7 +51,16 @@ void ZipSRBatchInplaceStepPrimitive::eval_gpu(
   auto& enc = mlx::core::metal::get_command_encoder(s);
   MTL::ComputePipelineState* last_pso = nullptr;
 
-  if (max_leaf_numel < kAdamWConcurrentMaxNumel) {
+  bool all_chunk_disjoint = true;
+  for (std::size_t i = 0u; i < n_leaves && all_chunk_disjoint; ++i) {
+    for (const auto& pair : kAdamWDonationMap) {
+      if (!disjoint_index.is_disjoint(inputs, i * kAdamWInputCount + pair.input_slot)) {
+        all_chunk_disjoint = false;
+        break;
+      }
+    }
+  }
+  if (all_chunk_disjoint || max_leaf_numel < kAdamWConcurrentMaxNumel) {
     mlx::core::metal::CommandEncoder::ConcurrentContext concurrent(enc);
     for (std::size_t i = 0u; i < n_leaves; ++i) {
       encode_single_adamw_leaf(

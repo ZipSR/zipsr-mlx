@@ -213,6 +213,7 @@ def polar_express_ortho(
     eps, mult = (1e-6, 1.01) if ortho_method == "polar_express" else (1e-7, 1.0)
     x = (x32 / (mx.sqrt(mx.sum(x32 * x32)) * mult + eps)).astype(w_dt)
     mx.eval(x)
+    del x32
     out = _pe_iterate(x, coeffs, w_dt, mx)
     res = mx.contiguous(out.T) if (tall and hasattr(mx, "contiguous")) else (out.T if tall else out)
     mx.eval(res)
@@ -460,13 +461,16 @@ class ZipSRMuon:
             p_new = self._step_muon_sparse_tile(name, p, upd_u16, step_bc, lr_f, mx)
             mx.eval(p_new)
             return p_new
+        upd_u16 = upd_u16.view(mx.bfloat16)
         o_t = polar_express_ortho(
-            upd_u16.view(mx.bfloat16), variant=cfg.polar_express_variant,
+            upd_u16, variant=cfg.polar_express_variant,
             steps=cfg.ortho_steps, work_dtype=cfg.work_dtype,
             ortho_method=cfg.ortho_method, ortho_precond=cfg.ortho_precond,
         )  # fmt: skip
+        del upd_u16
         o_t = self._eval_and_normuon(name, mq_out, ms_out, o_t, mx)
         p_new = _writeback_muon_param(name, p, o_t, cfg, step_bc, lr_f, mx, ext=self._ext)
+        del o_t
         mx.eval(p_new)
         return p_new
 

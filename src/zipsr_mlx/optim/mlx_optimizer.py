@@ -306,7 +306,7 @@ class ZipSRAdamWMLX(_OptimizerBase):
     def _walk_init(self, params: Any, state: Any, prefix: KeyPath, mx: Any) -> None:
         pairs = params.items() if isinstance(params, dict) else enumerate(params)
         for k, v in pairs:
-            if v is None:
+            if v is None or (not isinstance(v, (dict, list, tuple)) and not is_leaf_array(v)):
                 continue
             kp = (*prefix, k)
             if is_leaf_array(v):

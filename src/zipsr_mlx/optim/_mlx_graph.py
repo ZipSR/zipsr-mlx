@@ -34,7 +34,11 @@ KeyPath = tuple[str | int, ...]
 
 
 def is_leaf_array(obj: Any) -> bool:
-    return not isinstance(obj, (dict, list, tuple))
+    return (
+        not isinstance(obj, (dict, list, tuple, str, bytes, bool, int, float))
+        and hasattr(obj, "shape")
+        and hasattr(obj, "dtype")
+    )
 
 
 def has_restored_state(st: dict[str, Any]) -> bool:
@@ -45,7 +49,7 @@ def ensure_state_skeleton(params: Any, state: Any) -> Any:
     if isinstance(params, dict):
         target = state if isinstance(state, dict) else {}
         for k, v in params.items():
-            if v is None:
+            if v is None or (not isinstance(v, (dict, list, tuple)) and not is_leaf_array(v)):
                 continue
             cur = target.get(k)
             target[k] = (
@@ -65,7 +69,7 @@ def ensure_state_skeleton(params: Any, state: Any) -> Any:
 
 
 def _skeleton_seq_item(val: Any, existing: Any) -> Any:
-    if val is None:
+    if val is None or (not isinstance(val, (dict, list, tuple)) and not is_leaf_array(val)):
         return existing
     if is_leaf_array(val):
         return existing if isinstance(existing, dict) else {}
@@ -129,9 +133,12 @@ def flatten_key_paths(node: Any, prefix: KeyPath = ()) -> list[tuple[KeyPath, An
             if v is None:
                 continue
             kp = (*prefix, k)
-            out.append((kp, v)) if is_leaf_array(v) else out.extend(flatten_key_paths(v, kp))
+            if is_leaf_array(v):
+                out.append((kp, v))
+            elif isinstance(v, (dict, list, tuple)):
+                out.extend(flatten_key_paths(v, kp))
         return out
-    if node is not None:
+    if node is not None and is_leaf_array(node):
         out.append((prefix or ("_single",), node))
     return out
 
@@ -213,7 +220,7 @@ def lookup_key_path(root: Any, key_path: KeyPath, fallback: Any = None) -> Any:
 def _build_update_leaf(
     val: Any, kp: KeyPath, alias_map: dict[KeyPath, KeyPath], updated: dict[KeyPath, Any]
 ) -> Any:
-    if val is None:
+    if val is None or (not isinstance(val, (dict, list, tuple)) and not is_leaf_array(val)):
         return None
     if is_leaf_array(val):
         return updated.get(alias_map.get(kp, kp))
@@ -231,9 +238,8 @@ def build_update_tree(
                 out_d[k] = item
         return out_d
     if isinstance(node, (list, tuple)):
-        return type(node)(
-            _build_update_leaf(v, (*prefix, i), alias_map, updated) for i, v in enumerate(node)
-        )
+        seq = [_build_update_leaf(v, (*prefix, i), alias_map, updated) for i, v in enumerate(node)]
+        return type(node)(seq) if any(x is not None for x in seq) else None
     kp = prefix or ("_single",)
     return updated.get(alias_map.get(kp, kp))
 

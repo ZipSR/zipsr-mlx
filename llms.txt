@@ -1,35 +1,32 @@
 # ZipSR-MLX
 
-> Masterless BF16 + 4-bit stochastic-rounded AdamW (`NF4` first moment + preconditioner-space `Dyn4` second moment, block-128 scaling) and FTZ-safe INT8-RTN + UE8M0 `ZipSRMuon` (`Polar Express`, `NorMuon`, fused `SG-1` CWD Metal 3.1 `Kernel 4`) for Apple Silicon MLX (`>=0.29`, Python `>=3.9`). Apache-2.0 licensed; zero `torch` dependency (`numpy>=1.24`, plus `mlx>=0.29` gated strictly to `darwin`/`arm64`).
+> Masterless BF16 + 4-bit stochastic-rounded AdamW (`NF4` first moment + preconditioner-space `Dyn4` second moment, block-128 scaling), opt-in `row_v_int8_m` embedding compression (`1.03125 B/p` optimizer state on `vocab >= 32000`), and FTZ-safe INT8-RTN + UE8M0 `ZipSRMuon` (`Polar Express`, `NorMuon`, fused `SG-1` CWD Metal 3.1 `Kernel 4`) for Apple Silicon MLX (`>=0.30.1`, Python `>=3.10`). Apache-2.0 licensed; zero `torch` dependency (`numpy>=1.24`, plus `mlx>=0.30.1` gated strictly to `darwin`/`arm64`).
 
 ## Links
 - PyPI: https://pypi.org/project/zipsr-mlx/
 - GitHub Repository: https://github.com/a2o-labs/zipsr-mlx
-- Release `v0.1.4` (wheel + sdist): https://github.com/a2o-labs/zipsr-mlx/releases/tag/v0.1.4
-- Apple Silicon Community Leaderboard Discussion (`#1`): https://github.com/a2o-labs/zipsr-mlx/discussions/1
-- Companion CUDA/ROCm Triton Repo: https://github.com/a2o-labs/zipsr-adamw (`v0.2.9`)
+- Companion CUDA/ROCm Triton Repo: https://github.com/a2o-labs/zipsr-adamw
 - Paper (`arXiv:2612.32866`): https://arxiv.org/abs/2612.32866
 - License: Apache-2.0
 
-## Install
-- PyPI (recommended): `pip install zipsr-mlx` (add `pip install "zipsr-mlx[lm]"` for `mlx-lm`)
-- GitHub Release `v0.1.4` wheel: `pip install https://github.com/a2o-labs/zipsr-mlx/releases/download/v0.1.4/zipsr_mlx-0.1.4-py3-none-any.whl`
-- Source checkout: `git clone https://github.com/a2o-labs/zipsr-mlx.git && cd zipsr-mlx && pip install .` (add `pip install ".[lm]"` for `mlx-lm`)
-- CPU oracle & contract verification (Linux/x86_64, zero `mlx`/`torch`): `pip install -e ".[dev]" && pytest tests/cpu/ -v`
+## Install & Build
+- PyPI: `pip install zipsr-mlx` (add `pip install "zipsr-mlx[lm]"` for `mlx-lm`)
+- Optional C++26 zero-CoW Primitive extension (macOS arm64): `pip install "zipsr-mlx[cpp]" && zipsr-mlx-build-ext`
+- CPU oracle, Z3 formal proofs & multi-arch contract tests (Linux/x86_64, zero `mlx`/`torch`): `pip install -e ".[dev]" && pytest tests/cpu/ -v -rs`
 
-## Key Facts (Verified on Apple Mac mini M4, 16.0 GiB, macOS 15.3.2, Python 3.9.6, MLX 0.29.3, `wired_limit` unmodified)
-- **When `zipsr-mlx` wins vs stock `mx.compile` AdamW**: `zipsr-mlx` compresses persistent 2D/3D/4D trunk weight + optimizer state (`3.0625 B/p` AdamW / shape-derived `3 + 1/128 + sizeof(v_dtype)/cols` Muon vs `12–16 B/p` FP32) to prevent OOM and macOS swap cliffs and preserve unbiased BF16-SR convergence. On `24 GB+` Macs where stock BF16 `mx.compile` AdamW fits comfortably without paging, stock single-graph compiled AdamW can remain faster in-RAM until `v0.2.0` C++ `Primitive`.
-- **Footprint vs per-step traffic**: `3.0625 B/p` persistent 2D/3D/4D (`SwitchLinear` MoE) trunk footprint; `8.125 B/p` per-step kernel read/write traffic with native BF16 gradients (`10.125 B/p` with FP32 gradients). Use `mx.set_cache_limit(512 * 1024 * 1024)`, `opt.step_model(model, grads, consume_grads=True); del grads`, and `mlx>=0.30.1` (Python `>=3.10`) to unlock `T1-0` compiled FP32-island buffer donation.
-- **Live Metal 3.1 bit-exactness (`50/50` CPU, `14/14` Metal, `0-bit` SHA-256)**: `6/6` core golden vectors + `5/5` Muon INT8/UE8M0 + `20/20` Muon Kernel 4 BF16-SR/CWD golden vectors, `30/30` IEEE-754 `float64` `smooth_knee_8bit_1p02`/`smooth_knee_6bit_1p02` parity with `zipsr-adamw v0.2.9` (default `"nanochat_prebaked_1p02"`, recommended explicit `"smooth_knee_8bit_1p02"` for `INT8-UE8M0` `ZipSRMuon`, `"smooth_knee_4bit_1p02"` held and rejected with `ValueError`), plus `eval_chunk_size=1/8` & `consume_grads=False/True` `0-ULP` parity and hoisted `dims_seed_flags`/`step_u` `0-bit` parity.
-- **Production `zipsr-mlx-bench` CLI scaling (isolated 2D trunk only — not full-loop `mlx-lm`; `v0.1.3`, `--cache-limit-mb 512`)**:
-  - `124m` (`123.9M`): `0.586 GiB` active / `0.615 GiB` peak (`1.050x`), `0.308 GiB` cache, `106.94 ms` median step
-  - `500m` (`503.3M`): `2.373 GiB` active / `2.433 GiB` peak (`1.025x`), `0.451 GiB` cache, `249.47 ms` median step
-  - `1.5b` (`1420.3M`): `6.700 GiB` active / `6.884 GiB` peak (`1.027x`), `0.482 GiB` cache, `397.09 ms` median step (`1.58x` vs `v0.1.0`)
-- **Real `mlx-lm` `Qwen2.5-1.5B` leak-free 20-step fit proof (`v0.1.3`, `seq_len=64`, `lr=2e-5`, `consume_grads=True`, `eval_chunk_size=8`, `cache_limit=512 MiB`, `0` NaN/Inf)**:
-  - `active = 6.784 GiB`, **`peak = 10.262 GiB`** (`-3.310 GiB` / `-24.4%` vs `v0.1.2` `13.572 GiB`, below `16 GB` M4 `10.67 GiB` working set; `cache = 0.869 GiB`), **`median = 1055.1 ms`** (`nocautious`, `2.31x` vs `v0.1.2` / `4.06x` vs `v0.1.1`) and **`1094.2 ms`** (`cautious`, `2.19x` vs `v0.1.2` / `3.70x` vs `v0.1.1`), vs `stock_adamw_bf16_rtn` (`11.921 GiB`, `1404.4 ms`); `mlx >= 0.30.1` further activates `T1-0` FP32-island in-place buffer donation (`-2.61` to `-3.04 GiB`).
-  - `seq_len=512` + `grad_checkpoint(model.layers[0])` 10-step smoke: `active = 6.784 GiB`, **`peak = 10.401 GiB`**, `2771.5 ms/step`, `loss 1.6650 -> 0.0723`, `0` NaN/Inf.
-- **`ZipSRMuon` M4 verification**: 20-step causal LM smoke `loss 5.6447 -> 0.0152` (`0` NaN/Inf, `3.0214 B/p`, `67.28 ms`); streaming `124m` / `500m` / `1.5b` `peak/active = 1.1484 / 1.0785 / 1.0631`.
+## Module Map (version lock `"0.1.4"` pending `0.2.0` release cut)
+- `src/zipsr_mlx/core/`: `arch_tokens.py` (exact-segment multi-arch guards), `constants.py` (`POLAR_EXPRESS_COEFFS`), `policy.py` (`emb_rowv_min_vocab=32000`), `oracle.py`, `emb_rowv_oracle.py`, `muon_oracle.py`
+- `src/zipsr_mlx/kernels/`: `zipsr_metal.metal`, `metal_dispatch.py`, `metal_sparse_muon.py`, `_ext_loader.py` (MLX minor-version ABI guard), `cpp_primitive/` (`6` split C++26 units + `CMakeLists.txt` + `setup.py`)
+- `src/zipsr_mlx/optim/`: `_shared.py` (`run_fp32_split_4x1_step`), `_mlx_graph.py`, `_emb_rowv_ops.py`, `_muon_sparse_tile.py`, `adamw.py`, `mlx_optimizer.py` (`ZipSRAdamWMLX` for `mx.compile`), `muon.py` (`ZipSRMuon`), `checkpoint.py`, `checkpoint_io.py`
+- `src/zipsr_mlx/cli/bench.py`: `zipsr-mlx-bench --backend {auto,cpp_ext,metal_py} --emb-state-mode {fp32,row_v_int8_m}` (`124m`, `500m`, `1.5b`, `7b`, `14b`, `32b`, `moe-switch`, `1.5b-emb`)
+- `scripts/bench_e2e_offline.py`: hard-offline (`HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, socket-blocked) isolated-subprocess E2E harness
 
-## Honest `v0.1.4` vs `v0.1.5` / `v0.2` Boundaries
-- **Shipped in `v0.1.4`**: `smooth_knee_8bit_1p02` / `smooth_knee_6bit_1p02` `Polar Express` IEEE-754 `float64` parity with `zipsr-adamw v0.2.9` (zero `.metal`/`metal_dispatch.py`/`PUBLIC_ABI` diff; default `"nanochat_prebaked_1p02"`, recommended explicit `"smooth_knee_8bit_1p02"` for `INT8-UE8M0` `ZipSRMuon`, `"smooth_knee_4bit_1p02"` held), custom-loop `ZipSRAdamW.step_model(..., consume_grads=...)` with `eval_chunk_size=8`, `T1-0` FP32 return-tuple reorder (`mlx >= 0.30.1` donation) + giant-island `shapeless=False` fusion, hoisted `dims_seed_flags`/`step_u`, `ZipSRMuon` + Metal 3.1 `Kernel 4` SG-1 CWD, `zipsr-mlx-bench --cache-limit-mb` + 3-metric telemetry, pure-JSON Schema v1 checkpoints, locked `docs/PUBLIC_ABI.json`, `a2o_checkpatch.py --strict` `total=0`, wheel excluding `staging/`.
-- **Planned for `v0.1.5` / `v0.2`**: active-expert 3D `SwitchLinear` MoE `Polar Express` + Metal kernel updates (`v0.1.5`), native `mlx.optimizers.Optimizer` subclass, compiled C++ MLX `Primitive` (`is_donatable()` + `copy_shared_buffer()`) zero-CoW donation path for full-step `mx.compile`, opt-in `emb_rowv` (`1.032 B/p`) embedding compression, and `64–512 GB` Max/Ultra `7B–70B` community benchmarks (`v0.2`).
+## Key Facts (Verified on Apple Mac mini M4, 16.0 GiB, macOS 15.3.2, Python 3.12.13, MLX 0.33.0, Path B `safe+precise`, `wired_limit_modified=false`)
+- **Path A / Path B**: All local M4 results use Xcode-free Path B runtime Metal compilation (`MTLMathModeSafe` + `MTLMathFloatingPointFunctionsPrecise`, `#pragma STDC FP_CONTRACT OFF`). Precompiled Path A `.metallib` is locally `not_checked` (CLT-only macOS without Xcode).
+- **`ZipSRMuon` 3D MoE boundary**: 2D trunk projections run C++26 `Kernel 2`/`Kernel 4` (`16x1536x1536` `535.01 ms`, `peak/active = 1.4238`); 3D MoE `SwitchLinear` expert tensors automatically route to `aux_optimizer` (`ZipSRAdamW`).
+- **Bit-exactness (`98/98` CPU+Z3, `20/20` Metal in `0.60s`, `0` skipped, `0` warnings)**: `196/196` `Qwen2.5-1.5B` trunk leaves + `embed_tokens` `1/1` match CPU oracle `0`-bit SHA-256 on C++26 Path B (legacy `metal_py` matched `146/196` because `mx.fast.metal_kernel` lacks `MTLMathFloatingPointFunctionsPrecise`).
+- **Isolated `zipsr-mlx-bench --backend cpp_ext --cache-limit-mb 512`**: `1.5b` `158.96 ms` / `72.60 GB/s` (`1.000x`; legacy `metal_py` `364.94 ms` / `1.061x`), `500m` `61.51 ms` / `66.49 GB/s` (`1.000x`), `moe-switch` `97.47 ms` / `69.97 GB/s` (`1.002x`), `1.5b-emb` (`row_v_int8_m`) `186.09 ms` / `72.20 GB/s` (`1.000x`), `10/10` (`100.0%`) zero-copy donation.
+- **Hard-offline E2E**:
+  - `Qwen2.5-1.5B`: Arm A `stock_adamw_bf16_rtn` `8.626 / 13.431 GiB`, `8,237.09 ms`; Arm B `ZipSRAdamW` (`metal_py`) `6.784 / 11.589 GiB`, `1,500.09 ms`; Arm C `ZipSRAdamWMLX` (`fp32_emb`) `6.784 / 11.589 GiB`, `1,221.89 ms`; Arm D `ZipSRAdamWMLX` (`row_v_int8_m`, `mx.compile`) `4.401 GiB` active / `896.87 ms` (`-2.3834 GiB` / `-2.5592 GB` vs Arm C, `0` drift); Arm E `seq_len=512` `grad_ckpt` `4.401 / 9.205 GiB`, `2,728.04 ms` (`0` OOM/NaN/drift).
+  - `TinyLlama-1.1B` (`vocab=32k`, `tie=False`): `-1.3388 GiB` peak drop (`7.594 -> 6.255 GiB`, `emb_rowv_tensors=2`, `loss 4.2867 -> 3.1842`).
+  - `Qwen2.5-0.5B` (`vocab=151k`, `tie=True`): `-1.3901 GiB` peak drop (`5.045 -> 3.655 GiB`, `emb_rowv_tensors=1`, `loss 4.8436 -> 3.3489`, `0` drift).

@@ -37,13 +37,9 @@ inline bool is_vec4_16b_aligned(
 }  // namespace
 
 std::size_t select_vec4_tg_size(std::size_t n_blocks) noexcept {
-  if (n_blocks < 1024u) {
-    return kAdamWVec4ThreadgroupSize;      // 32t -> 1 blk/TG
-  }
-  if (n_blocks < 8192u) {
-    return kAdamWVec4MidThreadgroupSize;   // 128t -> 4 blk/TG
-  }
-  return kAdamWVec4LargeThreadgroupSize;   // 256t -> 8 blk/TG
+  // Live Apple M4 A/B proved compile-time TG=32 (1 blk/SIMD) beats TG=128 and TG=256.
+  (void)n_blocks;
+  return kAdamWVec4ThreadgroupSize;
 }
 
 void validate_adamw_eval_inputs(

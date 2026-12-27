@@ -18,6 +18,11 @@ class ComputePipelineState;
 class Library;
 }
 
+namespace mlx::core::metal {
+class Device;
+class CommandEncoder;
+}
+
 namespace zipsr_mlx {
 
 struct ZipSRStaticConfig {

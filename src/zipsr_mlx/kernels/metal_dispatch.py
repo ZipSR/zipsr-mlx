@@ -94,9 +94,11 @@ def _load_metal_parts() -> tuple[str, str]:
 def _supports_compile_options(mx: Any) -> bool:
     fn = mx.fast.metal_kernel
     try:
-        return "compile_options" in inspect.signature(fn).parameters
+        if "compile_options" in inspect.signature(fn).parameters:
+            return True
     except (TypeError, ValueError):
-        return "compile_options" in (getattr(fn, "__doc__", None) or "")
+        pass
+    return "compile_options" in (getattr(fn, "__doc__", None) or "")
 
 
 def _warn_no_compile_options() -> None:
