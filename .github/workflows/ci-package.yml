@@ -52,11 +52,25 @@ jobs:
               names = zf.namelist()
           assert any(n.endswith("kernels/zipsr_metal.metal") for n in names), names
           assert any(n.endswith("py.typed") for n in names), names
+          for req in (
+              "kernels/cpp_primitive/CMakeLists.txt",
+              "kernels/cpp_primitive/setup.py",
+              "kernels/cpp_primitive/bindings.cpp",
+              "kernels/cpp_primitive/zipsr_primitive_common.cpp",
+              "kernels/cpp_primitive/zipsr_formal_guards.hpp",
+          ):
+              assert any(n.endswith(req) for n in names), f"Missing {req} in wheel"
+          ep_names = [n for n in names if n.endswith(".dist-info/entry_points.txt")]
+          assert len(ep_names) == 1, ep_names
+          with zipfile.ZipFile(whls[0]) as zf:
+              ep_text = zf.read(ep_names[0]).decode("utf-8")
+          assert "zipsr-mlx-build-ext" in ep_text, ep_text
           forbidden = [
               n
               for n in names
               if "staging/" in n
-              or n.endswith((".cpp", ".hpp", "setup.py", "CMakeLists.txt"))
+              or "/build/" in n
+              or n.endswith((".so", ".dylib", ".o", ".air", ".metallib"))
           ]
           assert not forbidden, f"Forbidden files in wheel: {forbidden}"
           print("WHEEL_HYGIENE_OK", len(names))

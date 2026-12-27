@@ -80,14 +80,14 @@ def _pack_tensors(
 ) -> dict[str, Any]:
     tensors: dict[str, Any] = {}
     for name in q_keys:
-        for sfx, arr in zip(_Q_SUFFIXES, opt.q_state[name]):
+        for sfx, arr in zip(_Q_SUFFIXES, opt.q_state[name], strict=True):
             tensors[f"q.{name}.{sfx}"] = arr
     for name in fp32_keys:
-        for sfx, arr in zip(_FP32_SUFFIXES, opt.fp32_state[name]):
+        for sfx, arr in zip(_FP32_SUFFIXES, opt.fp32_state[name], strict=True):
             tensors[f"fp32.{name}.{sfx}"] = arr
     emb_map = getattr(opt, "emb_rowv_state", {})
     for name in emb_keys:
-        for sfx, arr in zip(_EMB_ROWV_SUFFIXES, emb_map[name]):
+        for sfx, arr in zip(_EMB_ROWV_SUFFIXES, emb_map[name], strict=True):
             tensors[f"emb_rowv.{name}.{sfx}"] = arr
     return tensors
 
@@ -213,7 +213,7 @@ def _validate_key_lists(
     if any(not isinstance(k, str) or not k for k in (*q_keys, *fp32_keys, *emb_keys)):
         raise ValueError("All key list entries must be non-empty strings")
     sets = (set(q_keys), set(fp32_keys), set(emb_keys))
-    if any(len(s) != len(k) for s, k in zip(sets, (q_keys, fp32_keys, emb_keys))):
+    if any(len(s) != len(k) for s, k in zip(sets, (q_keys, fp32_keys, emb_keys), strict=True)):
         raise ValueError("Duplicate keys inside checkpoint key lists")
     if (sets[0] & sets[1]) or (sets[0] & sets[2]) or (sets[1] & sets[2]):
         raise ValueError("Overlapping keys between q_keys, fp32_keys, and emb_rowv_keys")

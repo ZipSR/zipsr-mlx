@@ -16,7 +16,8 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, Callable, Union
+from collections.abc import Callable
+from typing import Any
 
 from ..core.policy import (
     FP32IslandFn,
@@ -50,7 +51,7 @@ from ._shared import (
 )
 from .checkpoint import export_state_dict, import_state_dict
 
-LrOrSchedule = Union[float, Callable[[int], float]]
+LrOrSchedule = float | Callable[[int], float]
 
 _SMALL_ISLAND_MAX_NUMEL = SMALL_ISLAND_MAX_NUMEL
 _import_mlx_utils = import_mlx_utils
@@ -150,7 +151,7 @@ def _validate_cached_fp32_state(
 ) -> None:
     if len(entry) != 3:
         raise ValueError(f"Cached fp32_state[{name!r}] must be a 3-tuple, got length {len(entry)}")
-    for label, arr in zip(("w32", "m32", "v32"), entry):
+    for label, arr in zip(("w32", "m32", "v32"), entry, strict=True):
         if tuple(getattr(arr, "shape", ())) != shape or getattr(arr, "dtype", None) != mx.float32:
             raise ValueError(
                 f"Cached fp32_state[{name!r}].{label} mismatch: expected shape={shape} "

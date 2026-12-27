@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from typing import Callable, Optional
+from collections.abc import Callable
 
 import numpy as np
 
@@ -38,7 +38,7 @@ from .arch_tokens import (
     TOP_OUTPUT_PARENTS,
 )
 
-FP32IslandFn = Callable[[str, tuple[int, ...]], Optional[bool]]
+FP32IslandFn = Callable[[str, tuple[int, ...]], bool | None]
 EMB_ROWV_BLOCK_C: int = 128
 SUPPORTED_EMB_STATE_MODES: tuple[str, ...] = ("fp32", "row_v_int8_m")
 

@@ -159,7 +159,7 @@ def _run_cmake_build(target_dir: Path, allow_runtime_metal: bool) -> list[Path]:
 
 
 def build_extension(argv: list[str] | None = None) -> None:
-    if sys.version_info < (3, 10):
+    if sys.version_info < (3, 10):  # noqa: UP036
         raise SystemExit("zipsr_mlx_ext requires Python >= 3.10.")
     if platform.system() != "Darwin":
         raise SystemExit("zipsr_mlx_ext requires macOS (Apple Silicon + Metal 3.1).")

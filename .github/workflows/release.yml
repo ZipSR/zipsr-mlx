@@ -70,6 +70,39 @@ jobs:
           uv pip install --python "${RUNNER_TEMP}/venv-rel/bin/python" dist/zipsr_mlx-*.whl
           "${RUNNER_TEMP}/venv-rel/bin/twine" check --strict dist/*
 
+          "${RUNNER_TEMP}/venv-rel/bin/python" - <<'PY'
+          import glob
+          import zipfile
+
+          whls = glob.glob("dist/zipsr_mlx-*.whl")
+          assert len(whls) == 1, whls
+          with zipfile.ZipFile(whls[0]) as zf:
+              names = zf.namelist()
+              ep_names = [n for n in names if n.endswith(".dist-info/entry_points.txt")]
+              assert len(ep_names) == 1, ep_names
+              ep_text = zf.read(ep_names[0]).decode("utf-8")
+          for req in (
+              "kernels/zipsr_metal.metal",
+              "py.typed",
+              "kernels/cpp_primitive/CMakeLists.txt",
+              "kernels/cpp_primitive/setup.py",
+              "kernels/cpp_primitive/bindings.cpp",
+              "kernels/cpp_primitive/zipsr_primitive_common.cpp",
+              "kernels/cpp_primitive/zipsr_formal_guards.hpp",
+          ):
+              assert any(n.endswith(req) for n in names), f"Missing {req} in wheel"
+          assert "zipsr-mlx-build-ext" in ep_text, ep_text
+          forbidden = [
+              n
+              for n in names
+              if "staging/" in n
+              or "/build/" in n
+              or n.endswith((".so", ".dylib", ".o", ".air", ".metallib"))
+          ]
+          assert not forbidden, f"Forbidden files in wheel: {forbidden}"
+          print("RELEASE_WHEEL_HYGIENE_OK", len(names))
+          PY
+
           for ART in dist/zipsr_mlx-*.whl dist/zipsr_mlx-*.tar.gz; do
             VENV="${RUNNER_TEMP}/smoke-$(basename "${ART}" | tr -c 'a-zA-Z0-9' '_')"
             uv venv "${VENV}"
@@ -203,3 +236,31 @@ jobs:
         with:
           attestations: true
           skip-existing: true
+
+  verify-metal-patha:
+    name: verify-metal-patha (optional macos-15)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 20
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.11"
+          enable-cache: false
+
+      - name: Build C++26 extension (Path A .metallib check, never uploaded to PyPI)
+        run: |
+          uv venv .venv-metal
+          uv pip install --python .venv-metal/bin/python -e ".[cpp]"
+          ZIPSR_ALLOW_RUNTIME_METAL_COMPILE=0 .venv-metal/bin/zipsr-mlx-build-ext
+          test -f src/zipsr_mlx/kernels/zipsr_metal.metallib
+          otool -L src/zipsr_mlx/kernels/zipsr_mlx_ext*.so

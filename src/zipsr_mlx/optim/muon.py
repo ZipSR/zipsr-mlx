@@ -17,7 +17,8 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from typing import Any, Callable, Union
+from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 
@@ -63,7 +64,7 @@ from ._shared import (
 )
 from .adamw import ZipSRAdamW
 
-LrOrSchedule = Union[float, Callable[[int], float]]
+LrOrSchedule = float | Callable[[int], float]
 
 _NS5_COEFFS: tuple[float, float, float] = NS5_COEFFS
 _MUON_EXCLUDED_SEGMENTS: frozenset[str] = MUON_EXCLUDED_SEGMENTS

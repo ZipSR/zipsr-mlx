@@ -18,8 +18,10 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import math
 import platform
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -29,9 +31,10 @@ import numpy as np
 from .. import __version__
 from ..core.oracle import check_metal_source, step_adamw_cpu_ref
 from ..core.policy import ZipSRConfig
+from ..kernels._ext_loader import probe_ext_capabilities, try_load_cpp_extension
 
 _METAL_FILE = Path(__file__).resolve().parents[1] / "kernels" / "zipsr_metal.metal"
-# Standard transformer block (q/k/v/o + SwiGLU gate/up/down); all dims divisible by 128.
+# Standard transformer presets (2D SwiGLU) plus multi-arch moe-switch and 1.5b-emb synthetic suites.
 _SCALE_PRESETS: dict[str, tuple[int, int, int]] = {
     "124m": (15, 768, 2560),  # 123.9M params
     "500m": (30, 1024, 4096),  # 503.3M params
@@ -39,7 +42,11 @@ _SCALE_PRESETS: dict[str, tuple[int, int, int]] = {
     "7b": (28, 3584, 18944),  # 7141.9M params
     "14b": (44, 5120, 13824),  # 13956.5M params
     "32b": (60, 5120, 27648),  # 31771.9M params
+    "moe-switch": (8, 1024, 512),  # 839.4M params (64 experts + FP32 router)
+    "1.5b-emb": (28, 1536, 8960),  # 1653.7M params (includes 151936x1536 embedding)
 }
+_VALID_BACKENDS = ("auto", "cpp_ext", "metal_py")
+_VALID_EMB_MODES = ("fp32", "row_v_int8_m")
 
 
 def _machine_info() -> dict[str, Any]:
@@ -140,22 +147,27 @@ def _timed_step_ms(opt: Any, model: Any, grads: Any) -> float:
     return (time.perf_counter() - t0) * 1000.0
 
 
-def _preset_shapes(scale: str) -> list[tuple[str, tuple[int, int]]]:
+def _preset_shapes(scale: str) -> list[tuple[str, tuple[int, ...]]]:
     nl, h, ffn = _SCALE_PRESETS[scale]
+    if scale == "moe-switch":
+        block_shapes: tuple[tuple[str, tuple[int, ...]], ...] = (
+            ("q", (h, h)), ("k", (h, h)), ("v", (h, h)), ("o", (h, h)),
+            ("router.gate", (64, h)), ("switch_mlp.gate_proj", (64, h, ffn)),
+            ("switch_mlp.up_proj", (64, h, ffn)), ("switch_mlp.down_proj", (64, ffn, h)),
+        )  # fmt: skip
+        return [(f"l{i}.{tag}", sh) for i in range(nl) for tag, sh in block_shapes]
     block_shapes = (
-        ("q", (h, h)),
-        ("k", (h, h)),
-        ("v", (h, h)),
-        ("o", (h, h)),
-        ("gate", (h, ffn)),
-        ("up", (h, ffn)),
-        ("down", (ffn, h)),
-    )
-    return [(f"l{i}_{tag}", sh) for i in range(nl) for tag, sh in block_shapes]
+        ("q", (h, h)), ("k", (h, h)), ("v", (h, h)), ("o", (h, h)),
+        ("gate", (h, ffn)), ("up", (h, ffn)), ("down", (ffn, h)),
+    )  # fmt: skip
+    shapes = [(f"l{i}_{tag}", sh) for i in range(nl) for tag, sh in block_shapes]
+    if scale == "1.5b-emb":
+        shapes.append(("embed_tokens.weight", (151936, h)))
+    return shapes
 
 
 def _estimate_scale_gb(scale: str) -> float:
-    total_params = sum(r * c for _, (r, c) in _preset_shapes(scale))
+    total_params = sum(math.prod(sh) for _, sh in _preset_shapes(scale))
     # 3.0625 B/p persistent + 2.0 B/p BF16 gradient buffer
     return total_params * 5.0625 / (1024.0**3)
 
@@ -177,44 +189,62 @@ def _ram_warning(scale: str, ram_gb: float | None) -> str | None:
     return None
 
 
+def _timed_mlx_step_ms(opt: Any, model: Any, grads: Any, mx: Any) -> float:
+    t0 = time.perf_counter()
+    opt.update(model, grads)
+    mx.eval(model.parameters(), opt.state)
+    return (time.perf_counter() - t0) * 1000.0
+
+
+def _build_bench_row(
+    scale: str, total_params: int, times_ms: list[float], mem: tuple[float, float, float],
+    meta: tuple[str, bool, str | None], ram_gb: float | None,
+) -> dict[str, Any]:  # fmt: skip
+    med_ms = float(np.median(times_ms))
+    row: dict[str, Any] = {
+        "scale": scale, "params_m": round(total_params / 1e6, 1),
+        "active_gib": round(mem[0], 3), "peak_gib": round(mem[1], 3), "cache_gib": round(mem[2], 3),
+        "active_gb": round(mem[0], 3), "peak_gb": round(mem[1], 3),
+        "peak_over_active": round(mem[1] / max(mem[0], 1e-6), 3),
+        "median_step_ms": round(med_ms, 2),
+        "p95_step_ms": round(float(np.percentile(times_ms, 95)), 2),
+        "bandwidth_gbs": round((float(total_params) * 8.125) / (max(med_ms, 1e-6) * 1e6), 2),
+        "backend_requested": meta[0],
+        "backend_actual": "cpp_ext" if meta[1] else "metal_py",
+        "using_cpp_extension": bool(meta[1]), "metal_compile_path": meta[2],
+    }  # fmt: skip
+    if (warning := _ram_warning(scale, ram_gb)) is not None:
+        row["warning"] = warning
+    return row
+
+
 def _bench_synthetic_scale(
-    scale: str, ram_gb: float | None, *, cache_limit_mb: int | None = None
-) -> dict[str, Any]:
+    scale: str, ram_gb: float | None, *, cache_limit_mb: int | None = None,
+    backend: str = "auto", emb_state_mode: str = "fp32",
+) -> dict[str, Any]:  # fmt: skip
     import mlx.core as mx
     import mlx.nn as nn
 
-    from ..optim.adamw import ZipSRAdamW
+    from ..optim.mlx_optimizer import ZipSRAdamWMLX
 
     _set_mlx_cache_limit(mx, cache_limit_mb)
     _clear_mlx_cache(mx)
     model, grads = _build_synth_pair(scale, mx, nn)
-    opt = ZipSRAdamW(learning_rate=1e-4)
-    # Warm up Metal JIT compilation and state allocation before measuring steady-state peak.
-    opt.step_model(model, grads)
-    _reset_mlx_peak(mx)
-    times_ms = [_timed_step_ms(opt, model, grads) for _ in range(5)]
-    active, peak, cache = (
-        _mlx_mem_gb(mx, "active"),
-        _mlx_mem_gb(mx, "peak"),
-        _mlx_mem_gb(mx, "cache"),
+    total_params = sum(math.prod(sh) for _, sh in _preset_shapes(scale))
+    opt = ZipSRAdamWMLX(
+        learning_rate=1e-4, use_cpp_extension=(backend != "metal_py"), emb_state_mode=emb_state_mode
     )
-    row: dict[str, Any] = {
-        "scale": scale,
-        "params_m": round(opt.zipsr_params / 1e6, 1),
-        "active_gib": round(active, 3),
-        "peak_gib": round(peak, 3),
-        "cache_gib": round(cache, 3),
-        "active_gb": round(active, 3),
-        "peak_gb": round(peak, 3),
-        "peak_over_active": round(peak / max(active, 1e-6), 3),
-        "median_step_ms": round(float(np.median(times_ms)), 2),
-    }
+    opt.update(model, grads)
+    mx.eval(model.parameters(), opt.state)
+    _reset_mlx_peak(mx)
+    times_ms = [_timed_mlx_step_ms(opt, model, grads, mx) for _ in range(5)]
+    mem = (_mlx_mem_gb(mx, "active"), _mlx_mem_gb(mx, "peak"), _mlx_mem_gb(mx, "cache"))
+    use_ext = bool(getattr(opt, "using_cpp_extension", False))
+    compile_path = probe_ext_capabilities().get("metal_compile_path") if use_ext else None
     del model, grads, opt
     gc.collect()
     _clear_mlx_cache(mx)
-    if (warning := _ram_warning(scale, ram_gb)) is not None:
-        row["warning"] = warning
-    return row
+    return _build_bench_row(scale, total_params, times_ms, mem, (backend, use_ext, compile_path), ram_gb)
 
 
 def _parse_scales(raw: str) -> list[str]:
@@ -241,12 +271,20 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Benchmark ZipSR-MLX on Apple Silicon or CPU.")
     ap.add_argument("--cpu-selftest", action="store_true")
     ap.add_argument("--scales", default="")
+    ap.add_argument("--backend", choices=_VALID_BACKENDS, default="auto")
+    ap.add_argument("--emb-state-mode", choices=_VALID_EMB_MODES, default="fp32")
     ap.add_argument("--cache-limit-mb", type=int, default=None)
     ap.add_argument("--emit-leaderboard-row", action="store_true")
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args(argv)
     if args.cache_limit_mb is not None and args.cache_limit_mb < 0:
         raise SystemExit(f"Invalid --cache-limit-mb: {args.cache_limit_mb} (must be >= 0)")
+    if args.backend == "cpp_ext":
+        try:
+            try_load_cpp_extension(strict=True)
+        except RuntimeError as exc:
+            print(f"ERROR: --backend cpp_ext unavailable: {exc}", file=sys.stderr)
+            return 2
 
     payload: dict[str, Any] = {"machine": _machine_info()}
     if args.cache_limit_mb is not None:
@@ -257,10 +295,11 @@ def main(argv: list[str] | None = None) -> int:
         scales = _parse_scales(args.scales)
         rows = [
             _bench_synthetic_scale(
-                s, payload["machine"]["ram_gb"], cache_limit_mb=args.cache_limit_mb
+                s, payload["machine"]["ram_gb"], cache_limit_mb=args.cache_limit_mb,
+                backend=args.backend, emb_state_mode=args.emb_state_mode,
             )
             for s in scales
-        ]
+        ]  # fmt: skip
         payload["scales"] = rows
         if args.emit_leaderboard_row:
             payload["leaderboard_markdown"] = [

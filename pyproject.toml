@@ -9,7 +9,7 @@ description = "Masterless BF16 + 4-bit stochastic-rounded AdamW and INT8-UE8M0 M
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 authors = [
     { name = "A2O Labs" },
 ]
@@ -30,7 +30,6 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Operating System :: MacOS",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -40,7 +39,7 @@ classifiers = [
 ]
 dependencies = [
     "numpy>=1.24",
-    "mlx>=0.29; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "mlx>=0.30.1; sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]
 
 [project.urls]
@@ -52,8 +51,14 @@ Issues = "https://github.com/a2o-labs/zipsr-mlx/issues"
 
 [project.scripts]
 zipsr-mlx-bench = "zipsr_mlx.cli.bench:main"
+zipsr-mlx-build-ext = "zipsr_mlx.kernels.cpp_primitive.setup:build_extension"
 
 [project.optional-dependencies]
+cpp = [
+    "nanobind>=2.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "cmake>=3.25; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "ninja>=1.11; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
 lm = [
     "mlx-lm>=0.20",
 ]
@@ -62,6 +67,7 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.6",
     "tomli>=2.0; python_version < '3.11'",
+    "z3-solver>=4.13.0",
 ]
 
 [tool.setuptools]
@@ -71,10 +77,15 @@ include-package-data = true
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["zipsr_mlx*"]
-exclude = ["zipsr_mlx.staging*"]
 
 [tool.setuptools.package-data]
-zipsr_mlx = ["py.typed", "kernels/*.metal"]
+zipsr_mlx = [
+    "py.typed",
+    "kernels/*.metal",
+    "kernels/cpp_primitive/*.cpp",
+    "kernels/cpp_primitive/*.hpp",
+    "kernels/cpp_primitive/CMakeLists.txt",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/cpu", "tests/metal"]
@@ -84,7 +95,7 @@ markers = [
 ]
 
 [tool.ruff]
-target-version = "py39"
+target-version = "py310"
 line-length = 100
 src = ["src", "tests", "scripts"]
 
@@ -93,7 +104,7 @@ select = ["E", "F", "I", "B", "UP"]
 ignore = ["E501"]
 
 [tool.mypy]
-python_version = "3.9"
+python_version = "3.10"
 ignore_missing_imports = true
 warn_unused_ignores = true
 check_untyped_defs = true

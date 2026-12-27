@@ -322,11 +322,13 @@ def export_mlx_optimizer_state_dict(
 
 def _populate_state_leaves(new_state: dict[str, Any], adapter: _MlxStateAdapter) -> None:
     for name, vals in adapter.q_state.items():
-        _set_nested_leaf(new_state, name, dict(zip(("mq", "ms", "vq", "vs"), vals)))
+        _set_nested_leaf(new_state, name, dict(zip(("mq", "ms", "vq", "vs"), vals, strict=True)))
     for name, vals in adapter.fp32_state.items():
-        _set_nested_leaf(new_state, name, dict(zip(("w32", "m32", "v32"), vals)))
+        _set_nested_leaf(new_state, name, dict(zip(("w32", "m32", "v32"), vals, strict=True)))
     for name, vals in adapter.emb_rowv_state.items():
-        _set_nested_leaf(new_state, name, dict(zip(("v_row", "m_q_i8", "m_scale_i8"), vals)))
+        _set_nested_leaf(
+            new_state, name, dict(zip(("v_row", "m_q_i8", "m_scale_i8"), vals, strict=True))
+        )
 
 
 def import_mlx_optimizer_state_dict(

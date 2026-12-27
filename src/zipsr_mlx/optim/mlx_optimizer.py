@@ -16,7 +16,8 @@
 from __future__ import annotations
 
 import importlib
-from typing import TYPE_CHECKING, Any, Callable, Union
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from ..core.policy import (
     FP32IslandFn,
@@ -61,7 +62,7 @@ from ._shared import (
     validate_numel_bounds,
 )
 
-LrOrSchedule = Union[float, Callable[[Any], Any]]
+LrOrSchedule = float | Callable[[Any], Any]
 
 if TYPE_CHECKING:
 

@@ -56,6 +56,14 @@ jobs:
       - name: A2O checkpatch strict gate
         run: python3 -B scripts/a2o_checkpatch.py --strict
 
+      - name: A2O checkpatch plant-fault selftest (must exit 1)
+        run: |
+          set +e
+          python3 -B scripts/a2o_checkpatch.py --plant-fault
+          rc=$?
+          set -e
+          test "${rc}" -eq 1
+
   cpu-tests:
     name: cpu-tests (${{ matrix.name }})
     runs-on: ubuntu-latest
@@ -71,8 +79,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: py39
-            python: "3.9"
+          - name: py310
+            python: "3.10"
             coverage: false
           - name: py311
             python: "3.11"
@@ -106,6 +114,15 @@ jobs:
       - name: Mypy strict check with numpy stubs
         if: matrix.coverage
         run: .venv-cpu/bin/mypy src/zipsr_mlx
+
+      - name: Run Z3 formal proofs (zero skipped allowed)
+        run: |
+          out="$(.venv-cpu/bin/pytest tests/cpu/test_z3_mlx_donation_formal.py -v -rs)"
+          echo "${out}"
+          if echo "${out}" | grep -qi "skipped"; then
+            echo "ERROR: Z3 formal proofs must not be skipped" >&2
+            exit 1
+          fi
 
       - name: Run CPU test suite (with coverage)
         if: matrix.coverage

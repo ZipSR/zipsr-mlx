@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, Union
+from typing import Any
 
 from ..core.policy import ZipSRConfig, compute_cautious_min_phi
 from ._emb_rowv_ops import build_fparams_pair_graph, compute_bias_correction_graph
@@ -30,7 +30,7 @@ from ._shared import (
     validate_numel_bounds,
 )
 
-KeyPath = tuple[Union[str, int], ...]
+KeyPath = tuple[str | int, ...]
 
 
 def is_leaf_array(obj: Any) -> bool:
@@ -275,7 +275,7 @@ def dispatch_batch_entries(
     li, bf16_g, caut, sr, rnd = pack_batch_leaf_inputs(batch_entries, opt, ctx)
     outs = ext.zipsr_inplace_step_batch(li, bf16_g, caut, sr, rnd)
     updated: dict[KeyPath, Any] = {}
-    for entry, out in zip(batch_entries, outs):
+    for entry, out in zip(batch_entries, outs, strict=True):
         entry[3]["mq"], entry[3]["ms"], entry[3]["vq"], entry[3]["vs"] = out[1], out[2], out[3], out[4]
         updated[entry[0]] = out[0]
     return updated
