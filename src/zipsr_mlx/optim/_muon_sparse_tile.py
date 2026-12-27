@@ -76,17 +76,17 @@ def aurora_diag_step1(u: Any, mx: Any) -> tuple[Any, Any]:
 
 
 def aurora_diag_step2(x_mid: Any, active_mask: Any, *, tall: bool, mx: Any) -> Any:
-    """Aurora Alg. 3 Step 2: damped alternating row re-balancing (zero extra GEMM)."""
+    """Aurora Alg. 3 Step 2: op-norm <= 1.0 damped row re-balancing (no Stage-2 Frob renorm)."""
     x32 = x_mid.astype(mx.float32)
-    row_axis = -2 if tall else -1
-    mask_t = active_mask.T if tall else active_mask
-    r1 = mx.sqrt(mx.sum(x32 * x32, axis=row_axis, keepdims=True))
-    valid = mask_t & (r1 > MUON_RMS_MATCHED_MIN_RMS)
-    n_act = mx.maximum(mx.sum(valid.astype(mx.float32)), 1.0)
-    mean_r1 = mx.sum(mx.where(valid, r1, 0.0)) / n_act
-    num = mx.sqrt(mx.maximum(mean_r1, MUON_RMS_MATCHED_MIN_RMS))
-    den = mx.sqrt(mx.maximum(r1, MUON_RMS_MATCHED_MIN_RMS))
-    return x32 * mx.where(valid, num / den, 0.0)
+    r1 = mx.sqrt(mx.sum(x32 * x32, axis=(-2 if tall else -1), keepdims=True))
+    valid = (active_mask.T if tall else active_mask) & (r1 > MUON_RMS_MATCHED_MIN_RMS)
+    r1_rms = mx.sqrt(
+        mx.sum(mx.where(valid, r1 * r1, 0.0)) / mx.maximum(mx.sum(valid.astype(mx.float32)), 1.0)
+    )
+    d2_cap = mx.where(
+        valid, mx.minimum(mx.sqrt(r1_rms / mx.maximum(r1, MUON_RMS_MATCHED_MIN_RMS)), 4.0), 0.0
+    )
+    return x32 * (d2_cap / mx.maximum(mx.max(d2_cap), MUON_RMS_MATCHED_MIN_RMS))
 
 
 def resolve_muon_eff_lr_and_decay(
@@ -339,7 +339,8 @@ def aurora_polar_express_run(
     else:
         s1 = min(2, max(1, len(coeffs) - 1))
         x_mid = pe_fn(x, coeffs[:s1], w_dt, mx)
-        x2 = _norm_pe_input(aurora_diag_step2(x_mid, mask, tall=tall, mx=mx), w_dt, method, mx)
+        x2 = aurora_diag_step2(x_mid, mask, tall=tall, mx=mx).astype(w_dt)
+        mx.eval(x2)
         out = pe_fn(x2, coeffs[s1:], w_dt, mx)
     res = mx.contiguous(out.T) if (tall and hasattr(mx, "contiguous")) else (out.T if tall else out)
     mx.eval(res)

@@ -83,6 +83,12 @@ def _install_np_mlx(monkeypatch: pytest.MonkeyPatch) -> Any:
     fake_mx.maximum = lambda a, b: _NpArr(  # type: ignore[attr-defined]
         np.maximum(a._data, b._data if isinstance(b, _NpArr) else b), "float32"
     )
+    fake_mx.minimum = lambda a, b: _NpArr(  # type: ignore[attr-defined]
+        np.minimum(a._data, b._data if isinstance(b, _NpArr) else b), "float32"
+    )
+    fake_mx.max = lambda a, axis=None, keepdims=False: _NpArr(  # type: ignore[attr-defined]
+        np.max(a._data, axis=axis, keepdims=keepdims), "float32"
+    )
     fake_mx.where = lambda cond, x, y: _NpArr(  # type: ignore[attr-defined]
         np.where(
             cond._data,
@@ -154,6 +160,29 @@ def test_aurora_diag_zero_row_safe_and_orthogonal(monkeypatch: pytest.MonkeyPatc
     assert ZipSRMuon(ortho_precond="aurora_diag").memory_summary()["sparse_age_bytes"] == 0
     with pytest.raises(ValueError, match="ortho_precond"):
         polar_express_ortho(_NpArr(np.eye(4, dtype=np.float32)), ortho_precond="bad")
+
+
+def test_aurora_diag_high_rank_512x256_opnorm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """High-rank 512x256 stress test: op-norm <= 1.0 Stage-2 avoids sqrt(N) collapse."""
+    _install_np_mlx(monkeypatch)
+    rng = np.random.default_rng(20261227)
+    raw = rng.standard_normal((512, 256)).astype(np.float32)
+    raw[10:20, :] *= np.float32(100.0)
+    raw[20:40, :] = raw[20:21, :] + np.float32(1e-3) * rng.standard_normal((20, 256)).astype(
+        np.float32
+    )
+    zero_rows = [0, 1, 255, 511]
+    raw[zero_rows, :] = 0.0
+    u = _NpArr(raw, "float32")
+    eye = np.eye(256, dtype=np.float32)
+    for variant in ("nanochat_prebaked_1p02", "smooth_knee_8bit_1p02"):
+        out = polar_express_ortho(
+            u, variant=variant, work_dtype="float32", ortho_precond="aurora_diag"
+        )._data
+        assert np.isfinite(out).all()
+        assert np.all(out[zero_rows, :] == 0.0)
+        rel_err = float(np.linalg.norm(out.T @ out - eye, "fro") / math.sqrt(256.0))
+        assert rel_err <= 0.25, f"{variant} high-rank err={rel_err:.4f} > 0.25"
 
 
 def test_rms_matched_moonlight_identity_cap_and_wd_decoupling(

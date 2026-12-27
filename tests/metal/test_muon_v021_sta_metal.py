@@ -125,6 +125,32 @@ def test_metal_sta_aurora_and_rms_matched_wd_decoupling() -> None:
     assert math.isclose(dec_cap, expected, rel_tol=1e-12)
 
 
+def test_metal_sta_aurora_high_rank_512x256_opnorm() -> None:
+    """Verify high-rank 512x256 BF16 aurora_diag preserves orthogonality without sqrt(N) collapse."""
+    import mlx.core as mx
+
+    rng = np.random.default_rng(20261227)
+    raw = rng.standard_normal((512, 256)).astype(np.float32)
+    raw[10:20, :] *= np.float32(100.0)
+    raw[20:40, :] = raw[20:21, :] + np.float32(1e-3) * rng.standard_normal((20, 256)).astype(
+        np.float32
+    )
+    zero_rows = [0, 1, 255, 511]
+    raw[zero_rows, :] = 0.0
+    u = mx.array(raw, dtype=mx.bfloat16)
+    eye = np.eye(256, dtype=np.float32)
+    for variant in ("nanochat_prebaked_1p02", "smooth_knee_8bit_1p02"):
+        o_aur = polar_express_ortho(
+            u, variant=variant, work_dtype="bfloat16", ortho_precond="aurora_diag"
+        )
+        mx.eval(o_aur)
+        out = np.array(o_aur.astype(mx.float32))
+        assert np.isfinite(out).all()
+        assert np.all(out[zero_rows, :] == 0.0)
+        rel_err = float(np.linalg.norm(out.T @ out - eye, "fro") / math.sqrt(256.0))
+        assert rel_err <= 0.25, f"{variant} M4 high-rank err={rel_err:.4f} > 0.25"
+
+
 def test_metal_fast_edge_ffn_4096x14336_speedup_and_attn_dense() -> None:
     """Measure real M4 speedup on 4096x14336 FFN and confirm Attention stays 100% dense."""
     import mlx.core as mx
