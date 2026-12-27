@@ -350,15 +350,20 @@ def test_cpp_primitive_static_defects_d1_to_d8_closed() -> None:
     assert '"zipsr_adamw_nf4_dyn4_step_bf16g"' in cpp
     assert '"zipsr_adamw_nf4_dyn4_step_f32g"' in cpp
 
-    # D-5: non-contiguous inputs materialized via CopyType::General (zero void-stream no-op).
-    assert "mlx::core::copy_gpu(src, contig, mlx::core::CopyType::General, s);" in cpp
+    # D-5: non-contiguous inputs materialized via public mlx::core::contiguous at graph build;
+    # eval_gpu fails closed on !row_contiguous (zero unexported copy_gpu or void-stream no-op).
+    assert "mlx::core::contiguous(src, /*allow_col_major=*/false, s)" in cpp
+    assert "row_contiguous" in cpp
+    assert "require_row_contiguous(" in cpp
+    assert "mlx::core::copy_gpu" not in cpp
     assert "(void)stream;" not in cpp
 
     # D-6: static-only ZipSRStaticConfig in is_equivalent(), output_shapes(), single encoder.
     assert "struct ZipSRStaticConfig" in hpp
     assert "StepHyperParams" not in hpp and "StepHyperParams" not in cpp
     assert "output_shapes(" in hpp and "output_shapes(" in cpp
-    assert "d.get_command_encoder(s.index)" in cpp
+    assert "mlx::core::metal::get_command_encoder(s)" in cpp
+    assert "d.get_command_encoder(" not in cpp
     assert "waitUntilCompleted" not in cpp
 
     # D-7: dladdr colocated .metallib resolution.

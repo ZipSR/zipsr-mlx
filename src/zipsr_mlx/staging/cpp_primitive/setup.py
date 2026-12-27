@@ -69,6 +69,32 @@ def _probe_build_prereqs(allow_runtime_metal_compile: bool = True) -> list[str]:
     return missing
 
 
+def _build_cmake_configure_cmd(
+    cpp_dir: Path,
+    build_dir: Path,
+    mlx_dir: str,
+    nb_dir: str,
+    *,
+    allow_runtime_metal: bool,
+) -> list[str]:
+    runtime_flag = "ON" if allow_runtime_metal else "OFF"
+    cmd = [
+        "cmake",
+        "-S",
+        str(cpp_dir),
+        "-B",
+        str(build_dir),
+        f"-DPython_EXECUTABLE={sys.executable}",
+        f"-DCMAKE_PREFIX_PATH={mlx_dir};{nb_dir}",
+        "-DCMAKE_BUILD_TYPE=Release",
+        f"-DZIPSR_ALLOW_RUNTIME_METAL_COMPILE={runtime_flag}",
+    ]
+    mlx_cmake_dir = Path(mlx_dir) / "share" / "cmake" / "MLX"
+    if (mlx_cmake_dir / "MLXConfig.cmake").is_file():
+        cmd.append(f"-DMLX_DIR={mlx_cmake_dir}")
+    return cmd
+
+
 def build_extension() -> None:
     if platform.system() != "Darwin":
         raise SystemExit("zipsr_mlx_ext requires macOS (Apple Silicon + Metal 3.1).")
@@ -94,16 +120,13 @@ def build_extension() -> None:
     env = os.environ.copy()
     runtime_flag = "ON" if allow_runtime_metal else "OFF"
     subprocess.check_call(
-        [
-            "cmake",
-            "-S",
-            str(cpp_dir),
-            "-B",
-            str(build_dir),
-            f"-DCMAKE_PREFIX_PATH={mlx_dir};{nb_dir}",
-            "-DCMAKE_BUILD_TYPE=Release",
-            f"-DZIPSR_ALLOW_RUNTIME_METAL_COMPILE={runtime_flag}",
-        ],
+        _build_cmake_configure_cmd(
+            cpp_dir,
+            build_dir,
+            mlx_dir,
+            nb_dir,
+            allow_runtime_metal=allow_runtime_metal,
+        ),
         env=env,
     )
     subprocess.check_call(["cmake", "--build", str(build_dir), "--parallel"], env=env)

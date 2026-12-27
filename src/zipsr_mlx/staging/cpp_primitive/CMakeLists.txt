@@ -39,6 +39,7 @@ find_package(MLX CONFIG REQUIRED)
 nanobind_add_module(
   zipsr_mlx_ext
   NB_STATIC
+  NB_DOMAIN mlx
   zipsr_mlx_primitive.cpp
   bindings.cpp
 )

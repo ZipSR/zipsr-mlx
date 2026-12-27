@@ -549,3 +549,88 @@ def test_fix_mlx7_cmake_path_a_path_b_failclosed_and_setup_probe(monkeypatch) ->
     assert mod._allow_runtime_metal_compile_from_env() is False
     monkeypatch.delenv("ZIPSR_ALLOW_RUNTIME_METAL_COMPILE", raising=False)
     assert mod._allow_runtime_metal_compile_from_env() is True
+
+
+def test_fix_mlx8_to_11_mlx033_nanobind_domain_and_public_contiguous_api(
+    tmp_path, monkeypatch
+) -> None:
+    """[FIX-MLX-8..11]: Verify NB_DOMAIN mlx, Python_EXECUTABLE/MLX_DIR, and mlx 0.33.0 APIs."""
+    import importlib.util
+    import sys
+
+    from conftest import REPO_ROOT
+
+    cpp_dir = REPO_ROOT / "src" / "zipsr_mlx" / "staging" / "cpp_primitive"
+    cmake = (cpp_dir / "CMakeLists.txt").read_text(encoding="utf-8")
+    nb_block = cmake.split("nanobind_add_module(", maxsplit=1)[1].split(")", maxsplit=1)[0]
+    assert "NB_DOMAIN mlx" in nb_block
+    idx_nb = cmake.index("nanobind_add_module(")
+    idx_opt = cmake.index(
+        "target_compile_options(zipsr_mlx_ext PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${A2O_CXX_DIALECT_FLAG}>)"
+    )
+    assert idx_opt > idx_nb
+    assert "-std=metal3.1 -fmath-mode=safe" in cmake and "FATAL_ERROR" in cmake
+
+    setup_src = (cpp_dir / "setup.py").read_text(encoding="utf-8")
+    assert "-DPython_EXECUTABLE=" in setup_src
+    assert "-DMLX_DIR=" in setup_src
+    spec = importlib.util.spec_from_file_location(
+        "zipsr_cpp_primitive_setup_fix8", cpp_dir / "setup.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(sys, "executable", "/opt/venv/bin/python3.12")
+
+    mlx_no_cfg = tmp_path / "mlx_no_cfg"
+    mlx_no_cfg.mkdir()
+    cmd_off = mod._build_cmake_configure_cmd(
+        cpp_dir, tmp_path / "build", str(mlx_no_cfg), "/opt/nb", allow_runtime_metal=False
+    )
+    assert "-DPython_EXECUTABLE=/opt/venv/bin/python3.12" in cmd_off
+    assert f"-DCMAKE_PREFIX_PATH={mlx_no_cfg};/opt/nb" in cmd_off
+    assert "-DZIPSR_ALLOW_RUNTIME_METAL_COMPILE=OFF" in cmd_off
+    assert not any(arg.startswith("-DMLX_DIR=") for arg in cmd_off)
+
+    mlx_with_cfg = tmp_path / "mlx_with_cfg"
+    cmake_cfg_dir = mlx_with_cfg / "share" / "cmake" / "MLX"
+    cmake_cfg_dir.mkdir(parents=True)
+    (cmake_cfg_dir / "MLXConfig.cmake").write_text("# mock\n", encoding="utf-8")
+    cmd_on = mod._build_cmake_configure_cmd(
+        cpp_dir, tmp_path / "build", str(mlx_with_cfg), "/opt/nb", allow_runtime_metal=True
+    )
+    assert "-DPython_EXECUTABLE=/opt/venv/bin/python3.12" in cmd_on
+    assert f"-DCMAKE_PREFIX_PATH={mlx_with_cfg};/opt/nb" in cmd_on
+    assert "-DZIPSR_ALLOW_RUNTIME_METAL_COMPILE=ON" in cmd_on
+    assert f"-DMLX_DIR={cmake_cfg_dir}" in cmd_on
+
+    cpp = (cpp_dir / "zipsr_mlx_primitive.cpp").read_text(encoding="utf-8")
+    for required in (
+        '#include "mlx/ops.h"',
+        "mlx::core::contiguous(",
+        "ensure_row_contiguous(",
+        "require_row_contiguous(",
+        "@formal:donation_guard",
+        "@formal:threadgroup_bounds",
+        "@formal:nocopy_alignment",
+        "array_desc_use_count == 1u &&",
+    ):
+        assert required in cpp, f"Missing required token in zipsr_mlx_primitive.cpp: {required}"
+    assert cpp.count("mlx::core::metal::get_command_encoder(s)") == 4
+
+    for forbidden in (
+        "mlx::core::copy_gpu",
+        "d.get_command_encoder(",
+        "d.add_temporary(",
+        "mlx/backend/gpu/copy.h",
+    ):
+        assert forbidden not in cpp, f"Forbidden legacy mlx token remained: {forbidden}"
+
+    for entry in (
+        "std::vector<mlx::core::array> zipsr_inplace_step(",
+        "std::vector<std::vector<mlx::core::array>> zipsr_inplace_step_batch(",
+        "std::vector<mlx::core::array> zipsr_muon_int8_step(",
+        "mlx::core::array zipsr_muon_writeback(",
+    ):
+        body = cpp.split(entry, maxsplit=1)[1].split("\n}\n", maxsplit=1)[0]
+        assert "ensure_row_contiguous(" in body, f"{entry} missing ensure_row_contiguous"

@@ -25,8 +25,8 @@
 #include <vector>
 
 #include "mlx/allocator.h"
-#include "mlx/backend/gpu/copy.h"
 #include "mlx/backend/metal/device.h"
+#include "mlx/ops.h"
 #include "mlx/utils.h"
 
 #ifdef __APPLE__
@@ -124,17 +124,24 @@ inline bool is_vec4_16b_aligned(
   return guards::all_ptrs_vec4_aligned(addrs);
 }
 
-inline mlx::core::array materialize_contiguous_gpu(
+inline mlx::core::array ensure_row_contiguous(
     const mlx::core::array& src,
-    const mlx::core::Stream& s,
-    mlx::core::metal::Device& d) {
+    mlx::core::Stream s) {
   if (src.flags().row_contiguous) {
     return src;
   }
-  mlx::core::array contig(src.shape(), src.dtype(), nullptr, {});
-  mlx::core::copy_gpu(src, contig, mlx::core::CopyType::General, s);
-  d.add_temporary(contig, s.index);
-  return contig;
+  return mlx::core::contiguous(src, /*allow_col_major=*/false, s);
+}
+
+inline const mlx::core::array& require_row_contiguous(
+    const mlx::core::array& src,
+    const char* slot_name) {
+  if (!src.flags().row_contiguous) {
+    throw std::invalid_argument(
+        std::string("ZipSR MLX Primitive requires row-contiguous input for ") + slot_name +
+        " (materialize via mlx::core::contiguous during graph construction).");
+  }
+  return src;
 }
 
 inline mlx::core::array donate_or_allocate_output(
@@ -143,7 +150,9 @@ inline mlx::core::array donate_or_allocate_output(
     mlx::core::array& out_arr,
     const mlx::core::Stream& s,
     mlx::core::metal::Device& d) {
-  const auto& in_arr = inputs[in_slot];
+  (void)s;
+  (void)d;
+  const auto& in_arr = require_row_contiguous(inputs[in_slot], "donated_state_input");
   const bool donatable_rc = in_arr.is_donatable();
   const DonationGuardModel guard{
       reinterpret_cast<std::uint64_t>(in_arr.data<std::uint8_t>()),
@@ -159,9 +168,8 @@ inline mlx::core::array donate_or_allocate_output(
     out_arr.copy_shared_buffer(in_arr);
     return in_arr;
   }
-  mlx::core::array read_src = materialize_contiguous_gpu(in_arr, s, d);
   out_arr.set_data(mlx::core::allocator::malloc(out_arr.nbytes()));
-  return read_src;
+  return in_arr;
 }
 
 std::string read_metal_source_file(const std::string& ext_dir) {
@@ -315,6 +323,9 @@ void validate_eval_inputs(
   if (step_u.dtype() != mlx::core::uint32 || step_u.size() < 3u) {
     throw std::invalid_argument("step_u must be uint32 with >= 3 elements.");
   }
+  for (std::size_t k = 0u; k < kAdamWInputCount; ++k) {
+    (void)require_row_contiguous(inputs[in_base + k], "adamw_input");
+  }
 }
 
 void encode_single_adamw_leaf(
@@ -333,10 +344,10 @@ void encode_single_adamw_leaf(
     bound_state_reads.push_back(
         donate_or_allocate_output(inputs, in_base + pair.input_slot, outputs[out_base + pair.output_slot], s, d));
   }
-  mlx::core::array g_read = materialize_contiguous_gpu(inputs[in_base + 1u], s, d);
-  mlx::core::array dims_read = materialize_contiguous_gpu(inputs[in_base + 6u], s, d);
-  mlx::core::array fparams_read = materialize_contiguous_gpu(inputs[in_base + 7u], s, d);
-  mlx::core::array step_u_read = materialize_contiguous_gpu(inputs[in_base + 8u], s, d);
+  const auto& g_read = require_row_contiguous(inputs[in_base + 1u], "g_in");
+  const auto& dims_read = require_row_contiguous(inputs[in_base + 6u], "dims_seed_flags");
+  const auto& fparams_read = require_row_contiguous(inputs[in_base + 7u], "fparams");
+  const auto& step_u_read = require_row_contiguous(inputs[in_base + 8u], "step_u");
 
   const std::vector<mlx::core::array> align_reads = {
       bound_state_reads[0],
@@ -407,6 +418,9 @@ void validate_muon_int8_inputs(
   if (inputs[5].dtype() != mlx::core::uint32 || inputs[5].size() < 2u) {
     throw std::invalid_argument("muon uparams must be uint32 with >= 2 elements.");
   }
+  for (std::size_t k = 0u; k < kMuonInputCount; ++k) {
+    (void)require_row_contiguous(inputs[k], "muon_int8_input");
+  }
 }
 
 void validate_muon_wb_inputs(
@@ -433,6 +447,9 @@ void validate_muon_wb_inputs(
   }
   if (inputs[4].dtype() != mlx::core::uint32 || inputs[4].size() < 6u) {
     throw std::invalid_argument("muon wb uparams must be uint32 with >= 6 elements.");
+  }
+  for (std::size_t k = 0u; k < kMuonWbInputCount; ++k) {
+    (void)require_row_contiguous(inputs[k], "muon_wb_input");
   }
 }
 
@@ -536,7 +553,7 @@ void ZipSRInplaceStepPrimitive::eval_gpu(
   auto& d = mlx::core::metal::device(s.device);
   const std::string ext_dir = resolve_ext_dir();
   auto* lib = load_metal_library_path_a_or_b(d, ext_dir);
-  auto& enc = d.get_command_encoder(s.index);
+  auto& enc = mlx::core::metal::get_command_encoder(s);
   encode_single_adamw_leaf(inputs, 0u, outputs, 0u, cfg_, s, d, enc, lib);
 }
 
@@ -590,16 +607,16 @@ void ZipSRMuonInt8Primitive::eval_gpu(
   }
   outputs[2].set_data(mlx::core::allocator::malloc(outputs[2].nbytes()));
 
-  mlx::core::array g_read = materialize_contiguous_gpu(inputs[0], s, d);
-  mlx::core::array dims_read = materialize_contiguous_gpu(inputs[3], s, d);
-  mlx::core::array fparams_read = materialize_contiguous_gpu(inputs[4], s, d);
-  mlx::core::array uparams_read = materialize_contiguous_gpu(inputs[5], s, d);
+  const auto& g_read = require_row_contiguous(inputs[0], "muon_g_in");
+  const auto& dims_read = require_row_contiguous(inputs[3], "muon_dims");
+  const auto& fparams_read = require_row_contiguous(inputs[4], "muon_fparams");
+  const auto& uparams_read = require_row_contiguous(inputs[5], "muon_uparams");
 
   auto* lib = load_metal_library_path_a_or_b(d, resolve_ext_dir());
   const char* kname = cfg_.bf16_grad ? "zipsr_muon_int8_ue8m0_packed_bf16g"
                                      : "zipsr_muon_int8_ue8m0_packed_f32g";
   auto* kernel = d.get_kernel(kname, lib);
-  auto& enc = d.get_command_encoder(s.index);
+  auto& enc = mlx::core::metal::get_command_encoder(s);
   enc.set_compute_pipeline_state(kernel);
   // 9 MLX array slots (<= 31) matching zipsr_muon_int8_ue8m0_packed_kernel ABI.
   enc.set_input_array(g_read, 0);
@@ -647,16 +664,16 @@ void ZipSRMuonWritebackPrimitive::eval_gpu(
   auto& d = mlx::core::metal::device(s.device);
 
   mlx::core::array p_read = donate_or_allocate_output(inputs, 0u, outputs[0], s, d);
-  mlx::core::array o_read = materialize_contiguous_gpu(inputs[1], s, d);
-  mlx::core::array dims_read = materialize_contiguous_gpu(inputs[2], s, d);
-  mlx::core::array fparams_read = materialize_contiguous_gpu(inputs[3], s, d);
-  mlx::core::array uparams_read = materialize_contiguous_gpu(inputs[4], s, d);
+  const auto& o_read = require_row_contiguous(inputs[1], "muon_o_in");
+  const auto& dims_read = require_row_contiguous(inputs[2], "muon_wb_dims");
+  const auto& fparams_read = require_row_contiguous(inputs[3], "muon_wb_fparams");
+  const auto& uparams_read = require_row_contiguous(inputs[4], "muon_wb_uparams");
 
   auto* lib = load_metal_library_path_a_or_b(d, resolve_ext_dir());
   const char* kname = cfg_.bf16_ortho ? "zipsr_muon_bf16_sr_wb_packed_bf16o"
                                       : "zipsr_muon_bf16_sr_wb_packed_f32o";
   auto* kernel = d.get_kernel(kname, lib);
-  auto& enc = d.get_command_encoder(s.index);
+  auto& enc = mlx::core::metal::get_command_encoder(s);
   enc.set_compute_pipeline_state(kernel);
   // 6 MLX slots (<= 31) matching zipsr_muon_bf16_sr_wb_packed_kernel ABI.
   enc.set_input_array(p_read, 0);
@@ -699,7 +716,16 @@ std::vector<mlx::core::array> zipsr_inplace_step(
   auto stream = mlx::core::to_stream(s);
   auto prim = std::make_shared<ZipSRInplaceStepPrimitive>(stream, cfg);
   std::vector<mlx::core::array> inputs = {
-      p_bf16, g_in, m_q_packed, m_scale, v_q_packed, v_scale, dims_seed_flags, fparams, step_u};
+      ensure_row_contiguous(p_bf16, stream),
+      ensure_row_contiguous(g_in, stream),
+      ensure_row_contiguous(m_q_packed, stream),
+      ensure_row_contiguous(m_scale, stream),
+      ensure_row_contiguous(v_q_packed, stream),
+      ensure_row_contiguous(v_scale, stream),
+      ensure_row_contiguous(dims_seed_flags, stream),
+      ensure_row_contiguous(fparams, stream),
+      ensure_row_contiguous(step_u, stream),
+  };
   std::vector<mlx::core::Shape> out_shapes = prim->output_shapes(inputs);
   std::vector<mlx::core::Dtype> out_dtypes = {
       p_bf16.dtype(), m_q_packed.dtype(), m_scale.dtype(), v_q_packed.dtype(), v_scale.dtype()};
@@ -735,7 +761,7 @@ void ZipSRBatchInplaceStepPrimitive::eval_gpu(
   auto s = stream();
   auto& d = mlx::core::metal::device(s.device);
   auto* lib = load_metal_library_path_a_or_b(d, resolve_ext_dir());
-  auto& enc = d.get_command_encoder(s.index);
+  auto& enc = mlx::core::metal::get_command_encoder(s);
   mlx::core::metal::CommandEncoder::ConcurrentContext concurrent(enc);
   for (std::size_t i = 0u; i < n_leaves; ++i) {
     encode_single_adamw_leaf(
@@ -790,6 +816,7 @@ std::vector<std::vector<mlx::core::array>> zipsr_inplace_step_batch(
   if (n_leaves == 0u) {
     return {};
   }
+  auto stream = mlx::core::to_stream(s);
   std::vector<mlx::core::array> flat_inputs;
   std::vector<mlx::core::Dtype> out_dtypes;
   flat_inputs.reserve(n_leaves * kAdamWInputCount);
@@ -799,14 +826,15 @@ std::vector<std::vector<mlx::core::array>> zipsr_inplace_step_batch(
     if (in.size() != kAdamWInputCount) {
       throw std::invalid_argument("Each batch leaf entry must contain exactly 9 inputs.");
     }
-    flat_inputs.insert(flat_inputs.end(), in.begin(), in.end());
+    for (std::size_t k = 0u; k < kAdamWInputCount; ++k) {
+      flat_inputs.push_back(ensure_row_contiguous(in[k], stream));
+    }
     out_dtypes.push_back(in[0].dtype());
     out_dtypes.push_back(in[2].dtype());
     out_dtypes.push_back(in[3].dtype());
     out_dtypes.push_back(in[4].dtype());
     out_dtypes.push_back(in[5].dtype());
   }
-  auto stream = mlx::core::to_stream(s);
   auto prim = std::make_shared<ZipSRBatchInplaceStepPrimitive>(stream, leaf_cfgs);
   std::vector<mlx::core::Shape> out_shapes = prim->output_shapes(flat_inputs);
   std::vector<mlx::core::array> flat_outs =
@@ -831,7 +859,14 @@ std::vector<mlx::core::array> zipsr_muon_int8_step(
     mlx::core::StreamOrDevice s) {
   auto stream = mlx::core::to_stream(s);
   auto prim = std::make_shared<ZipSRMuonInt8Primitive>(stream, cfg);
-  std::vector<mlx::core::array> inputs = {g_in, mq_in, ms_in, dims, fparams, uparams};
+  std::vector<mlx::core::array> inputs = {
+      ensure_row_contiguous(g_in, stream),
+      ensure_row_contiguous(mq_in, stream),
+      ensure_row_contiguous(ms_in, stream),
+      ensure_row_contiguous(dims, stream),
+      ensure_row_contiguous(fparams, stream),
+      ensure_row_contiguous(uparams, stream),
+  };
   std::vector<mlx::core::Shape> out_shapes = prim->output_shapes(inputs);
   std::vector<mlx::core::Dtype> out_dtypes = {
       mlx::core::int8, mlx::core::uint8, mlx::core::uint16};
@@ -848,7 +883,13 @@ mlx::core::array zipsr_muon_writeback(
     mlx::core::StreamOrDevice s) {
   auto stream = mlx::core::to_stream(s);
   auto prim = std::make_shared<ZipSRMuonWritebackPrimitive>(stream, cfg);
-  std::vector<mlx::core::array> inputs = {p_in, o_in, dims, fparams, uparams};
+  std::vector<mlx::core::array> inputs = {
+      ensure_row_contiguous(p_in, stream),
+      ensure_row_contiguous(o_in, stream),
+      ensure_row_contiguous(dims, stream),
+      ensure_row_contiguous(fparams, stream),
+      ensure_row_contiguous(uparams, stream),
+  };
   std::vector<mlx::core::Shape> out_shapes = prim->output_shapes(inputs);
   auto outs = mlx::core::array::make_arrays(out_shapes, {mlx::core::uint16}, prim, inputs);
   return outs[0];
