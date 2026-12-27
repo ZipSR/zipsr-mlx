@@ -40,8 +40,9 @@ from .adamw import (
 
 LrOrSchedule = Union[float, Callable[[int], float]]
 
-# Strict two-enum Polar Express coefficients (arXiv:2505.16932v5).
-# NEVER divide nanochat_prebaked_1p02 a second time by 1.01 or 1.02.
+# Polar Express coefficients (arXiv:2505.16932v5) plus optional prebaked 1.02 smooth-knee
+# 8-bit/6-bit enums (recommended for INT8-UE8M0 ZipSRMuon: polar_express_variant="smooth_knee_8bit_1p02").
+# NEVER divide any *_1p02 variant a second time by 1.01 or 1.02; 4-bit is intentionally omitted.
 POLAR_EXPRESS_COEFFS: dict[str, tuple[tuple[float, float, float], ...]] = {
     "nanochat_prebaked_1p02": (
         (8.156554524902461, -22.48329292557795, 15.878769915207462),
@@ -56,6 +57,20 @@ POLAR_EXPRESS_COEFFS: dict[str, tuple[tuple[float, float, float], ...]] = {
         (3.909594904437915, -2.823351735039516, 0.525036976939003),
         (3.285564017198615, -2.415301959635945, 0.485294065527909),
         (2.300652019954817, -1.6689039845747493, 0.4188073119525673),
+    ),
+    "smooth_knee_8bit_1p02": (
+        (5.16914933670535, -5.458679604344805, 0.7152506578368151),
+        (4.220687660909013, -2.789131269816539, 0.5063764415977041),
+        (2.375027047114492, -0.8977290981985204, 0.11991167167196295),
+        (2.5788511291265164, -1.127670075384295, 0.09549050476844934),
+        (2.2450830580065575, -1.5845122306118162, 0.3922058448115416),
+    ),
+    "smooth_knee_6bit_1p02": (
+        (6.34646874301518, -12.843894068332762, 8.358881275785349),
+        (1.7259322894870215, -0.9752680919831803, 0.16127647551032584),
+        (2.138448662767934, 0.0020910318944648756, -1.5041434836500984),
+        (1.4487628847153646, -1.8494137231463088, 0.7101523491141057),
+        (3.5362270281033847, -1.7555261026555669, -18.020838133970628),
     ),
 }
 _NS5_COEFFS: tuple[float, float, float] = (3.4445, -4.7750, 2.0315)
@@ -79,7 +94,14 @@ _MUON_SCHEMA_VERSION = 1
 
 @dataclasses.dataclass(frozen=True)
 class ZipSRMuonConfig:
-    """Immutable configuration for ZipSR-Muon (hard-locks BF16/FP32 Polar Express)."""
+    """Immutable configuration for ZipSR-Muon (hard-locks BF16/FP32 Polar Express).
+
+    `polar_express_variant` defaults to `"nanochat_prebaked_1p02"` for backward
+    compatibility; for `INT8-UE8M0` `ZipSRMuon`, explicitly setting
+    `polar_express_variant="smooth_knee_8bit_1p02"` is recommended (optional
+    `"smooth_knee_6bit_1p02"` is also available; `"smooth_knee_4bit_1p02"` is
+    intentionally omitted and rejected with `ValueError`).
+    """
 
     learning_rate: float = 0.02
     momentum: float = 0.95
@@ -303,7 +325,12 @@ def _run_aux_groups(
 
 
 class ZipSRMuon:
-    """Masterless BF16-SR + INT8-RTN/UE8M0 Muon with ZipSRAdamW auxiliary parameters."""
+    """Masterless BF16-SR + INT8-RTN/UE8M0 Muon with ZipSRAdamW auxiliary parameters.
+
+    `polar_express_variant` defaults to `"nanochat_prebaked_1p02"`; for `INT8-UE8M0`
+    `ZipSRMuon`, explicitly passing `polar_express_variant="smooth_knee_8bit_1p02"` is
+    recommended (never divide `*_1p02` coefficients a second time; `float16` forbidden).
+    """
 
     def __init__(
         self,
