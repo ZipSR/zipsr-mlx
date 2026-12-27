@@ -1,8 +1,36 @@
 cmake_minimum_required(VERSION 3.25)
 project(zipsr_mlx_ext LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
+include(CheckCXXCompilerFlag)
+
+option(ZIPSR_REQUIRE_CXX26 "Fail configure when -std=c++26/-std=c++2c is unavailable" OFF)
+option(ZIPSR_ALLOW_RUNTIME_METAL_COMPILE "Enable Path B runtime Metal safe+precise compilation" ON)
+
+set(A2O_CXX_DIALECT_FLAG "")
+if(MSVC)
+  check_cxx_compiler_flag("/std:c++latest" _ZIPSR_HAS_CXXLATEST)
+  if(_ZIPSR_HAS_CXXLATEST)
+    set(A2O_CXX_DIALECT_FLAG "/std:c++latest")
+  endif()
+else()
+  check_cxx_compiler_flag("-std=c++26" _ZIPSR_HAS_CXX26)
+  if(_ZIPSR_HAS_CXX26)
+    set(A2O_CXX_DIALECT_FLAG "-std=c++26")
+  else()
+    check_cxx_compiler_flag("-std=c++2c" _ZIPSR_HAS_CXX2C)
+    if(_ZIPSR_HAS_CXX2C)
+      set(A2O_CXX_DIALECT_FLAG "-std=c++2c")
+    endif()
+  endif()
+endif()
+
+if(NOT A2O_CXX_DIALECT_FLAG)
+  if(ZIPSR_REQUIRE_CXX26)
+    message(FATAL_ERROR "ZIPSR_REQUIRE_CXX26=ON but compiler lacks -std=c++26 / -std=c++2c")
+  endif()
+  set(A2O_CXX_DIALECT_FLAG "-std=c++20")
+  message(WARNING "Host compiler lacks C++26/c++2c; falling back to ${A2O_CXX_DIALECT_FLAG}")
+endif()
 
 find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
 find_package(nanobind CONFIG REQUIRED)
@@ -15,11 +43,25 @@ nanobind_add_module(
   bindings.cpp
 )
 
+# [BG-R1-2]: Must stay AFTER nanobind_add_module(...) so nanobind's default cxx_std_17 cannot downgrade CXX.
+target_compile_options(zipsr_mlx_ext PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${A2O_CXX_DIALECT_FLAG}>)
+target_compile_definitions(
+  zipsr_mlx_ext
+  PRIVATE
+    ZIPSR_ALLOW_RUNTIME_METAL_COMPILE=$<BOOL:${ZIPSR_ALLOW_RUNTIME_METAL_COMPILE}>
+)
+
 target_include_directories(zipsr_mlx_ext PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+if(DEFINED MLX_INCLUDE_DIRS)
+  target_include_directories(zipsr_mlx_ext SYSTEM PRIVATE ${MLX_INCLUDE_DIRS})
+endif()
+if(DEFINED nanobind_INCLUDE_DIRS)
+  target_include_directories(zipsr_mlx_ext SYSTEM PRIVATE ${nanobind_INCLUDE_DIRS})
+endif()
 target_link_libraries(zipsr_mlx_ext PRIVATE mlx)
 
 # Compile Metal 3.1 shader library alongside the Python extension on macOS.
-# Enforces -fmath-mode=safe to guarantee IEEE-754 NaN/+-0/0-bit SHA-256 parity (D-3).
+# Enforces -std=metal3.1 -fmath-mode=safe independently of host C++26 flags (D-3).
 if(APPLE)
   target_link_libraries(zipsr_mlx_ext PRIVATE "-framework Metal" "-framework Foundation" objc)
   set(METAL_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../../kernels/zipsr_metal.metal")

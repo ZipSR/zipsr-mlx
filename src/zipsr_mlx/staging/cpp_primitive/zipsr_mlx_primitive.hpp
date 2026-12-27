@@ -1,9 +1,7 @@
 // Copyright 2026 A2O Labs (Apache-2.0).
-// C++ MLX Primitive for zero-CoW in-place ZipSR-AdamW updates on Apple Silicon.
-// Closes D-1..D-8: 64-thread dispatch, 14/31 packed buffer ABI, f32g/bf16g templates,
-// aliasing-safe donation with [BC-2A-DONATE-MAP], CopyType::General non-contiguous
-// materialization, mx.compile first-class graph equivalence & output_shapes(),
-// dladdr colocated .metallib resolution, and 16384-byte NoCopy alignment guards.
+// C++ MLX Primitive headers for zero-CoW in-place ZipSR-AdamW (Kernel 3/3v) and
+// ZipSR-Muon (Kernel 2/4) updates on Apple Silicon.
+// Zero nanobind header leakage: Python bindings live strictly in bindings.cpp.
 
 #pragma once
 
@@ -22,9 +20,6 @@
 namespace zipsr_mlx {
 
 // Static compile-time configuration ONLY (D-6).
-// All dynamic step scalars (lr, inv_bc1, inv_sqrt_bc2, lr_wd_host, step_lo/hi,
-// is_first, seed_lo/hi, cautious_min_phi) are passed as mx.array inputs[6..8]
-// so mx.compile achieves 100% cache hit across steps and parameter tensors.
 struct ZipSRStaticConfig {
   bool bf16_grad = false;
   uint32_t use_cautious = 1u;
@@ -32,14 +27,14 @@ struct ZipSRStaticConfig {
   uint32_t n_rounds = 7u;
 };
 
-// Binding contract [BC-2A-DONATE-MAP] (D-5 / THM-ALIAS-2):
-// eval_gpu takes 9 inputs:
-//   [0]=p_in, [1]=g_in (READ-ONLY), [2]=mq_in, [3]=ms_in, [4]=vq_in, [5]=vs_in,
-//   [6]=dims_seed_flags, [7]=fparams, [8]=step_u
-// and produces 5 outputs:
-//   [0]=p_out, [1]=mq_out, [2]=ms_out, [3]=vq_out, [4]=vs_out.
-// Donation pairs are strictly locked to {(0,0), (2,1), (3,2), (4,3), (5,4)}.
-// Read-only g_in (input slot 1) and scalar arrays (input slots 6..8) MUST NEVER donate.
+struct ZipSRMuonInt8Config {
+  bool bf16_grad = false;
+};
+
+struct ZipSRMuonWbConfig {
+  bool bf16_ortho = false;
+};
+
 struct DonationPair {
   std::size_t input_slot;
   std::size_t output_slot;
@@ -48,6 +43,12 @@ struct DonationPair {
 inline constexpr std::size_t kAdamWInputCount = 9u;
 inline constexpr std::size_t kAdamWOutputCount = 5u;
 inline constexpr std::size_t kAdamWThreadgroupSize = 64u;
+inline constexpr std::size_t kAdamWVec4ThreadgroupSize = 32u;
+inline constexpr std::size_t kMuonInputCount = 6u;
+inline constexpr std::size_t kMuonOutputCount = 3u;
+inline constexpr std::size_t kMuonThreadgroupSize = 64u;
+inline constexpr std::size_t kMuonWbInputCount = 5u;
+inline constexpr std::size_t kMuonWbOutputCount = 1u;
 inline constexpr std::size_t kAppleSiliconPageBytes = 16384u;
 
 inline constexpr std::array<DonationPair, kAdamWOutputCount> kAdamWDonationMap = {{
@@ -58,11 +59,17 @@ inline constexpr std::array<DonationPair, kAdamWOutputCount> kAdamWDonationMap =
     {5u, 4u},  // vs_in -> vs_out
 }};
 
-// Fail-closed 16384-byte alignment pre-check for mmap(offset=0) / newBufferWithBytesNoCopy (D-8).
+inline constexpr std::array<DonationPair, 2u> kMuonDonationMap = {{
+    {1u, 0u},  // mq_in -> mq_out (g_in slot 0 and scalars 3..5 NEVER donate)
+    {2u, 1u},  // ms_in -> ms_out
+}};
+
+inline constexpr std::array<DonationPair, 1u> kMuonWbDonationMap = {{
+    {0u, 0u},  // p_in -> p_out (o_in slot 1 and scalars 2..4 NEVER donate)
+}};
+
 void validate_nocopy_16kib_alignment(const void* base_ptr, std::size_t file_size);
 
-// RAII wrapper for whole-file mmap(offset=0) backed Metal NoCopy buffers.
-// Invokes an explicit GPU completion barrier callback prior to munmap() on teardown.
 class MmapNoCopyGuard {
  public:
   MmapNoCopyGuard(
@@ -86,7 +93,6 @@ class MmapNoCopyGuard {
   std::function<void()> gpu_completion_fence_;
 };
 
-// Resolves directory containing zipsr_mlx_ext*.so via dladdr (or ZIPSR_MLX_METALLIB_DIR override).
 std::string resolve_ext_dir();
 
 class ZipSRInplaceStepPrimitive : public mlx::core::Primitive {
@@ -115,9 +121,54 @@ class ZipSRInplaceStepPrimitive : public mlx::core::Primitive {
   ZipSRStaticConfig cfg_;
 };
 
-// Launches the donated in-place ZipSR step returning (p, m_q, m_scale, v_q, v_scale).
-// Inputs (9 arrays):
-//   (p_bf16, g_in, m_q_packed, m_scale, v_q_packed, v_scale, dims_seed_flags, fparams, step_u)
+class ZipSRMuonInt8Primitive : public mlx::core::Primitive {
+ public:
+  ZipSRMuonInt8Primitive(mlx::core::Stream stream, ZipSRMuonInt8Config cfg)
+      : mlx::core::Primitive(stream), cfg_(cfg) {}
+
+  void eval_cpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override;
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override;
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override;
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override;
+
+  const char* name() const override { return "ZipSRMuonInt8Primitive"; }
+
+ private:
+  ZipSRMuonInt8Config cfg_;
+};
+
+class ZipSRMuonWritebackPrimitive : public mlx::core::Primitive {
+ public:
+  ZipSRMuonWritebackPrimitive(mlx::core::Stream stream, ZipSRMuonWbConfig cfg)
+      : mlx::core::Primitive(stream), cfg_(cfg) {}
+
+  void eval_cpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override;
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override;
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override;
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override;
+
+  const char* name() const override { return "ZipSRMuonWritebackPrimitive"; }
+
+ private:
+  ZipSRMuonWbConfig cfg_;
+};
+
 std::vector<mlx::core::array> zipsr_inplace_step(
     const mlx::core::array& p_bf16,
     const mlx::core::array& g_in,
@@ -129,6 +180,31 @@ std::vector<mlx::core::array> zipsr_inplace_step(
     const mlx::core::array& fparams,
     const mlx::core::array& step_u,
     const ZipSRStaticConfig& cfg = {},
+    mlx::core::StreamOrDevice s = {});
+
+// Dispatches multiple independent AdamW leaves under one CommandEncoder::ConcurrentContext.
+std::vector<std::vector<mlx::core::array>> zipsr_inplace_step_batch(
+    const std::vector<std::vector<mlx::core::array>>& leaf_inputs,
+    const std::vector<ZipSRStaticConfig>& leaf_cfgs,
+    mlx::core::StreamOrDevice s = {});
+
+std::vector<mlx::core::array> zipsr_muon_int8_step(
+    const mlx::core::array& g_in,
+    const mlx::core::array& mq_in,
+    const mlx::core::array& ms_in,
+    const mlx::core::array& dims,
+    const mlx::core::array& fparams,
+    const mlx::core::array& uparams,
+    const ZipSRMuonInt8Config& cfg = {},
+    mlx::core::StreamOrDevice s = {});
+
+mlx::core::array zipsr_muon_writeback(
+    const mlx::core::array& p_in,
+    const mlx::core::array& o_in,
+    const mlx::core::array& dims,
+    const mlx::core::array& fparams,
+    const mlx::core::array& uparams,
+    const ZipSRMuonWbConfig& cfg = {},
     mlx::core::StreamOrDevice s = {});
 
 }  // namespace zipsr_mlx

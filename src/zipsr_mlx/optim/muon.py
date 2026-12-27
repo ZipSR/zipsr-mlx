@@ -190,17 +190,32 @@ def _resolve_work_dtype(work_dtype: str | Any, mx: Any) -> Any:
     raise ValueError(f"Unsupported Polar Express work_dtype: {work_dtype!r}")
 
 
+_PE_COMPILE_CACHE: dict[tuple[int, str, tuple[tuple[float, float, float], ...]], Any] = {}
+
+
+def _get_compiled_pe_fn(mx: Any, coeffs: tuple[tuple[float, float, float], ...], w_dt: Any) -> Any:
+    key = (id(mx), str(w_dt), coeffs)
+    cached = _PE_COMPILE_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    def _pe_core(x: Any) -> Any:
+        for ak, bk, ck in coeffs:
+            gram = mx.matmul(x, x.T)
+            g2 = mx.matmul(gram, gram)
+            b_mat = (bk * gram.astype(mx.float32) + ck * g2.astype(mx.float32)).astype(w_dt)
+            x = (ak * x.astype(mx.float32) + mx.matmul(b_mat, x).astype(mx.float32)).astype(w_dt)
+        return x
+
+    compile_fn = getattr(mx, "compile", None)
+    fn = compile_fn(_pe_core, shapeless=False) if callable(compile_fn) else _pe_core
+    _PE_COMPILE_CACHE[key] = fn
+    return fn
+
+
 def _pe_iterate(x: Any, coeffs: tuple[tuple[float, float, float], ...], w_dt: Any, mx: Any) -> Any:
-    for ak, bk, ck in coeffs:
-        gram = mx.matmul(x, x.T)
-        g2 = mx.matmul(gram, gram)
-        b_mat = (bk * gram.astype(mx.float32) + ck * g2.astype(mx.float32)).astype(w_dt)
-        mx.eval(b_mat)
-        del gram, g2
-        x = (ak * x.astype(mx.float32) + mx.matmul(b_mat, x).astype(mx.float32)).astype(w_dt)
-        mx.eval(x)
-        del b_mat
-    return x
+    """Run Polar Express iterations in one compiled graph with zero inner mx.eval calls."""
+    return _get_compiled_pe_fn(mx, coeffs, w_dt)(x)
 
 
 def polar_express_ortho(

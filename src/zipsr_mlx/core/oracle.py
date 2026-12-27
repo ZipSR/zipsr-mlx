@@ -428,7 +428,8 @@ def check_metal_source(metal_path: Path) -> dict[str, Any]:
     if bad_lits:
         raise ValueError(f"Invalid Metal float literals found: {bad_lits}")
     if not (
-        "s_abs_bits" in src
+        "s_abs_u" in src
+        and "s_flags_u" in src
         and "0x00800000u" in src
         and "exp2(-22.0f)" in src
         and "7.464389127721526e-37f" in src

@@ -329,10 +329,12 @@ def test_cpp_primitive_static_defects_d1_to_d8_closed() -> None:
     cpp = CPP_PATH.read_text(encoding="utf-8")
     cmake = CMAKE_PATH.read_text(encoding="utf-8")
 
-    # D-1: 64-thread dispatch (zero MTL::Size(128, 1, 1)).
+    # D-1: 64-thread scalar fallback and 32-thread vec4 fast path (zero MTL::Size(128, 1, 1)).
     assert "kAdamWThreadgroupSize = 64u" in hpp
+    assert "kAdamWVec4ThreadgroupSize = 32u" in hpp
     assert "MTL::Size(128" not in cpp
-    assert "MTL::Size(kAdamWThreadgroupSize, 1, 1)" in cpp
+    assert "MTL::Size(n_blocks, 1, 1), MTL::Size(tg_threads, 1, 1)" in cpp
+    assert "CommandEncoder::ConcurrentContext" in cpp
 
     # D-2 & [BC-2A-DONATE-MAP]: exact 5-pair map and 14/31 packed buffer slots.
     assert _extract_donation_map_from_hpp(hpp) == EXPECTED_DONATION_MAP

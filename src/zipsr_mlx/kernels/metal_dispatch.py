@@ -160,7 +160,7 @@ def get_bf16_sr_kernel() -> Any:
 def get_muon_kernel(*, bf16_grad: bool = False) -> Any:
     """Compile and cache FTZ-safe INT8-RTN + UE8M0 Muon momentum Metal kernel (f32 or bf16 grad)."""
     _, raw = _load_metal_parts()
-    cache_key = "zipsr_muon_int8_ue8m0_v4_bf16g" if bf16_grad else "zipsr_muon_int8_ue8m0_v4_f32g"
+    cache_key = "zipsr_muon_int8_ue8m0_v5_bf16g" if bf16_grad else "zipsr_muon_int8_ue8m0_v5_f32g"
     body = (
         "uint rows = dims[0], cols = dims[1], n_blk = dims[2];\n"
         "float beta = fparams[0], one_m_beta = fparams[1];\n"
@@ -387,8 +387,8 @@ def launch_muon_int8(
         inputs=[g_buf, mq_in, ms_in, dims, fparams, uparams],
         output_shapes=[(rows, cols), (rows, n_blk), (rows, cols)],
         output_dtypes=[mx.int8, mx.uint8, mx.uint16],
-        grid=(n_blk * 128, rows, 1),
-        threadgroup=(128, 1, 1),
+        grid=(n_blk * 64, rows, 1),
+        threadgroup=(64, 1, 1),
     )
 
 

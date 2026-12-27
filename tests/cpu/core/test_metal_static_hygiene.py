@@ -54,11 +54,18 @@ def test_kernel2_bf16_grad_and_kernel4_sg1_cwd_hygiene() -> None:
     k2 = src.split("kernel void zipsr_muon_int8_ue8m0_kernel", maxsplit=1)[1].split(
         "kernel void zipsr_adamw_nf4_dyn4_step_kernel", maxsplit=1
     )[0]
-    assert "load_grad_f32_bits(g_in[idx])" in k2
+    assert "load_grad_f32_bits(g_in[idx0])" in k2
+    assert "load_grad_f32_bits(g_in[idx1])" in k2
+    assert "threadgroup uint s_flags_u[2];" in k2
+    assert "threadgroup uint s_abs_u[2];" in k2
+    assert "simd_or(" in k2 and "simd_max(" in k2
+    assert "s_flags[128]" not in k2 and "s_abs_bits[128]" not in k2
     assert '[[host_name("zipsr_muon_int8_ue8m0_f32g")]]' in k2
     assert '[[host_name("zipsr_muon_int8_ue8m0_bf16g")]]' in k2
 
-    k4 = src.split("kernel void zipsr_muon_bf16_sr_writeback_kernel", maxsplit=1)[1]
+    k4 = src.split("kernel void zipsr_muon_bf16_sr_writeback_kernel", maxsplit=1)[1].split(
+        "kernel void zipsr_adamw_nf4_dyn4_step_vec4_kernel", maxsplit=1
+    )[0]
     slots = [int(m) for m in re.findall(r"\[\[buffer\((\d+)\)\]\]", k4)]
     assert slots == list(range(12)), f"Expected 12 static buffer slots, got {slots}"
     for required in (
@@ -73,3 +80,58 @@ def test_kernel2_bf16_grad_and_kernel4_sg1_cwd_hygiene() -> None:
         assert required in k4, f"Missing required Kernel 4 token: {required}"
     for forbidden in ("ushort2", "float2"):
         assert forbidden not in k4, f"Unexpected forbidden Kernel 4 token: {forbidden}"
+
+    k3v = src.split("kernel void zipsr_adamw_nf4_dyn4_step_vec4_kernel", maxsplit=1)[1]
+    vslots = [int(m) for m in re.findall(r"\[\[buffer\((\d+)\)\]\]", k3v)]
+    assert vslots == list(range(14)), f"Expected 14/31 slots in Kernel 3v, got {vslots}"
+    for required in (
+        "ushort4",
+        "simdgroup_barrier(mem_flags::mem_device)",
+        "simd_all(cold_lane)",
+        '[[host_name("zipsr_adamw_nf4_dyn4_step_vec4_f32g")]]',
+        '[[host_name("zipsr_adamw_nf4_dyn4_step_vec4_bf16g")]]',
+    ):
+        assert required in k3v, f"Missing required Kernel 3v token: {required}"
+    assert "| 256u" not in k3v
+
+
+def test_cpp26_contracts_cmake_order_pathb_and_no_smooth_cautious() -> None:
+    """Enforce [BG-R1-1], [BG-R1-2], [BG-MLX-1], [BC-U3-MLX-COLD], and header hygiene."""
+    from conftest import REPO_ROOT, SRC_ROOT
+
+    cpp_dir = REPO_ROOT / "src" / "zipsr_mlx" / "staging" / "cpp_primitive"
+    cmake = (cpp_dir / "CMakeLists.txt").read_text(encoding="utf-8")
+    contracts = (cpp_dir / "zipsr_formal_contracts.hpp").read_text(encoding="utf-8")
+    hpp = (cpp_dir / "zipsr_mlx_primitive.hpp").read_text(encoding="utf-8")
+    cpp = (cpp_dir / "zipsr_mlx_primitive.cpp").read_text(encoding="utf-8")
+
+    # [BG-R1-1]: strict P2900 version guard.
+    assert "#if defined(__cpp_contracts) && (__cpp_contracts >= 202502L)" in contracts
+    assert "#if defined(__cpp_contracts)\n" not in contracts
+
+    # [BG-R1-2]: dialect flag after nanobind_add_module, no hard C++17/26 standard, static_assert.
+    assert "set(CMAKE_CXX_STANDARD 17)" not in cmake
+    assert "set(CMAKE_CXX_STANDARD 26)" not in cmake
+    assert "-std=metal3.1 -fmath-mode=safe" in cmake and "FATAL_ERROR" in cmake
+    idx_nb = cmake.index("nanobind_add_module(")
+    idx_opt = cmake.index(
+        "target_compile_options(zipsr_mlx_ext PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${A2O_CXX_DIALECT_FLAG}>)"
+    )
+    assert idx_opt > idx_nb
+    assert "static_assert(__cplusplus > 202002L" in cpp
+    assert "nanobind/nanobind.h" not in hpp
+
+    # [BG-MLX-1]: Path B enforces BOTH MTLMathModeSafe & MTLMathFloatingPointFunctionsPrecise.
+    assert "MTL::MathModeSafe" in cpp
+    assert "MTL::MathFloatingPointFunctionsPrecise" in cpp
+    assert "setMathFloatingPointFunctions:" in cpp
+    assert "opts->release();" in cpp
+    assert "CommandEncoder::ConcurrentContext" in cpp
+    assert "ZipSRMuonInt8Primitive" in hpp and "ZipSRMuonWritebackPrimitive" in hpp
+
+    # [BC-U3-MLX-COLD]: zero Smooth-Cautious anywhere in src/.
+    for path in SRC_ROOT.rglob("*"):
+        if path.is_file() and path.suffix in (".py", ".metal", ".cpp", ".hpp"):
+            txt = path.read_text(encoding="utf-8").lower()
+            assert "smooth_cautious" not in txt, f"smooth_cautious leaked into {path}"
+            assert "cautious_tau" not in txt, f"cautious_tau leaked into {path}"

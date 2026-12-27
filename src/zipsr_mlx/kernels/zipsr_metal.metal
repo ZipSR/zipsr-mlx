@@ -212,6 +212,61 @@ inline uint dyn4_sr_quant_nodiv(
     return (u_rand < prob_left) ? lo : hi;
 }
 
+inline float muon_m_prev_decode(uint ms_prev_u, int mq_prev_i, bool use_shift24) {
+    if (ms_prev_u == 255u) {
+        return NAN;
+    }
+    if (use_shift24) {
+        return float(mq_prev_i) * exp2(float(int(ms_prev_u) - 127 + 24));
+    }
+    if (ms_prev_u == 0u) {
+        return (float(mq_prev_i) * F32_MIN_NORMAL) * 0.5f;
+    }
+    return float(mq_prev_i) * exp2(float(int(ms_prev_u) - 127));
+}
+
+inline char muon_quant_i8_elem(
+    float m_new_eff,
+    uint m_bits,
+    uint abs_bits,
+    int exp_i,
+    float s_safe,
+    bool use_shift24,
+    bool is_nonfinite
+) {
+    if (is_nonfinite) {
+        return char(0);
+    }
+    float raw_scaled = 0.0f;
+    if (exp_i == 0) {
+        if ((!use_shift24) && (abs_bits > 0u) && (abs_bits < 0x00800000u)) {
+            float sign = ((m_bits & 0x80000000u) != 0u) ? -1.0f : 1.0f;
+            raw_scaled = sign * float(abs_bits) * exp2(-22.0f);
+        } else {
+            raw_scaled = use_shift24 ? (m_new_eff * exp2(103.0f)) : (m_new_eff * F32_POW2_127);
+        }
+    } else {
+        raw_scaled = m_new_eff / s_safe;
+    }
+    float scaled = clamp(raw_scaled, -127.0f, 127.0f);
+    float rounded = clamp(ties_to_even_rint(scaled), -127.0f, 127.0f);
+    return char(int(rounded));
+}
+
+inline float4 load_grad_vec4_f32(device const float* g_in, uint vec_idx) {
+    return reinterpret_cast<device const float4*>(g_in)[vec_idx];
+}
+
+inline float4 load_grad_vec4_f32(device const ushort* g_in, uint vec_idx) {
+    ushort4 gv = reinterpret_cast<device const ushort4*>(g_in)[vec_idx];
+    return float4(
+        bf16_u16_to_fp32(gv.x),
+        bf16_u16_to_fp32(gv.y),
+        bf16_u16_to_fp32(gv.z),
+        bf16_u16_to_fp32(gv.w)
+    );
+}
+
 // Kernel 1: Exact Philox-4x32-7 FP32 -> BF16 stochastic rounding.
 kernel void zipsr_philox4x32_7_bf16_sr_kernel(
     device const float* x_in   [[buffer(0)]],
@@ -231,10 +286,9 @@ kernel void zipsr_philox4x32_7_bf16_sr_kernel(
     out_bf16[gid] = fp32_to_bf16_sr_u16(x_in[gid], r.x & 0xFFFFu);
 }
 
-// Kernel 2: Block-128 row-wise symmetric INT8-RTN (ties-to-even) + UE8M0 scale.
-// Separate read-only inputs (mq_in/ms_in) and outputs (mq_out/ms_out/upd_bf16_out)
-// eliminate fragile source rewriting and support future in-place buffer donation.
-// @formal:metal_kernel tg_threads=64 shared_array=s_red_phi shared_slots=2 require_device_fence=true
+// Kernel 2: Block-128 row-wise symmetric INT8-RTN (ties-to-even) + UE8M0 scale (64t x 2e).
+// Two SIMD-32 groups per 128-element block cut shared memory 1024 B -> 16 B and barriers 15 -> 2.
+// @formal:metal_kernel tg_threads=64 shared_array=s_flags_u shared_slots=2 require_device_fence=true
 template <typename GradT>
 kernel void zipsr_muon_int8_ue8m0_kernel(
     device const GradT* g_in    [[buffer(0)]],
@@ -258,66 +312,66 @@ kernel void zipsr_muon_int8_ue8m0_kernel(
     if (r >= rows || bc >= n_blk) {
         return;
     }
-    uint c = bc * 128u + tid;
-    bool valid = (c < cols);
-    uint idx = r * cols + c;
+    uint sg_id = tid >> 5u;
+    uint lane = tid & 31u;
+    uint c0 = bc * 128u + tid * 2u;
+    uint c1 = c0 + 1u;
+    bool valid0 = (c0 < cols);
+    bool valid1 = (c1 < cols);
+    uint idx0 = r * cols + c0;
+    uint idx1 = idx0 + 1u;
     uint s_idx = r * n_blk + bc;
 
-    uint g_in_bits = valid ? load_grad_f32_bits(g_in[idx]) : 0u;
-    uint g_abs_bits = g_in_bits & 0x7FFFFFFFu;
-    float g_val = valid ? as_type<float>(g_in_bits) : 0.0f;
-    uint ms_prev_u = ((is_first == 0u) && valid) ? uint(ms_in[s_idx]) : 127u;
-    int mq_prev_i = ((is_first == 0u) && valid) ? int(mq_in[idx]) : 0;
+    uint g_bits0 = valid0 ? load_grad_f32_bits(g_in[idx0]) : 0u;
+    uint g_bits1 = valid1 ? load_grad_f32_bits(g_in[idx1]) : 0u;
+    uint g_abs0 = g_bits0 & 0x7FFFFFFFu;
+    uint g_abs1 = g_bits1 & 0x7FFFFFFFu;
+    float g_val0 = valid0 ? as_type<float>(g_bits0) : 0.0f;
+    float g_val1 = valid1 ? as_type<float>(g_bits1) : 0.0f;
+    uint ms_prev_u = (is_first == 0u) ? uint(ms_in[s_idx]) : 127u;
+    int mq_prev0 = ((is_first == 0u) && valid0) ? int(mq_in[idx0]) : 0;
+    int mq_prev1 = ((is_first == 0u) && valid1) ? int(mq_in[idx1]) : 0;
 
     bool direct_g = (is_first != 0u) && (beta == 0.0f);
-    bool t_near_sub = valid && (!direct_g) && (
-        ((g_abs_bits > 0u) && (g_abs_bits < 0x0D800000u)) ||
-        ((is_first == 0u) && (ms_prev_u < 27u))
+    bool t_near_sub = (!direct_g) && (
+        (valid0 && (((g_abs0 > 0u) && (g_abs0 < 0x0D800000u)) || ((is_first == 0u) && (ms_prev_u < 27u)))) ||
+        (valid1 && (((g_abs1 > 0u) && (g_abs1 < 0x0D800000u)) || ((is_first == 0u) && (ms_prev_u < 27u))))
     );
-    bool t_large = valid && (!direct_g) && (
-        (g_abs_bits >= 0x71800000u) || ((is_first == 0u) && (ms_prev_u >= 227u))
+    bool t_large = (!direct_g) && (
+        (valid0 && ((g_abs0 >= 0x71800000u) || ((is_first == 0u) && (ms_prev_u >= 227u)))) ||
+        (valid1 && ((g_abs1 >= 0x71800000u) || ((is_first == 0u) && (ms_prev_u >= 227u))))
     );
-    threadgroup uint s_flags[128];
-    s_flags[tid] = (t_near_sub ? 1u : 0u) | (t_large ? 2u : 0u);  // @formal:tg_write array=s_flags
+    uint local_flags = (t_near_sub ? 1u : 0u) | (t_large ? 2u : 0u);
+    uint sg_flags = simd_or(local_flags);
+    threadgroup uint s_flags_u[2];
+    if (lane == 0u) {
+        s_flags_u[sg_id] = sg_flags;  // @formal:tg_write array=s_flags_u
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
-        if (tid < stride) {
-            s_flags[tid] |= s_flags[tid + stride];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    bool use_shift24 = ((s_flags[0] & 1u) != 0u) && ((s_flags[0] & 2u) == 0u);  // @formal:tg_read_cross_lane array=s_flags
+    uint blk_flags = s_flags_u[0] | s_flags_u[1];  // @formal:tg_read_cross_lane array=s_flags_u
+    bool use_shift24 = ((blk_flags & 1u) != 0u) && ((blk_flags & 2u) == 0u);
 
-    float m_prev = 0.0f;
-    float g_eff = g_val;
-    if (is_first == 0u && valid) {
-        if (ms_prev_u == 255u) {
-            m_prev = NAN;
-        } else if (use_shift24) {
-            m_prev = float(mq_prev_i) * exp2(float(int(ms_prev_u) - 127 + 24));
-        } else if (ms_prev_u == 0u) {
-            m_prev = (float(mq_prev_i) * F32_MIN_NORMAL) * 0.5f;
-        } else {
-            m_prev = float(mq_prev_i) * exp2(float(int(ms_prev_u) - 127));
-        }
-    }
-    if (use_shift24 && valid) {
-        g_eff = f32_from_bits_scaled24(g_in_bits);
-    }
-    float m_new_eff = direct_g ? g_val : (beta * m_prev + one_m_beta * g_eff);
-    uint m_bits = direct_g ? g_in_bits : as_type<uint>(m_new_eff);
-    uint abs_bits = m_bits & 0x7FFFFFFFu;
+    float m_prev0 = (is_first == 0u && valid0) ? muon_m_prev_decode(ms_prev_u, mq_prev0, use_shift24) : 0.0f;
+    float m_prev1 = (is_first == 0u && valid1) ? muon_m_prev_decode(ms_prev_u, mq_prev1, use_shift24) : 0.0f;
+    float g_eff0 = (use_shift24 && valid0) ? f32_from_bits_scaled24(g_bits0) : g_val0;
+    float g_eff1 = (use_shift24 && valid1) ? f32_from_bits_scaled24(g_bits1) : g_val1;
+    float m_new0 = direct_g ? g_val0 : (beta * m_prev0 + one_m_beta * g_eff0);
+    float m_new1 = direct_g ? g_val1 : (beta * m_prev1 + one_m_beta * g_eff1);
+    uint m_bits0 = direct_g ? g_bits0 : as_type<uint>(m_new0);
+    uint m_bits1 = direct_g ? g_bits1 : as_type<uint>(m_new1);
+    uint abs0 = m_bits0 & 0x7FFFFFFFu;
+    uint abs1 = m_bits1 & 0x7FFFFFFFu;
 
-    threadgroup uint s_abs_bits[128];
-    s_abs_bits[tid] = valid ? abs_bits : 0u;  // @formal:tg_write array=s_abs_bits
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
-        if (tid < stride) {
-            s_abs_bits[tid] = max(s_abs_bits[tid], s_abs_bits[tid + stride]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint local_abs = max(valid0 ? abs0 : 0u, valid1 ? abs1 : 0u);
+    uint sg_abs = simd_max(local_abs);
+    threadgroup uint s_abs_u[2];
+    if (lane == 0u) {
+        s_abs_u[sg_id] = sg_abs;  // @formal:tg_write array=s_abs_u
     }
-    uint amax_bits = s_abs_bits[0];  // @formal:tg_read_cross_lane array=s_abs_bits
+    // Single barrier guards both s_abs_u cross-lane read and aliased ms_in/mq_in reads.
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    uint amax_bits = max(s_abs_u[0], s_abs_u[1]);  // @formal:tg_read_cross_lane array=s_abs_u
+
     bool is_nonfinite = (amax_bits >= 0x7F800000u);
     bool is_zero = (amax_bits == 0u);
     bool is_sub = (!is_zero) && (!is_nonfinite) && (!use_shift24) && (amax_bits < 0x00800000u);
@@ -326,53 +380,35 @@ kernel void zipsr_muon_int8_ue8m0_kernel(
     float s_safe = 1.0f;
     if (is_nonfinite) {
         exp_i = 255;
-        s_safe = 1.0f;
+    } else if (!is_zero && is_sub) {
+        exp_i = 0;
     } else if (!is_zero) {
-        if (is_sub) {
+        float amax = as_type<float>(amax_bits);
+        float thresh = use_shift24 ? (MUON_NORMAL_AMAX_THRESH * 16777216.0f) : MUON_NORMAL_AMAX_THRESH;
+        if (amax <= thresh) {
             exp_i = 0;
-            s_safe = 1.0f;
         } else {
-            float amax = as_type<float>(amax_bits);
-            float thresh = use_shift24 ? (MUON_NORMAL_AMAX_THRESH * 16777216.0f) : MUON_NORMAL_AMAX_THRESH;
-            if (amax <= thresh) {
-                exp_i = 0;
-                s_safe = 1.0f;
-            } else {
-                float bias = use_shift24 ? 95.0f : 119.0f;
-                exp_i = int(clamp(ceil(log2(amax * (256.0f / 127.0f))) + bias, 0.0f, 254.0f));
-                int eff_exp = use_shift24 ? (exp_i - 127 + 24) : (exp_i - 127);
-                s_safe = exp2(float(eff_exp));
-            }
+            float bias = use_shift24 ? 95.0f : 119.0f;
+            exp_i = int(clamp(ceil(log2(amax * (256.0f / 127.0f))) + bias, 0.0f, 254.0f));
+            int eff_exp = use_shift24 ? (exp_i - 127 + 24) : (exp_i - 127);
+            s_safe = exp2(float(eff_exp));
         }
     }
 
-    // Ensure all threads finish reading ms_in/mq_in before any aliased writes.
-    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     if (tid == 0u) {
         ms_out[s_idx] = uchar(exp_i & 0xFF);
     }
-    if (valid) {
-        float m_unscaled = use_shift24 ? (m_new_eff * exp2(-24.0f)) : m_new_eff;
-        float upd_in = (nesterov != 0u) ? (one_m_beta * g_val + beta * m_unscaled) : m_unscaled;
-        if (is_nonfinite) {
-            mq_out[idx] = char(0);
-        } else {
-            float raw_scaled = 0.0f;
-            if (exp_i == 0) {
-                if ((!use_shift24) && (abs_bits > 0u) && (abs_bits < 0x00800000u)) {
-                    float sign = ((m_bits & 0x80000000u) != 0u) ? -1.0f : 1.0f;
-                    raw_scaled = sign * float(abs_bits) * exp2(-22.0f);
-                } else {
-                    raw_scaled = use_shift24 ? (m_new_eff * exp2(103.0f)) : (m_new_eff * F32_POW2_127);
-                }
-            } else {
-                raw_scaled = m_new_eff / s_safe;
-            }
-            float scaled = clamp(raw_scaled, -127.0f, 127.0f);
-            float rounded = clamp(ties_to_even_rint(scaled), -127.0f, 127.0f);
-            mq_out[idx] = char(int(rounded));
-        }
-        upd_bf16_out[idx] = fp32_to_bf16_rtn_u16(upd_in);
+    if (valid0) {
+        float m_u0 = use_shift24 ? (m_new0 * exp2(-24.0f)) : m_new0;
+        float upd0 = (nesterov != 0u) ? (one_m_beta * g_val0 + beta * m_u0) : m_u0;
+        mq_out[idx0] = muon_quant_i8_elem(m_new0, m_bits0, abs0, exp_i, s_safe, use_shift24, is_nonfinite);
+        upd_bf16_out[idx0] = fp32_to_bf16_rtn_u16(upd0);
+    }
+    if (valid1) {
+        float m_u1 = use_shift24 ? (m_new1 * exp2(-24.0f)) : m_new1;
+        float upd1 = (nesterov != 0u) ? (one_m_beta * g_val1 + beta * m_u1) : m_u1;
+        mq_out[idx1] = muon_quant_i8_elem(m_new1, m_bits1, abs1, exp_i, s_safe, use_shift24, is_nonfinite);
+        upd_bf16_out[idx1] = fp32_to_bf16_rtn_u16(upd1);
     }
 }
 
@@ -733,5 +769,219 @@ kernel void zipsr_muon_bf16_sr_writeback_kernel<ushort>(
     constant uint&,
     constant uint&,
     constant uint&,
+    uint
+);
+
+// Kernel 3v (WI-4): 16 B host-aligned vectorized 32t x 4 (single SIMD-32 group) variant.
+// Uses ushort4 / float4 loads & stores; host falls back to 64t scalar Kernel 3 when unaligned.
+// Preserves [BC-U3-MLX-COLD] (independent bool cold_all, zero float bitwise OR) and
+// 0-bit identical Philox-4x32-7 counters (pair0 = blk_id*64 + lane*2, pair1 = pair0 + 1).
+template <typename GradT>
+kernel void zipsr_adamw_nf4_dyn4_step_vec4_kernel(
+    device const ushort* p_in          [[buffer(0)]],
+    device const GradT* g_in           [[buffer(1)]],
+    device const uchar* mq_in          [[buffer(2)]],
+    device const float* ms_in          [[buffer(3)]],
+    device const uchar* vq_in          [[buffer(4)]],
+    device const float* vs_in          [[buffer(5)]],
+    device ushort* p_out               [[buffer(6)]],
+    device uchar* mq_out               [[buffer(7)]],
+    device float* ms_out               [[buffer(8)]],
+    device uchar* vq_out               [[buffer(9)]],
+    device float* vs_out               [[buffer(10)]],
+    device const uint* dims_seed_flags [[buffer(11)]],
+    device const float* fparams        [[buffer(12)]],
+    device const uint* step_u          [[buffer(13)]],
+    uint blk_id                        [[threadgroup_position_in_grid]],
+    uint tid                           [[thread_index_in_threadgroup]]
+) {
+    uint numel = dims_seed_flags[0];
+    if (blk_id * 128u >= numel) {
+        return;
+    }
+    uint seed_lo = dims_seed_flags[1];
+    uint seed_hi = dims_seed_flags[2];
+    uint use_cautious = dims_seed_flags[3];
+    uint m_nf4_sr = dims_seed_flags[4];
+    uint n_rounds = dims_seed_flags[5];
+
+    float lr = fparams[0];
+    float beta1 = fparams[1];
+    float beta2 = fparams[2];
+    float eps = fparams[3];
+    float inv_bc1 = fparams[5];
+    float inv_sqrt_bc2 = fparams[6];
+    float one_m_beta1 = fparams[7];
+    float one_m_beta2 = fparams[8];
+    float lr_wd_host = fparams[9];
+    float cautious_min_phi = fparams[10];
+
+    uint step_lo = step_u[0];
+    uint step_hi = step_u[1];
+    uint is_first = step_u[2];
+
+    uint vec_idx = blk_id * 32u + tid;
+    uint pair0 = blk_id * 64u + tid * 2u;
+    uint pair1 = pair0 + 1u;
+    ushort4 pv = reinterpret_cast<device const ushort4*>(p_in)[vec_idx];
+    float4 gv = load_grad_vec4_f32(g_in, vec_idx);
+    float ms_prev = (is_first == 0u) ? ms_in[blk_id] : 0.0f;
+    float vs_prev = (is_first == 0u) ? vs_in[blk_id] : 0.0f;
+
+    bool nz_g = ((as_type<uint>(gv.x) & 0x7FFFFFFFu) != 0u) ||
+                ((as_type<uint>(gv.y) & 0x7FFFFFFFu) != 0u) ||
+                ((as_type<uint>(gv.z) & 0x7FFFFFFFu) != 0u) ||
+                ((as_type<uint>(gv.w) & 0x7FFFFFFFu) != 0u);
+    bool p_special = ((pv.x & 0x7F80u) == 0x7F80u) || ((pv.y & 0x7F80u) == 0x7F80u) ||
+                     ((pv.z & 0x7F80u) == 0x7F80u) || ((pv.w & 0x7F80u) == 0x7F80u) ||
+                     (pv.x == 0x8000u) || (pv.y == 0x8000u) ||
+                     (pv.z == 0x8000u) || (pv.w == 0x8000u);
+    bool state_zero = (is_first == 1u) || ((ms_prev == 0.0f) && (vs_prev == 0.0f));
+    bool cold_lane = (lr_wd_host == 0.0f) && !nz_g && !p_special && state_zero;
+
+    float4 mp = float4(0.0f);
+    float4 vp = float4(0.0f);
+    if (is_first == 0u) {
+        uint mp0 = uint(mq_in[pair0]);
+        uint mp1 = uint(mq_in[pair1]);
+        uint vp0 = uint(vq_in[pair0]);
+        uint vp1 = uint(vq_in[pair1]);
+        mp = float4(
+            NF4_LEVELS[mp0 & 0xFu] * ms_prev,
+            NF4_LEVELS[(mp0 >> 4u) & 0xFu] * ms_prev,
+            NF4_LEVELS[mp1 & 0xFu] * ms_prev,
+            NF4_LEVELS[(mp1 >> 4u) & 0xFu] * ms_prev
+        );
+        vp = float4(
+            DYN4_LEVELS[vp0 & 0xFu] * vs_prev,
+            DYN4_LEVELS[(vp0 >> 4u) & 0xFu] * vs_prev,
+            DYN4_LEVELS[vp1 & 0xFu] * vs_prev,
+            DYN4_LEVELS[(vp1 >> 4u) & 0xFu] * vs_prev
+        );
+    }
+
+    float4 m = beta1 * mp + one_m_beta1 * gv;
+    float4 v_raw = beta2 * vp + one_m_beta2 * (gv * gv);
+    float4 v_pos = float4(
+        (v_raw.x != v_raw.x) ? NAN : max(v_raw.x, 0.0f),
+        (v_raw.y != v_raw.y) ? NAN : max(v_raw.y, 0.0f),
+        (v_raw.z != v_raw.z) ? NAN : max(v_raw.z, 0.0f),
+        (v_raw.w != v_raw.w) ? NAN : max(v_raw.w, 0.0f)
+    );
+    float4 sqrt_v = sqrt(v_pos) * inv_sqrt_bc2;
+    float4 inv_den = float4(1.0f) / (sqrt_v + eps);
+    float4 upd = (m * inv_bc1) * inv_den;
+
+    bool a0 = (m.x * gv.x) > 0.0f;
+    bool a1 = (m.y * gv.y) > 0.0f;
+    bool a2 = (m.z * gv.z) > 0.0f;
+    bool a3 = (m.w * gv.w) > 0.0f;
+    uint sg_cnt = simd_sum(uint(a0) + uint(a1) + uint(a2) + uint(a3));
+    bool cold_all = simd_all(cold_lane);
+    simdgroup_barrier(mem_flags::mem_device);
+    if ((lr_wd_host == 0.0f) && cold_all) {
+        reinterpret_cast<device ushort4*>(p_out)[vec_idx] = pv;
+        mq_out[pair0] = uchar(0x77u);
+        mq_out[pair1] = uchar(0x77u);
+        vq_out[pair0] = uchar(0x00u);
+        vq_out[pair1] = uchar(0x00u);
+        if (tid == 0u) {
+            ms_out[blk_id] = GUARDED_ABSMAX_EPS;
+            vs_out[blk_id] = GUARDED_ABSMAX_EPS;
+        }
+        return;
+    }
+    if (use_cautious != 0u) {
+        float phi = max(float(sg_cnt) * (1.0f / 128.0f), cautious_min_phi);
+        upd.x = a0 ? (upd.x / phi) : 0.0f;
+        upd.y = a1 ? (upd.y / phi) : 0.0f;
+        upd.z = a2 ? (upd.z / phi) : 0.0f;
+        upd.w = a3 ? (upd.w / phi) : 0.0f;
+    }
+
+    float lm = ((m.x != m.x) || (m.y != m.y) || (m.z != m.z) || (m.w != m.w))
+                   ? NAN
+                   : max(max(fabs(m.x), fabs(m.y)), max(fabs(m.z), fabs(m.w)));
+    float lv = ((v_pos.x != v_pos.x) || (v_pos.y != v_pos.y) || (v_pos.z != v_pos.z) || (v_pos.w != v_pos.w))
+                   ? NAN
+                   : max(max(v_pos.x, v_pos.y), max(v_pos.z, v_pos.w));
+    float blk_m = simd_any(lm != lm) ? NAN : simd_max(lm);
+    float blk_v = simd_any(lv != lv) ? NAN : simd_max(lv);
+    float m_sc_new = (blk_m != blk_m) ? NAN : clamp(blk_m, GUARDED_ABSMAX_EPS, FP32_MAX_VAL);
+    float v_sc_new = (blk_v != blk_v) ? NAN : clamp(blk_v, GUARDED_ABSMAX_EPS, FP32_MAX_VAL);
+    float inv_m_sc = 1.0f / m_sc_new;
+    float inv_v_sc = 1.0f / v_sc_new;
+    float scale_sqrt_bc2 = sqrt(v_sc_new) * inv_sqrt_bc2;
+    float inv_scale_sqrt_bc2 = 1.0f / max(scale_sqrt_bc2, 1e-30f);
+
+    uint4 r0 = philox4x32_7(seed_lo, seed_hi, pair0, 0u, step_lo, step_hi, n_rounds);
+    uint4 r1 = philox4x32_7(seed_lo, seed_hi, pair1, 0u, step_lo, step_hi, n_rounds);
+    float4 w = float4(bf16_u16_to_fp32(pv.x), bf16_u16_to_fp32(pv.y), bf16_u16_to_fp32(pv.z), bf16_u16_to_fp32(pv.w));
+    float4 w_dec = w - lr_wd_host * w;
+    float4 w_ideal = (lr != 0.0f) ? (w_dec - lr * upd) : w_dec;
+
+    uint qm0 = (m_nf4_sr != 0u) ? quantize_nf4_sr_code(m.x, inv_m_sc, float(r0.w & 0xFFFFu) * 1.52587890625e-05f) : quantize_nf4_rtn_code(m.x, inv_m_sc);
+    uint qm1 = (m_nf4_sr != 0u) ? quantize_nf4_sr_code(m.y, inv_m_sc, float((r0.w >> 16u) & 0xFFFFu) * 1.52587890625e-05f) : quantize_nf4_rtn_code(m.y, inv_m_sc);
+    uint qm2 = (m_nf4_sr != 0u) ? quantize_nf4_sr_code(m.z, inv_m_sc, float(r1.w & 0xFFFFu) * 1.52587890625e-05f) : quantize_nf4_rtn_code(m.z, inv_m_sc);
+    uint qm3 = (m_nf4_sr != 0u) ? quantize_nf4_sr_code(m.w, inv_m_sc, float((r1.w >> 16u) & 0xFFFFu) * 1.52587890625e-05f) : quantize_nf4_rtn_code(m.w, inv_m_sc);
+
+    uint qv0 = dyn4_sr_quant_nodiv(v_pos.x, sqrt_v.x, inv_den.x, v_sc_new, inv_v_sc, scale_sqrt_bc2, inv_scale_sqrt_bc2, eps, float((r0.y >> 8u) & 0xFFFFFFu) * 5.960464477539063e-08f);
+    uint qv1 = dyn4_sr_quant_nodiv(v_pos.y, sqrt_v.y, inv_den.y, v_sc_new, inv_v_sc, scale_sqrt_bc2, inv_scale_sqrt_bc2, eps, float((r0.z >> 8u) & 0xFFFFFFu) * 5.960464477539063e-08f);
+    uint qv2 = dyn4_sr_quant_nodiv(v_pos.z, sqrt_v.z, inv_den.z, v_sc_new, inv_v_sc, scale_sqrt_bc2, inv_scale_sqrt_bc2, eps, float((r1.y >> 8u) & 0xFFFFFFu) * 5.960464477539063e-08f);
+    uint qv3 = dyn4_sr_quant_nodiv(v_pos.w, sqrt_v.w, inv_den.w, v_sc_new, inv_v_sc, scale_sqrt_bc2, inv_scale_sqrt_bc2, eps, float((r1.z >> 8u) & 0xFFFFFFu) * 5.960464477539063e-08f);
+
+    reinterpret_cast<device ushort4*>(p_out)[vec_idx] = ushort4(
+        fp32_to_bf16_sr_u16(w_ideal.x, r0.x & 0xFFFFu),
+        fp32_to_bf16_sr_u16(w_ideal.y, (r0.x >> 16u) & 0xFFFFu),
+        fp32_to_bf16_sr_u16(w_ideal.z, r1.x & 0xFFFFu),
+        fp32_to_bf16_sr_u16(w_ideal.w, (r1.x >> 16u) & 0xFFFFu)
+    );
+    mq_out[pair0] = uchar((qm0 & 0xFu) | ((qm1 & 0xFu) << 4u));
+    mq_out[pair1] = uchar((qm2 & 0xFu) | ((qm3 & 0xFu) << 4u));
+    vq_out[pair0] = uchar((qv0 & 0xFu) | ((qv1 & 0xFu) << 4u));
+    vq_out[pair1] = uchar((qv2 & 0xFu) | ((qv3 & 0xFu) << 4u));
+    if (tid == 0u) {
+        ms_out[blk_id] = m_sc_new;
+        vs_out[blk_id] = v_sc_new;
+    }
+}
+
+template [[host_name("zipsr_adamw_nf4_dyn4_step_vec4_f32g")]]
+kernel void zipsr_adamw_nf4_dyn4_step_vec4_kernel<float>(
+    device const ushort*,
+    device const float*,
+    device const uchar*,
+    device const float*,
+    device const uchar*,
+    device const float*,
+    device ushort*,
+    device uchar*,
+    device float*,
+    device uchar*,
+    device float*,
+    device const uint*,
+    device const float*,
+    device const uint*,
+    uint,
+    uint
+);
+
+template [[host_name("zipsr_adamw_nf4_dyn4_step_vec4_bf16g")]]
+kernel void zipsr_adamw_nf4_dyn4_step_vec4_kernel<ushort>(
+    device const ushort*,
+    device const ushort*,
+    device const uchar*,
+    device const float*,
+    device const uchar*,
+    device const float*,
+    device ushort*,
+    device uchar*,
+    device float*,
+    device uchar*,
+    device float*,
+    device const uint*,
+    device const float*,
+    device const uint*,
+    uint,
     uint
 );

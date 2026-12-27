@@ -68,6 +68,9 @@ class _GraphFakeArray:
     def __eq__(self, other: Any) -> Any:
         return _GraphFakeArray(self.arr == self._raw(other), "bool")
 
+    def __gt__(self, other: Any) -> Any:
+        return _GraphFakeArray(self.arr > self._raw(other), "bool")
+
 
 def _install_graph_fake_mlx(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     tracker: dict[str, Any] = {"eval_calls": 0, "kernel_launches": [], "cpp_calls": []}
@@ -352,3 +355,56 @@ def test_mlx_checkpoint_io_bf16_and_bool_aligned_roundtrip(tmp_path: Path) -> No
     shard.write_bytes(bytes(corrupt))
     with pytest.raises(ValueError, match="weights_sha256 mismatch"):
         cio.load_aligned_safetensors_mmap(shard, verify_sha256=True)
+
+
+def test_zipsr_adamw_mlx_no_redundant_reshape_tied_dedup_and_fp32_cautious(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WI-1: zero reshape on C++ ext path, tied param dedup, and optional hard-gated Cautious."""
+    tracker = _install_graph_fake_mlx(monkeypatch)
+    mx = sys.modules["mlx.core"]
+    mx.mean = lambda a: _GraphFakeArray(np.asarray(np.mean(a.arr), dtype=np.float32), "float32")
+    mx.where = lambda cond, a, b: _GraphFakeArray(
+        np.where(cond.arr, a.arr, b.arr).astype(np.float32), "float32"
+    )
+
+    reshape_calls = {"count": 0}
+
+    class _CountingArr(_GraphFakeArray):
+        def reshape(self, shape: tuple[int, ...]) -> _GraphFakeArray:
+            reshape_calls["count"] += 1
+            return super().reshape(shape)
+
+    fake_ext = types.ModuleType("zipsr_mlx_ext")
+
+    def _fake_inplace(*args: Any, **kwargs: Any) -> list[Any]:
+        tracker["cpp_calls"].append({"shape": args[0].shape, "n_args": len(args), **kwargs})
+        return [args[0], args[2], args[3], args[4], args[5]]
+
+    fake_ext.zipsr_inplace_step = _fake_inplace  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "zipsr_mlx_ext", fake_ext)
+
+    shared_emb = _CountingArr(np.ones((4, 128), dtype=np.float32), "bfloat16")
+    trunk = _CountingArr(np.ones((2, 128), dtype=np.float32), "bfloat16")
+    params = {"embed_tokens": shared_emb, "lm_head": shared_emb, "proj": trunk}
+    grads = {
+        "embed_tokens": _CountingArr(np.full((4, 128), 1.0, dtype=np.float32), "bfloat16"),
+        "lm_head": _CountingArr(np.full((4, 128), 2.0, dtype=np.float32), "bfloat16"),
+        "proj": _CountingArr(np.full((2, 128), 0.1, dtype=np.float32), "bfloat16"),
+    }
+
+    opt = ZipSRAdamWMLX(
+        learning_rate=1e-3,
+        weight_decay=0.0,
+        cautious_max_scale=4.0,
+        fp32_island_cautious=True,
+    )
+    opt.init(params)
+    updated = opt.apply_gradients(grads, params)
+    assert reshape_calls["count"] == 0
+    assert tracker["cpp_calls"][0]["shape"] == (2, 128)
+    assert updated["embed_tokens"] is updated["lm_head"]
+    assert opt.state["lm_head"] == {}
+    # Summed tied grad = 1.0 + 2.0 = 3.0; first step m = 0.1 * 3.0 = 0.3
+    assert np.allclose(opt.state["embed_tokens"]["m32"].arr, 0.3)
+    assert tracker["eval_calls"] == 0

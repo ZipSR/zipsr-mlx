@@ -227,6 +227,12 @@
           "name": "fp32_island_fn"
         },
         {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "fp32_island_cautious"
+        },
+        {
           "default_canonical": "True",
           "has_default": true,
           "kind": "KEYWORD_ONLY",

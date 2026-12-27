@@ -27,7 +27,7 @@ from ..core.policy import (
     is_no_decay_param,
 )
 from ..kernels.metal_dispatch import build_adamw_dims_seed_flags, get_adamw_kernel
-from .adamw import _stable_param_seed
+from .adamw import _group_tied_params, _stable_param_seed, _sum_tied_grads
 
 LrOrSchedule = Union[float, Callable[[Any], Any]]
 
@@ -175,6 +175,7 @@ class _GraphStepContext:
     step_u: Any
     fp32_decay: tuple[Any, ...]
     fp32_nodecay: tuple[Any, ...]
+    min_phi: Any
     mx: Any
 
 
@@ -250,16 +251,61 @@ def _build_graph_step_ctx(
         step_u=_build_step_u_graph(safe_step, mx),
         fp32_decay=(*fp32_base, lr_wd),
         fp32_nodecay=(*fp32_base, mx.array(0.0, dtype=mx.float32)),
+        min_phi=mx.array(
+            compute_cautious_min_phi(cfg.cautious_max_scale, cfg.block_size), mx.float32
+        ),
         mx=mx,
     )
 
 
-def _apply_fp32_graph(g: Any, p: Any, st: dict[str, Any], sc: tuple[Any, ...], mx: Any) -> Any:
+def _flatten_param_leaves(node: Any, prefix: str = "") -> list[tuple[str, Any]]:
+    out: list[tuple[str, Any]] = []
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if v is None:
+                continue
+            path = f"{prefix}.{k}" if prefix else str(k)
+            if _is_leaf_array(v):
+                out.append((path, v))
+            else:
+                out.extend(_flatten_param_leaves(v, path))
+        return out
+    if isinstance(node, (list, tuple)):
+        for i, v in enumerate(node):
+            if v is None:
+                continue
+            path = f"{prefix}.{i}" if prefix else str(i)
+            if _is_leaf_array(v):
+                out.append((path, v))
+            else:
+                out.extend(_flatten_param_leaves(v, path))
+        return out
+    if node is not None:
+        out.append((prefix or "_single", node))
+    return out
+
+
+def _apply_fp32_graph(
+    g: Any,
+    p: Any,
+    st: dict[str, Any],
+    sc: tuple[Any, ...],
+    mx: Any,
+    *,
+    use_cautious: bool = False,
+    min_phi: Any = None,
+) -> Any:
     g32 = g.astype(mx.float32)
     m_new = sc[0] * st["m32"] + sc[1] * g32
     v_new = sc[2] * st["v32"] + sc[3] * (g32 * g32)
     denom = mx.sqrt(v_new) * sc[5] + sc[6]
-    w_new = st["w32"] - sc[8] * st["w32"] - sc[7] * (m_new * sc[4]) / denom
+    upd = (m_new * sc[4]) / denom
+    if use_cautious:
+        aligned = (m_new * g32) > 0.0
+        phi_floor = mx.array(0.25, dtype=mx.float32) if min_phi is None else min_phi
+        phi = mx.maximum(mx.mean(aligned.astype(mx.float32)), phi_floor)
+        upd = mx.where(aligned, upd / phi, mx.array(0.0, dtype=mx.float32))
+    w_new = st["w32"] - sc[8] * st["w32"] - sc[7] * upd
     st["w32"], st["m32"], st["v32"] = w_new, m_new, v_new
     return w_new.astype(p.dtype)
 
@@ -287,6 +333,7 @@ class ZipSRAdamWMLX(_OptimizerBase):
         seed: int = 42,
         cautious_max_scale: float | None = None,
         fp32_island_fn: FP32IslandFn | None = None,
+        fp32_island_cautious: bool = False,
         use_cpp_extension: bool = True,
     ) -> None:
         super().__init__()
@@ -304,9 +351,12 @@ class ZipSRAdamWMLX(_OptimizerBase):
             cautious_max_scale=cautious_max_scale,
         )
         self._fp32_island_fn = fp32_island_fn
+        self._fp32_island_cautious = bool(fp32_island_cautious)
         self._ext = _try_load_cpp_extension() if use_cpp_extension else None
         self._leaf_meta: dict[str, dict[str, Any]] = {}
         self._dims_cache: dict[tuple[str, int], Any] = {}
+        self._tied_canonical: dict[str, list[str]] = {}
+        self._alias_to_canonical: dict[str, str] = {}
         self._maybe_schedule("learning_rate", learning_rate)
 
     @property
@@ -365,6 +415,11 @@ class ZipSRAdamWMLX(_OptimizerBase):
     def _init_leaf_state(
         self, path: str, parameter: Any, state: dict[str, Any], mx: Any
     ) -> dict[str, Any]:
+        canon = self._alias_to_canonical.get(path, path)
+        if canon != path and canon in self._leaf_meta:
+            meta = self._leaf_meta[canon]
+            self._leaf_meta[path] = meta
+            return meta
         if _has_restored_state(state):
             meta = self._build_restored_meta(path, parameter, state)
         else:
@@ -407,9 +462,16 @@ class ZipSRAdamWMLX(_OptimizerBase):
                 self._init_entry(path, v, state[i], mx)
 
     def init(self, parameters: dict[str, Any]) -> None:
-        """Initialize optimizer state tree matching ``parameters`` with pure MLX arrays."""
+        """Initialize optimizer state tree matching ``parameters`` with tied-param dedup."""
         mx = _import_mx()
         _ensure_state_skeleton(parameters, self._state)
+        self._tied_canonical.clear()
+        self._alias_to_canonical.clear()
+        for paths, _param in _group_tied_params(_flatten_param_leaves(parameters)):
+            canon = paths[0]
+            self._tied_canonical[canon] = paths
+            for p_name in paths:
+                self._alias_to_canonical[p_name] = canon
         self._walk_init(parameters, self._state, "", mx)
         self._initialized = True
 
@@ -437,9 +499,9 @@ class ZipSRAdamWMLX(_OptimizerBase):
         is_bf16_g = getattr(g, "dtype", None) == mx.bfloat16
         dims_arr = self._get_trunk_dims(path, numel, mx, seed)
         if self._ext is not None:
-            g_in = g.reshape((-1,)) if is_bf16_g else g.reshape((-1,)).astype(mx.float32)
+            g_in = g if is_bf16_g else g.astype(mx.float32)
             out = self._ext.zipsr_inplace_step(
-                p.reshape((-1,)),
+                p,
                 g_in,
                 st["mq"],
                 st["ms"],
@@ -454,7 +516,7 @@ class ZipSRAdamWMLX(_OptimizerBase):
                 n_rounds=self.config.n_rounds,
             )
             st["mq"], st["ms"], st["vq"], st["vs"] = out[1], out[2], out[3], out[4]
-            return out[0].reshape(p.shape)
+            return out[0]
         g_buf = (
             g.reshape((-1,)).view(mx.uint16) if is_bf16_g else g.reshape((-1,)).astype(mx.float32)
         )
@@ -490,7 +552,15 @@ class ZipSRAdamWMLX(_OptimizerBase):
     ) -> Any:
         if meta["is_island"]:
             sc = ctx.fp32_nodecay if meta["no_decay"] else ctx.fp32_decay
-            return _apply_fp32_graph(g, p, st, sc, ctx.mx)
+            return _apply_fp32_graph(
+                g,
+                p,
+                st,
+                sc,
+                ctx.mx,
+                use_cautious=(self._fp32_island_cautious and self.config.use_cautious),
+                min_phi=ctx.min_phi,
+            )
         fp_arr = ctx.fparams_nodecay if meta["no_decay"] else ctx.fparams_decay
         return self._launch_trunk_graph(path, g, p, st, fp_arr, ctx, seed=meta["seed"])
 
@@ -515,40 +585,85 @@ class ZipSRAdamWMLX(_OptimizerBase):
             self._allocate_leaf_state(meta, parameter, state, mx)
         return self._apply_leaf_with_meta("_single", gradient, parameter, state, meta, ctx)
 
+    def _apply_tied_leaf(
+        self,
+        path: str,
+        g: Any,
+        p: Any,
+        st: dict[str, Any],
+        ctx: _GraphStepContext,
+        flat_g: dict[str, Any],
+        updated_canon: dict[str, Any],
+    ) -> Any:
+        canon = self._alias_to_canonical.get(path, path)
+        if canon in updated_canon:
+            return updated_canon[canon]
+        paths = self._tied_canonical.get(canon)
+        eff_g = _sum_tied_grads(paths, flat_g, ctx.mx) if paths and len(paths) > 1 else g
+        res = self._apply_leaf(canon, g if eff_g is None else eff_g, p, st, ctx)
+        if paths and len(paths) > 1:
+            updated_canon[canon] = res
+        return res
+
     def _walk_apply(
-        self, grads: Any, params: Any, state: Any, prefix: str, ctx: _GraphStepContext
+        self,
+        grads: Any,
+        params: Any,
+        state: Any,
+        prefix: str,
+        ctx: _GraphStepContext,
+        flat_g: dict[str, Any],
+        updated_canon: dict[str, Any],
     ) -> Any:
         if isinstance(grads, dict):
-            return {
-                k: (
-                    self._apply_leaf(
-                        f"{prefix}.{k}" if prefix else str(k), g, params[k], state[k], ctx
+            out_d: dict[Any, Any] = {}
+            for k, g in grads.items():
+                if g is None:
+                    continue
+                path = f"{prefix}.{k}" if prefix else str(k)
+                if _is_leaf_array(g):
+                    canon = self._alias_to_canonical.get(path, path)
+                    canon_st = self._lookup_state_by_path(canon, state[k])
+                    out_d[k] = self._apply_tied_leaf(
+                        path, g, params[k], canon_st, ctx, flat_g, updated_canon
                     )
-                    if _is_leaf_array(g)
-                    else self._walk_apply(
-                        g, params[k], state[k], f"{prefix}.{k}" if prefix else str(k), ctx
+                else:
+                    out_d[k] = self._walk_apply(
+                        g, params[k], state[k], path, ctx, flat_g, updated_canon
                     )
-                )
-                for k, g in grads.items()
-                if g is not None
-            }
+            return out_d
         if isinstance(grads, (list, tuple)):
-            items = [
-                None
-                if g is None
-                else (
-                    self._apply_leaf(
-                        f"{prefix}.{i}" if prefix else str(i), g, params[i], state[i], ctx
+            items: list[Any] = []
+            for i, g in enumerate(grads):
+                if g is None:
+                    items.append(None)
+                    continue
+                path = f"{prefix}.{i}" if prefix else str(i)
+                if _is_leaf_array(g):
+                    canon = self._alias_to_canonical.get(path, path)
+                    canon_st = self._lookup_state_by_path(canon, state[i])
+                    items.append(
+                        self._apply_tied_leaf(
+                            path, g, params[i], canon_st, ctx, flat_g, updated_canon
+                        )
                     )
-                    if _is_leaf_array(g)
-                    else self._walk_apply(
-                        g, params[i], state[i], f"{prefix}.{i}" if prefix else str(i), ctx
+                else:
+                    items.append(
+                        self._walk_apply(g, params[i], state[i], path, ctx, flat_g, updated_canon)
                     )
-                )
-                for i, g in enumerate(grads)
-            ]
             return type(grads)(items)
         return self._apply_leaf(prefix or "_single", grads, params, state, ctx)
+
+    def _lookup_state_by_path(self, path: str, fallback: Any) -> Any:
+        cur: Any = self._state
+        for seg in path.split("."):
+            if isinstance(cur, dict) and seg in cur:
+                cur = cur[seg]
+            elif isinstance(cur, (list, tuple)) and seg.isdigit() and int(seg) < len(cur):
+                cur = cur[int(seg)]
+            else:
+                return fallback
+        return cur if isinstance(cur, dict) else fallback
 
     def apply_gradients(
         self, gradients: dict[str, Any], parameters: dict[str, Any]
@@ -561,4 +676,5 @@ class ZipSRAdamWMLX(_OptimizerBase):
             self.state[name] = scheduler(self.step)
         self.state["step"] = self.step + mx.array(1, dtype=mx.uint64)
         ctx = _build_graph_step_ctx(self.step, self.learning_rate, self.config, mx)
-        return self._walk_apply(gradients, parameters, self.state, "", ctx)
+        flat_g = dict(_flatten_param_leaves(gradients))
+        return self._walk_apply(gradients, parameters, self.state, "", ctx, flat_g, {})

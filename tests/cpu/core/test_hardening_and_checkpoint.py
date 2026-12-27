@@ -562,6 +562,8 @@ def test_optimizer_step_fail_closed_preserves_state_on_grad_or_checkpoint_mismat
 ) -> None:
     """Verify grad-shape mismatch and resized-model checkpoint step fail closed without popping state."""
     st = _install_rich_fake_mlx(monkeypatch)
+    for k in ("zipsr_adamw_nf4_dyn4_v5_bf16g", "zipsr_adamw_nf4_dyn4_v5_f32g"):
+        md._KERNEL_CACHE.pop(k, None)
     opt = ZipSRAdamW(learning_rate=2e-4)
     small_model = _SimpleModel(
         {

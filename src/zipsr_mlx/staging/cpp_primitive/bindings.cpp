@@ -1,5 +1,5 @@
 // Copyright 2026 A2O Labs (Apache-2.0).
-// nanobind Python bindings for ZipSRInplaceStepPrimitive (9-input packed ABI, D-1..D-8).
+// nanobind Python bindings for ZipSR-AdamW (Kernel 3/3v) and ZipSR-Muon (Kernel 2/4) Primitives.
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/pair.h>
@@ -15,7 +15,7 @@
 namespace nb = nanobind;
 
 NB_MODULE(zipsr_mlx_ext, m) {
-  m.doc() = "Zero-CoW ZipSR-MLX C++ Primitive extension (D-1..D-8, packed 14/31 Metal 3.1 ABI).";
+  m.doc() = "Zero-CoW ZipSR-MLX C++26 Primitive extension (AdamW K3/K3v, Muon K2/K4, <= 31 slots).";
 
   m.def(
       "zipsr_inplace_step",
@@ -38,16 +38,8 @@ NB_MODULE(zipsr_mlx_ext, m) {
         cfg.m_nf4_sr = m_nf4_sr;
         cfg.n_rounds = n_rounds;
         return zipsr_mlx::zipsr_inplace_step(
-            p_bf16,
-            g_in,
-            m_q_packed,
-            m_scale,
-            v_q_packed,
-            v_scale,
-            dims_seed_flags,
-            fparams,
-            step_u,
-            cfg);
+            p_bf16, g_in, m_q_packed, m_scale, v_q_packed, v_scale, dims_seed_flags, fparams,
+            step_u, cfg);
       },
       nb::arg("p_bf16"),
       nb::arg("g_in"),
@@ -64,6 +56,46 @@ NB_MODULE(zipsr_mlx_ext, m) {
       nb::arg("n_rounds") = 7u);
 
   m.def(
+      "zipsr_muon_int8_step",
+      [](const mlx::core::array& g_in,
+         const mlx::core::array& mq_in,
+         const mlx::core::array& ms_in,
+         const mlx::core::array& dims,
+         const mlx::core::array& fparams,
+         const mlx::core::array& uparams,
+         bool bf16_grad) {
+        zipsr_mlx::ZipSRMuonInt8Config cfg;
+        cfg.bf16_grad = bf16_grad;
+        return zipsr_mlx::zipsr_muon_int8_step(g_in, mq_in, ms_in, dims, fparams, uparams, cfg);
+      },
+      nb::arg("g_in"),
+      nb::arg("mq_in"),
+      nb::arg("ms_in"),
+      nb::arg("dims"),
+      nb::arg("fparams"),
+      nb::arg("uparams"),
+      nb::arg("bf16_grad") = false);
+
+  m.def(
+      "zipsr_muon_writeback",
+      [](const mlx::core::array& p_in,
+         const mlx::core::array& o_in,
+         const mlx::core::array& dims,
+         const mlx::core::array& fparams,
+         const mlx::core::array& uparams,
+         bool bf16_ortho) {
+        zipsr_mlx::ZipSRMuonWbConfig cfg;
+        cfg.bf16_ortho = bf16_ortho;
+        return zipsr_mlx::zipsr_muon_writeback(p_in, o_in, dims, fparams, uparams, cfg);
+      },
+      nb::arg("p_in"),
+      nb::arg("o_in"),
+      nb::arg("dims"),
+      nb::arg("fparams"),
+      nb::arg("uparams"),
+      nb::arg("bf16_ortho") = false);
+
+  m.def(
       "validate_nocopy_16kib_alignment",
       [](std::uintptr_t base_addr, std::size_t file_size) {
         zipsr_mlx::validate_nocopy_16kib_alignment(
@@ -77,6 +109,24 @@ NB_MODULE(zipsr_mlx_ext, m) {
     std::vector<std::pair<std::size_t, std::size_t>> pairs;
     pairs.reserve(zipsr_mlx::kAdamWDonationMap.size());
     for (const auto& entry : zipsr_mlx::kAdamWDonationMap) {
+      pairs.emplace_back(entry.input_slot, entry.output_slot);
+    }
+    return pairs;
+  });
+
+  m.def("muon_donation_map", []() {
+    std::vector<std::pair<std::size_t, std::size_t>> pairs;
+    pairs.reserve(zipsr_mlx::kMuonDonationMap.size());
+    for (const auto& entry : zipsr_mlx::kMuonDonationMap) {
+      pairs.emplace_back(entry.input_slot, entry.output_slot);
+    }
+    return pairs;
+  });
+
+  m.def("muon_wb_donation_map", []() {
+    std::vector<std::pair<std::size_t, std::size_t>> pairs;
+    pairs.reserve(zipsr_mlx::kMuonWbDonationMap.size());
+    for (const auto& entry : zipsr_mlx::kMuonWbDonationMap) {
       pairs.emplace_back(entry.input_slot, entry.output_slot);
     }
     return pairs;

@@ -201,6 +201,8 @@ def test_mocked_launch_muon_bf16_zero_copy_and_validation(monkeypatch: pytest.Mo
 
         def _call(**kwargs: Any) -> tuple[_FakeArr, _FakeArr, _FakeArr]:
             captured["inputs"] = kwargs["inputs"]
+            captured["grid"] = kwargs["grid"]
+            captured["threadgroup"] = kwargs["threadgroup"]
             return (
                 _FakeArr((4, 128), "int8"),
                 _FakeArr((4, 1), "uint8"),
@@ -229,6 +231,8 @@ def test_mocked_launch_muon_bf16_zero_copy_and_validation(monkeypatch: pytest.Mo
     assert captured["bf16_grad"] is True
     assert g_bf16.viewed == ["uint16"]
     assert g_bf16.casted == []
+    assert captured["grid"] == (1 * 64, 4, 1)
+    assert captured["threadgroup"] == (64, 1, 1)
 
     with pytest.raises(ValueError, match="beta"):
         metal_dispatch.launch_muon_int8(g_bf16, mq, ms, beta=1.0)
@@ -294,3 +298,69 @@ def test_muon_memory_summary_shape_derived_and_state_dict_fail_closed(
     bad = dict(ckpt, meta=dict(ckpt["meta"], format="bad_format"))
     with pytest.raises(ValueError, match="header"):
         opt.load_state_dict(bad)
+
+
+def test_pe_iterate_zero_inner_eval_and_compiled_wrapper(monkeypatch: pytest.MonkeyPatch) -> None:
+    """WI-3: _pe_iterate and _get_compiled_pe_fn contain zero inner mx.eval and compile fixed-shape."""
+    import ast
+
+    from zipsr_mlx.optim import muon as muon_mod
+
+    src = Path(REPO_ROOT / "src" / "zipsr_mlx" / "optim" / "muon.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    for fn_name in ("_pe_iterate", "_get_compiled_pe_fn"):
+        fn_node = next(
+            n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == fn_name
+        )
+        assert not any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "eval"
+            for n in ast.walk(fn_node)
+        ), f"Found forbidden mx.eval inside {fn_name}"
+
+    seen: dict[str, Any] = {"compile_calls": 0, "shapeless": None, "eval_calls": 0}
+
+    class _Arr:
+        def __init__(self, arr: np.ndarray, dt: str) -> None:
+            self.arr = arr.astype(np.float32)
+            self.dtype = dt
+            self.shape = self.arr.shape
+
+        @property
+        def T(self) -> _Arr:
+            return _Arr(self.arr.T.copy(), self.dtype)
+
+        def astype(self, dt: str) -> _Arr:
+            return _Arr(self.arr.copy(), dt)
+
+        def __mul__(self, other: Any) -> _Arr:
+            rhs = other.arr if isinstance(other, _Arr) else float(other)
+            return _Arr(self.arr * rhs, "float32")
+
+        def __rmul__(self, other: Any) -> _Arr:
+            return self.__mul__(other)
+
+        def __add__(self, other: Any) -> _Arr:
+            rhs = other.arr if isinstance(other, _Arr) else float(other)
+            return _Arr(self.arr + rhs, "float32")
+
+    def _fake_compile(fn: Any, *, shapeless: bool = False) -> Any:
+        seen["compile_calls"] += 1
+        seen["shapeless"] = shapeless
+        return fn
+
+    fake_mx = types.SimpleNamespace(
+        bfloat16="bfloat16",
+        float32="float32",
+        matmul=lambda a, b: _Arr(a.arr @ b.arr, a.dtype),
+        compile=_fake_compile,
+        eval=lambda *_args: seen.__setitem__("eval_calls", seen["eval_calls"] + 1),
+    )
+    muon_mod._PE_COMPILE_CACHE.clear()
+    coeffs = POLAR_EXPRESS_COEFFS["nanochat_prebaked_1p02"]
+    x = _Arr(np.eye(4, dtype=np.float32) * 0.5, "bfloat16")
+    out1 = muon_mod._pe_iterate(x, coeffs, "bfloat16", fake_mx)
+    out2 = muon_mod._pe_iterate(x, coeffs, "bfloat16", fake_mx)
+    assert out1.shape == (4, 4) and out2.shape == (4, 4)
+    assert seen["compile_calls"] == 1
+    assert seen["shapeless"] is False
+    assert seen["eval_calls"] == 0
