@@ -3,6 +3,7 @@
   "top_level_all": [
     "StepScalars",
     "ZipSRAdamW",
+    "ZipSRAdamWMLX",
     "ZipSRConfig",
     "ZipSRMuon",
     "ZipSRMuonConfig",
@@ -158,6 +159,78 @@
           "has_default": true,
           "kind": "KEYWORD_ONLY",
           "name": "eval_chunk_size"
+        }
+      ]
+    },
+    "ZipSRAdamWMLX": {
+      "defining_module": "zipsr_mlx.optim.mlx_optimizer",
+      "kind": "class",
+      "params": [
+        {
+          "default_canonical": "0.0001",
+          "has_default": true,
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "learning_rate"
+        },
+        {
+          "default_canonical": "(0.9, 0.999)",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "betas"
+        },
+        {
+          "default_canonical": "1e-08",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "eps"
+        },
+        {
+          "default_canonical": "0.01",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "weight_decay"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_cautious"
+        },
+        {
+          "default_canonical": "False",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "m_nf4_sr"
+        },
+        {
+          "default_canonical": "7",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "n_rounds"
+        },
+        {
+          "default_canonical": "42",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "seed"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "cautious_max_scale"
+        },
+        {
+          "default_canonical": "None",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "fp32_island_fn"
+        },
+        {
+          "default_canonical": "True",
+          "has_default": true,
+          "kind": "KEYWORD_ONLY",
+          "name": "use_cpp_extension"
         }
       ]
     },

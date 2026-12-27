@@ -203,19 +203,22 @@ def get_adamw_kernel(*, bf16_grad: bool = False) -> Any:
     _, raw = _load_metal_parts()
     cache_key = "zipsr_adamw_nf4_dyn4_v5_bf16g" if bf16_grad else "zipsr_adamw_nf4_dyn4_v5_f32g"
     body = (
-        "uint numel = dims[0], seed_lo = dims[1], seed_hi = dims[2];\n"
-        "uint use_cautious = dims[3], m_nf4_sr = dims[4], n_rounds = dims[5];\n"
-        "float lr = fparams[0], beta1 = fparams[1], beta2 = fparams[2], eps = fparams[3];\n"
-        "float weight_decay = fparams[4], inv_bc1 = fparams[5], inv_sqrt_bc2 = fparams[6];\n"
-        "float one_m_beta1 = fparams[7], one_m_beta2 = fparams[8], lr_wd_host = fparams[9];\n"
-        "float cautious_min_phi = fparams[10];\n"
-        "uint step_lo = uparams[0], step_hi = uparams[1], is_first = uparams[2];\n"
         "uint blk_id = threadgroup_position_in_grid.x; uint tid = thread_index_in_threadgroup;\n"
         + _extract_body(raw, "zipsr_adamw_nf4_dyn4_step_kernel")
     )
     return _compile_cached(
         cache_key,
-        ["p_in", "g_in", "mq_in", "ms_in", "vq_in", "vs_in", "dims", "fparams", "uparams"],
+        [
+            "p_in",
+            "g_in",
+            "mq_in",
+            "ms_in",
+            "vq_in",
+            "vs_in",
+            "dims_seed_flags",
+            "fparams",
+            "step_u",
+        ],
         ["p_out", "mq_out", "ms_out", "vq_out", "vs_out"],
         body,
     )

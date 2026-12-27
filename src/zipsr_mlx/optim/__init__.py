@@ -16,12 +16,30 @@
 from __future__ import annotations
 
 from .adamw import ZipSRAdamW
+from .checkpoint_io import (
+    PAGE_ALIGN_BYTES,
+    TENSOR_ALIGN_BYTES,
+    AlignedMmapCheckpoint,
+    compute_weights_sha256,
+    load_aligned_safetensors_mmap,
+    save_aligned_safetensors,
+    validate_mmap_shard_alignment,
+)
+from .mlx_optimizer import ZipSRAdamWMLX
 from .muon import ZipSRMuon, ZipSRMuonConfig, is_muon_2d_param, polar_express_ortho
 
 __all__ = [
+    "AlignedMmapCheckpoint",
+    "PAGE_ALIGN_BYTES",
+    "TENSOR_ALIGN_BYTES",
     "ZipSRAdamW",
+    "ZipSRAdamWMLX",
     "ZipSRMuon",
     "ZipSRMuonConfig",
+    "compute_weights_sha256",
     "is_muon_2d_param",
+    "load_aligned_safetensors_mmap",
     "polar_express_ortho",
+    "save_aligned_safetensors",
+    "validate_mmap_shard_alignment",
 ]

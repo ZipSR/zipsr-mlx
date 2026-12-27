@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from .core.policy import is_fp32_island as is_fp32_island
     from .kernels.metal_dispatch import metal_kernels_available as metal_kernels_available
     from .optim.adamw import ZipSRAdamW as ZipSRAdamW
+    from .optim.mlx_optimizer import ZipSRAdamWMLX as ZipSRAdamWMLX
     from .optim.muon import ZipSRMuon as ZipSRMuon
     from .optim.muon import ZipSRMuonConfig as ZipSRMuonConfig
     from .optim.muon import is_muon_2d_param as is_muon_2d_param
@@ -40,6 +41,7 @@ __version__ = "0.1.4"
 _PUBLIC_EXPORTS: dict[str, tuple[str, str]] = {
     "StepScalars": (".core.policy", "StepScalars"),
     "ZipSRAdamW": (".optim.adamw", "ZipSRAdamW"),
+    "ZipSRAdamWMLX": (".optim.mlx_optimizer", "ZipSRAdamWMLX"),
     "ZipSRConfig": (".core.policy", "ZipSRConfig"),
     "ZipSRMuon": (".optim.muon", "ZipSRMuon"),
     "ZipSRMuonConfig": (".optim.muon", "ZipSRMuonConfig"),

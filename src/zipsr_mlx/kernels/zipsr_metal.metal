@@ -234,8 +234,10 @@ kernel void zipsr_philox4x32_7_bf16_sr_kernel(
 // Kernel 2: Block-128 row-wise symmetric INT8-RTN (ties-to-even) + UE8M0 scale.
 // Separate read-only inputs (mq_in/ms_in) and outputs (mq_out/ms_out/upd_bf16_out)
 // eliminate fragile source rewriting and support future in-place buffer donation.
+// @formal:metal_kernel tg_threads=64 shared_array=s_red_phi shared_slots=2 require_device_fence=true
+template <typename GradT>
 kernel void zipsr_muon_int8_ue8m0_kernel(
-    device const float* g_in    [[buffer(0)]],
+    device const GradT* g_in    [[buffer(0)]],
     device const char* mq_in    [[buffer(1)]],
     device const uchar* ms_in   [[buffer(2)]],
     device char* mq_out         [[buffer(3)]],
@@ -276,7 +278,7 @@ kernel void zipsr_muon_int8_ue8m0_kernel(
         (g_abs_bits >= 0x71800000u) || ((is_first == 0u) && (ms_prev_u >= 227u))
     );
     threadgroup uint s_flags[128];
-    s_flags[tid] = (t_near_sub ? 1u : 0u) | (t_large ? 2u : 0u);
+    s_flags[tid] = (t_near_sub ? 1u : 0u) | (t_large ? 2u : 0u);  // @formal:tg_write array=s_flags
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint stride = 64u; stride > 0u; stride >>= 1u) {
         if (tid < stride) {
@@ -284,7 +286,7 @@ kernel void zipsr_muon_int8_ue8m0_kernel(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    bool use_shift24 = ((s_flags[0] & 1u) != 0u) && ((s_flags[0] & 2u) == 0u);
+    bool use_shift24 = ((s_flags[0] & 1u) != 0u) && ((s_flags[0] & 2u) == 0u);  // @formal:tg_read_cross_lane array=s_flags
 
     float m_prev = 0.0f;
     float g_eff = g_val;
@@ -307,7 +309,7 @@ kernel void zipsr_muon_int8_ue8m0_kernel(
     uint abs_bits = m_bits & 0x7FFFFFFFu;
 
     threadgroup uint s_abs_bits[128];
-    s_abs_bits[tid] = valid ? abs_bits : 0u;
+    s_abs_bits[tid] = valid ? abs_bits : 0u;  // @formal:tg_write array=s_abs_bits
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint stride = 64u; stride > 0u; stride >>= 1u) {
         if (tid < stride) {
@@ -315,7 +317,7 @@ kernel void zipsr_muon_int8_ue8m0_kernel(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    uint amax_bits = s_abs_bits[0];
+    uint amax_bits = s_abs_bits[0];  // @formal:tg_read_cross_lane array=s_abs_bits
     bool is_nonfinite = (amax_bits >= 0x7F800000u);
     bool is_zero = (amax_bits == 0u);
     bool is_sub = (!is_zero) && (!is_nonfinite) && (!use_shift24) && (amax_bits < 0x00800000u);
@@ -374,48 +376,98 @@ kernel void zipsr_muon_int8_ue8m0_kernel(
     }
 }
 
+template [[host_name("zipsr_muon_int8_ue8m0_f32g")]]
+kernel void zipsr_muon_int8_ue8m0_kernel<float>(
+    device const float*,
+    device const char*,
+    device const uchar*,
+    device char*,
+    device uchar*,
+    device ushort*,
+    constant uint&,
+    constant uint&,
+    constant uint&,
+    constant float&,
+    constant float&,
+    constant uint&,
+    constant uint&,
+    uint2,
+    uint
+);
+
+template [[host_name("zipsr_muon_int8_ue8m0_bf16g")]]
+kernel void zipsr_muon_int8_ue8m0_kernel<ushort>(
+    device const ushort*,
+    device const char*,
+    device const uchar*,
+    device char*,
+    device uchar*,
+    device ushort*,
+    constant uint&,
+    constant uint&,
+    constant uint&,
+    constant float&,
+    constant float&,
+    constant uint&,
+    constant uint&,
+    uint2,
+    uint
+);
+
 // Kernel 3: Block-128 NF4 + Dyn4 division-free ZipSR-AdamW BF16-SR step (64t x 2 elems).
 // One threadgroup of 64 threads (2 SIMD-32 groups) handles one 128-element block (64 pairs).
-// Scalar paired loads keep sliced unaligned buffers safe; ushort BF16 bit-ops avoid M3 bug.
+// Packed ABI uses 14/31 buffer slots (leaving 17 free slots for future extensions).
 // Separate read-only input slots (0..5) and output slots (6..10) allow safe aliasing
 // (in == out via is_donatable() + copy_shared_buffer) AND safe non-donated fallback.
+// Enforces [BC-U3-MLX-COLD]: separate s_red_phi[2] and s_cold_u[2] (zero float bitwise OR,
+// zero extra barriers on the hot path).
+template <typename GradT>
 kernel void zipsr_adamw_nf4_dyn4_step_kernel(
-    device const ushort* p_in   [[buffer(0)]],
-    device const float* g_in    [[buffer(1)]],
-    device const uchar* mq_in   [[buffer(2)]],
-    device const float* ms_in   [[buffer(3)]],
-    device const uchar* vq_in   [[buffer(4)]],
-    device const float* vs_in   [[buffer(5)]],
-    device ushort* p_out        [[buffer(6)]],
-    device uchar* mq_out        [[buffer(7)]],
-    device float* ms_out        [[buffer(8)]],
-    device uchar* vq_out        [[buffer(9)]],
-    device float* vs_out        [[buffer(10)]],
-    constant uint& numel        [[buffer(11)]],
-    constant float& lr          [[buffer(12)]],
-    constant float& beta1       [[buffer(13)]],
-    constant float& beta2       [[buffer(14)]],
-    constant float& eps         [[buffer(15)]],
-    constant float& weight_decay [[buffer(16)]],
-    constant float& inv_bc1     [[buffer(17)]],
-    constant float& inv_sqrt_bc2 [[buffer(18)]],
-    constant float& one_m_beta1 [[buffer(19)]],
-    constant float& one_m_beta2 [[buffer(20)]],
-    constant float& lr_wd_host  [[buffer(21)]],
-    constant uint& seed_lo      [[buffer(22)]],
-    constant uint& seed_hi      [[buffer(23)]],
-    constant uint& step_lo      [[buffer(24)]],
-    constant uint& step_hi      [[buffer(25)]],
-    constant uint& is_first     [[buffer(26)]],
-    constant uint& use_cautious [[buffer(27)]],
-    constant uint& m_nf4_sr     [[buffer(28)]],
-    constant uint& n_rounds     [[buffer(29)]],
-    constant float& cautious_min_phi [[buffer(30)]],
-    uint blk_id                 [[threadgroup_position_in_grid]],
-    uint tid                    [[thread_index_in_threadgroup]]
+    device const ushort* p_in          [[buffer(0)]],
+    device const GradT* g_in           [[buffer(1)]],
+    device const uchar* mq_in          [[buffer(2)]],
+    device const float* ms_in          [[buffer(3)]],
+    device const uchar* vq_in          [[buffer(4)]],
+    device const float* vs_in          [[buffer(5)]],
+    device ushort* p_out               [[buffer(6)]],
+    device uchar* mq_out               [[buffer(7)]],
+    device float* ms_out               [[buffer(8)]],
+    device uchar* vq_out               [[buffer(9)]],
+    device float* vs_out               [[buffer(10)]],
+    device const uint* dims_seed_flags [[buffer(11)]],
+    device const float* fparams        [[buffer(12)]],
+    device const uint* step_u          [[buffer(13)]],
+    uint blk_id                        [[threadgroup_position_in_grid]],
+    uint tid                           [[thread_index_in_threadgroup]]
 ) {
+    uint numel = dims_seed_flags[0];
+    uint seed_lo = dims_seed_flags[1];
+    uint seed_hi = dims_seed_flags[2];
+    uint use_cautious = dims_seed_flags[3];
+    uint m_nf4_sr = dims_seed_flags[4];
+    uint n_rounds = dims_seed_flags[5];
+
+    // fparams layout: [0]=lr, [1]=beta1, [2]=beta2, [3]=eps, [4]=weight_decay,
+    // [5]=inv_bc1, [6]=inv_sqrt_bc2, [7]=one_m_beta1, [8]=one_m_beta2,
+    // [9]=lr_wd_host, [10]=cautious_min_phi.
+    float lr = fparams[0];
+    float beta1 = fparams[1];
+    float beta2 = fparams[2];
+    float eps = fparams[3];
+    float inv_bc1 = fparams[5];
+    float inv_sqrt_bc2 = fparams[6];
+    float one_m_beta1 = fparams[7];
+    float one_m_beta2 = fparams[8];
+    float lr_wd_host = fparams[9];
+    float cautious_min_phi = fparams[10];
+
+    uint step_lo = step_u[0];
+    uint step_hi = step_u[1];
+    uint is_first = step_u[2];
+
     threadgroup float s_red[4];
-    threadgroup uint s_red_u[2];
+    threadgroup float s_red_phi[2];
+    threadgroup uint s_cold_u[2];
 
     // Threadgroup-uniform guard (numel % 128 == 0 guarantees all 64 pairs are valid).
     if (blk_id * 128u >= numel) {
@@ -468,19 +520,21 @@ kernel void zipsr_adamw_nf4_dyn4_step_kernel(
     float upd0 = (m0 * inv_bc1) * inv_den0;
     float upd1 = (m1 * inv_bc1) * inv_den1;
 
-    // Barrier 1: packed uint simd_sum(aligned) + simd_all(cold_lane) (zero extra barrier on hot).
+    // Barrier 1 ([BC-U3-MLX-COLD]): separate s_red_phi[2] + s_cold_u[2], zero extra hot barrier.
     bool aligned0 = (m0 * g0) > 0.0f;
     bool aligned1 = (m1 * g1) > 0.0f;
     if ((use_cautious != 0u) || (lr_wd_host == 0.0f)) {
         uint sg_cnt = simd_sum(uint(aligned0) + uint(aligned1));
+        float sg_phi = float(sg_cnt);
         bool sg_cold = simd_all(cold_lane);
         if (lane == 0u) {
-            s_red_u[sg_id] = sg_cnt | (sg_cold ? 256u : 0u);
+            s_red_phi[sg_id] = sg_phi;            // @formal:k3_b1_write
+            s_cold_u[sg_id] = sg_cold ? 1u : 0u;  // @formal:k3_b1_write
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-        uint r0 = s_red_u[0];
-        uint r1 = s_red_u[1];
-        if ((lr_wd_host == 0.0f) && ((r0 & r1 & 256u) != 0u)) {
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);  // @formal:k3_barrier1
+        float phi_sum = s_red_phi[0] + s_red_phi[1];  // @formal:k3_b1_read
+        uint cold_all = s_cold_u[0] & s_cold_u[1];    // @formal:k3_b1_read
+        if ((lr_wd_host == 0.0f) && (cold_all != 0u)) {
             // 0-bit exact cold block (wd == 0, all zero grad, zero prior state, finite weight).
             p_out[idx0] = p0_u;
             p_out[idx1] = p1_u;
@@ -493,7 +547,7 @@ kernel void zipsr_adamw_nf4_dyn4_step_kernel(
             return;
         }
         if (use_cautious != 0u) {
-            float phi = max(float((r0 & 255u) + (r1 & 255u)) * (1.0f / 128.0f), cautious_min_phi);
+            float phi = max(phi_sum * (1.0f / 128.0f), cautious_min_phi);
             upd0 = aligned0 ? (upd0 / phi) : 0.0f;
             upd1 = aligned1 ? (upd1 / phi) : 0.0f;
         }
@@ -505,10 +559,10 @@ kernel void zipsr_adamw_nf4_dyn4_step_kernel(
     float sg_m = simd_any(lm != lm) ? NAN : simd_max(lm);
     float sg_v = simd_any(lv != lv) ? NAN : simd_max(lv);
     if (lane == 0u) {
-        s_red[sg_id] = sg_m;
-        s_red[sg_id + 2u] = sg_v;
+        s_red[sg_id] = sg_m;            // @formal:k3_b2_write
+        s_red[sg_id + 2u] = sg_v;       // @formal:k3_b2_write
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);  // @formal:k3_barrier2
 
     float m_sc_new = 0.0f;
     float v_sc_new = 0.0f;
@@ -517,10 +571,10 @@ kernel void zipsr_adamw_nf4_dyn4_step_kernel(
     float scale_sqrt_bc2 = 0.0f;
     float inv_scale_sqrt_bc2 = 0.0f;
     if (lane == 0u) {
-        float bm0 = s_red[0];
-        float bm1 = s_red[1];
-        float bv0 = s_red[2];
-        float bv1 = s_red[3];
+        float bm0 = s_red[0];  // @formal:k3_b2_read
+        float bm1 = s_red[1];  // @formal:k3_b2_read
+        float bv0 = s_red[2];  // @formal:k3_b2_read
+        float bv1 = s_red[3];  // @formal:k3_b2_read
         float blk_m = ((bm0 != bm0) || (bm1 != bm1)) ? NAN : max(bm0, bm1);
         float blk_v = ((bv0 != bv0) || (bv1 != bv1)) ? NAN : max(bv0, bv1);
         m_sc_new = (blk_m != blk_m) ? NAN : clamp(blk_m, GUARDED_ABSMAX_EPS, FP32_MAX_VAL);
@@ -576,12 +630,53 @@ kernel void zipsr_adamw_nf4_dyn4_step_kernel(
     }
 }
 
+template [[host_name("zipsr_adamw_nf4_dyn4_step_f32g")]]
+kernel void zipsr_adamw_nf4_dyn4_step_kernel<float>(
+    device const ushort*,
+    device const float*,
+    device const uchar*,
+    device const float*,
+    device const uchar*,
+    device const float*,
+    device ushort*,
+    device uchar*,
+    device float*,
+    device uchar*,
+    device float*,
+    device const uint*,
+    device const float*,
+    device const uint*,
+    uint,
+    uint
+);
+
+template [[host_name("zipsr_adamw_nf4_dyn4_step_bf16g")]]
+kernel void zipsr_adamw_nf4_dyn4_step_kernel<ushort>(
+    device const ushort*,
+    device const ushort*,
+    device const uchar*,
+    device const float*,
+    device const uchar*,
+    device const float*,
+    device ushort*,
+    device uchar*,
+    device float*,
+    device uchar*,
+    device float*,
+    device const uint*,
+    device const float*,
+    device const uint*,
+    uint,
+    uint
+);
+
 // Kernel 4: Fused Muon BF16-SR writeback with strict SG-1 CWD sign predicate.
 // 12 static buffer slots / 6 MLX slots (<= 31). Per-element Philox-4x32-7 counter
 // matches zipsr-adamw `_muon_bf16_sr_writeback_kernel` 0-bit across CUDA/ROCm/Metal.
+template <typename OrthoT>
 kernel void zipsr_muon_bf16_sr_writeback_kernel(
     device const ushort* p_in   [[buffer(0)]],
-    device const float* o_in    [[buffer(1)]],
+    device const OrthoT* o_in   [[buffer(1)]],
     device ushort* p_out        [[buffer(2)]],
     constant uint& numel        [[buffer(3)]],
     constant float& decay       [[buffer(4)]],
@@ -606,3 +701,37 @@ kernel void zipsr_muon_bf16_sr_writeback_kernel(
     uint4 r = philox4x32_7(seed_lo, seed_hi, gid, 0u, step_lo, step_hi, n_rounds);
     p_out[gid] = fp32_to_bf16_sr_u16(w_ideal, r.x & 0xFFFFu);
 }
+
+template [[host_name("zipsr_muon_bf16_sr_wb_f32o")]]
+kernel void zipsr_muon_bf16_sr_writeback_kernel<float>(
+    device const ushort*,
+    device const float*,
+    device ushort*,
+    constant uint&,
+    constant float&,
+    constant float&,
+    constant uint&,
+    constant uint&,
+    constant uint&,
+    constant uint&,
+    constant uint&,
+    constant uint&,
+    uint
+);
+
+template [[host_name("zipsr_muon_bf16_sr_wb_bf16o")]]
+kernel void zipsr_muon_bf16_sr_writeback_kernel<ushort>(
+    device const ushort*,
+    device const ushort*,
+    device ushort*,
+    constant uint&,
+    constant float&,
+    constant float&,
+    constant uint&,
+    constant uint&,
+    constant uint&,
+    constant uint&,
+    constant uint&,
+    constant uint&,
+    uint
+);
