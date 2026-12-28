@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zipsr-mlx"
-version = "0.2.0"
+version = "0.2.1"
 description = "Masterless BF16 + 4-bit stochastic-rounded AdamW and INT8-UE8M0 Muon Metal 3.1 kernels for Apple Silicon MLX."
 readme = "README.md"
 license = "Apache-2.0"

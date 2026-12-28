@@ -19,7 +19,7 @@ Masterless **BF16 + stochastic rounding** and **4-bit block-128 NF4/Dyn4 AdamW**
   <img alt="ZipSR-MLX Apple M4 16 GB Scaling Overview" src="https://raw.githubusercontent.com/a2o-labs/zipsr-mlx/main/assets/hero-mechanism.svg" width="840">
 </p>
 
-*Codebase footprint (v0.2.0): `6,420` physical Python LOC (`5,394` non-blank/non-comment) across `24` core files in `src/zipsr_mlx/{__init__.py,core,kernels,optim}`, `339` CLI LOC (`2` files), `2,062` C++26 Primitive LOC (`15` `.cpp`/`.hpp` files under `src/zipsr_mlx/kernels/cpp_primitive/`), and `1,341` Metal 3.1 LOC in `src/zipsr_mlx/kernels/zipsr_metal.metal`.*
+*Codebase footprint (v0.2.1): `9,061` physical Python LOC (`7,654` non-blank/non-comment) across `29` core files in `src/zipsr_mlx/{__init__.py,core,kernels,optim}`, `642` CLI LOC (`3` files), `3,016` C++26 Primitive LOC (`19` `.cpp`/`.hpp` files under `src/zipsr_mlx/kernels/cpp_primitive/`), and `2,323` Metal 3.1 LOC across `zipsr_metal.metal` (`1,391`) and `zipsr_metal_ext.metal` (`932`).*
 
 ## Installation
 
@@ -128,15 +128,15 @@ Each arm runs in an **isolated subprocess** starting from **`0` active bytes** w
 - **Embedding savings**: `Arm C - Arm D` steady active drops **`2.3834 GiB`** (**`2.5592 GB` decimal**, `2,559,180,652 B`); `TinyLlama-1.1B` peak drops **`-1.3388 GiB`** (`emb_rowv_tensors=2`); `Qwen2.5-0.5B` peak drops **`-1.3901 GiB`** (`emb_rowv_tensors=1`).
 - **Honest Arm C vs Arm B loss note**: `loss_step20` differs by `2.57%` (`2.475701` vs `2.413772`) because Apple's `mx.fast.metal_kernel` API (`metal_py`) exposes `math_mode="safe"` without `MTLMathFloatingPointFunctionsPrecise` (only the C++26 Path B extension sets both!). Under the unique-token `[1, 65]` 0-bit check, C++26 `ZipSRAdamWMLX` matches the NumPy CPU oracle **`196/196` trunk leaves (`100.0%`, `0` mismatches)** plus **`embed_tokens` `1/1`**, while legacy `metal_py` matched `146/196`.
 
-## Verification Suite (`98/98` CPU + Z3, `20/20` Metal, `0` Skipped)
+## Verification Suite (`115/115` CPU + Z3, `37/37` Metal, `0` Skipped)
 
 ```bash
 ruff format --check src tests scripts
 ruff check src tests scripts
 python3 -B scripts/a2o_checkpatch.py --strict   # total=0 (A2O-E01..E09)
 python3 -B tests/cpu/contracts/test_no_tautological_mocks.py --plant-fault
-pytest tests/cpu/ -v -rs                        # 98/98 passed (incl. Z3, 0 skipped)
-pytest tests/metal/ -v -rs                      # 20/20 passed in 0.60s (0 warnings, 0 skipped)
+pytest tests/cpu/ -v -rs                        # 115/115 passed (incl. Z3, 0 skipped)
+pytest tests/metal/ -v -rs                      # 37/37 passed in 7.38s (0 warnings, 0 skipped)
 ```
 
 All golden SHA-256 vectors (`philox4x32_7`, `bf16_sr_special`, `muon_int8_ue8m0_edges`, `adamw_block128_nf4_dyn4`, `muon_step1_3x200`, `muon_step2_3x200`, `emb_rowv_golden`) remain **`0`-bit identical** between CPU oracle and live Apple M4 Metal 3.1 execution.

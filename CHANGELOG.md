@@ -2,7 +2,7 @@
 
 All notable changes to `zipsr-mlx` are documented in this file.
 
-## [0.2.1] - Unreleased
+## [0.2.1] - 2026-12-28
 
 ### [Fixed — P0 Determinism]
 - **Eliminated `emb_rowv` Mode A & Mode B 2D intra-SIMD / cross-threadgroup `WAR` races (`BG-W2-02b`)**:
