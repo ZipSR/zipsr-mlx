@@ -14,6 +14,10 @@ on:
         description: "Upload dists to PyPI (set false when PyPI version is already published)"
         type: boolean
         default: false
+      macos_wheels_only:
+        description: "Build and attach macOS arm64 wheels to an existing GitHub Release without touching PyPI or pure-wheel assets"
+        type: boolean
+        default: false
       tag_name:
         description: "Optional existing git tag (e.g. v0.1.0) for manual GitHub Release creation"
         type: string
@@ -137,6 +141,9 @@ jobs:
   attest-and-github-release:
     name: attest-and-github-release
     needs: build-and-verify
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && inputs.macos_wheels_only == false && inputs.tag_name != '')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -213,7 +220,9 @@ jobs:
   publish-pypi:
     name: publish-pypi
     needs: [build-and-verify, attest-and-github-release]
-    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && inputs.publish_pypi == true)
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && inputs.publish_pypi == true && inputs.macos_wheels_only == false)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -269,6 +278,9 @@ jobs:
 
   build-macos-arm64-wheels:
     name: build-macos-arm64-wheel (py${{ matrix.python-version }}, mlx ${{ matrix.mlx-minor }})
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)
     runs-on: macos-15
     timeout-minutes: 25
     permissions:
@@ -278,6 +290,9 @@ jobs:
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
         mlx-minor: ["0.30", "0.31", "0.32", "0.33"]
+        exclude:
+          - python-version: "3.10"
+            mlx-minor: "0.33"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -295,6 +310,7 @@ jobs:
           PY_VER: ${{ matrix.python-version }}
           MLX_MINOR: ${{ matrix.mlx-minor }}
           ZIPSR_ALLOW_RUNTIME_METAL_COMPILE: "1"
+          ZIPSR_FORCE_RUNTIME_METAL_COMPILE: "1"
         run: |
           set -euo pipefail
           uv venv .venv-whl
@@ -362,10 +378,19 @@ jobs:
           PY
 
       - name: Smoke-test PyInit MLX ABI guard in clean venv
+        env:
+          PY_VER: ${{ matrix.python-version }}
+          MLX_MINOR: ${{ matrix.mlx-minor }}
         run: |
           set -euo pipefail
           uv venv "${RUNNER_TEMP}/venv-mac-smoke"
-          uv pip install --python "${RUNNER_TEMP}/venv-mac-smoke/bin/python" dist-macos/zipsr_mlx-*-macosx_15_0_arm64.whl
+          NEXT_MINOR=$(( ${MLX_MINOR#0.} + 1 ))
+          if [ "${MLX_MINOR}" = "0.30" ]; then
+            MLX_SPEC="mlx>=0.30.1,<0.31.0"
+          else
+            MLX_SPEC="mlx>=${MLX_MINOR}.0,<0.${NEXT_MINOR}.0"
+          fi
+          uv pip install --python "${RUNNER_TEMP}/venv-mac-smoke/bin/python" "${MLX_SPEC}" dist-macos/zipsr_mlx-*-macosx_15_0_arm64.whl
           (
             cd "${RUNNER_TEMP}"
             "${RUNNER_TEMP}/venv-mac-smoke/bin/python" -I -B -c 'from zipsr_mlx.kernels._ext_loader import try_load_cpp_extension; ext=try_load_cpp_extension(strict=True); assert ext is not None; print("MACOS_EXT_SMOKE_OK")'
@@ -381,7 +406,18 @@ jobs:
   attach-macos-arm64-github-release:
     name: attach-macos-arm64-github-release
     needs: [attest-and-github-release, build-macos-arm64-wheels]
-    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && inputs.tag_name != '')
+    if: >-
+      always() &&
+      needs.build-macos-arm64-wheels.result == 'success' &&
+      (
+        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.attest-and-github-release.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && inputs.tag_name != '' &&
+          (
+            (inputs.macos_wheels_only == true && needs.attest-and-github-release.result == 'skipped') ||
+            (inputs.macos_wheels_only == false && needs.attest-and-github-release.result == 'success')
+          )
+        )
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

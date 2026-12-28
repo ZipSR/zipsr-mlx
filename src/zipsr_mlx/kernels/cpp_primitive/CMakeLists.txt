@@ -5,6 +5,7 @@ include(CheckCXXCompilerFlag)
 
 option(ZIPSR_REQUIRE_CXX26 "Fail configure when -std=c++26/-std=c++2c is unavailable" OFF)
 option(ZIPSR_ALLOW_RUNTIME_METAL_COMPILE "Enable Path B runtime Metal safe+precise compilation" ON)
+option(ZIPSR_FORCE_RUNTIME_METAL_COMPILE "Skip Xcode metallib compilation and build pure Path B runtime Metal wheel" OFF)
 set(ZIPSR_COMPILED_MLX_VERSION "unknown" CACHE STRING "MLX version string used during compilation")
 set(MLX_LIB_DIR "" CACHE PATH "Optional MLX shared library directory for RPATH")
 
@@ -88,7 +89,7 @@ if(APPLE)
   set(METAL_EXT_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../zipsr_metal_ext.metal")
   set(METAL_BUNDLE "${CMAKE_CURRENT_BINARY_DIR}/zipsr_metal_bundle.metal")
   set(METAL_AIR "${CMAKE_CURRENT_BINARY_DIR}/zipsr_metal.air")
-  set(METAL_LIB "$<TARGET_FILE_DIR:zipsr_mlx_ext>/zipsr_metal.metallib")
+  set(METAL_LIB "${CMAKE_CURRENT_BINARY_DIR}/zipsr_metal.metallib")
   set(METAL_COMPILE_FLAGS
     -std=metal3.1
     -fmath-mode=safe
@@ -111,7 +112,7 @@ if(APPLE)
     OUTPUT_QUIET
     ERROR_QUIET
   )
-  if(_ZIPSR_XCRUN_METAL_RC EQUAL 0 AND _ZIPSR_XCRUN_METALLIB_RC EQUAL 0)
+  if(NOT ZIPSR_FORCE_RUNTIME_METAL_COMPILE AND _ZIPSR_XCRUN_METAL_RC EQUAL 0 AND _ZIPSR_XCRUN_METALLIB_RC EQUAL 0)
     message(STATUS "ZipSR-MLX: Path A enabled (Xcode metal/metallib CLI found)")
     add_custom_command(
       OUTPUT "${METAL_BUNDLE}"
@@ -133,6 +134,11 @@ if(APPLE)
     )
     add_custom_target(zipsr_metallib ALL DEPENDS "${METAL_LIB}")
     add_dependencies(zipsr_mlx_ext zipsr_metallib)
+    add_custom_command(
+      TARGET zipsr_mlx_ext POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${METAL_LIB}" "$<TARGET_FILE_DIR:zipsr_mlx_ext>/zipsr_metal.metallib"
+      COMMENT "Copying zipsr_metal.metallib alongside zipsr_mlx_ext"
+    )
   elseif(ZIPSR_ALLOW_RUNTIME_METAL_COMPILE)
     message(STATUS "ZipSR-MLX: Xcode metal/metallib unavailable; using Xcode-free Path B runtime Metal compile")
     add_custom_command(

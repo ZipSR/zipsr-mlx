@@ -171,7 +171,7 @@ def _build_stage_fwd_bwd(
     raw = _make_fwd_raw(model, val_and_grad, mx, cfg, counts)
     compile_fn = getattr(mx, "compile", None)
     if compile_fwd_bwd and callable(compile_fn) and hasattr(model, "state"):
-        return compile_fn(raw, inputs=model.state, outputs=model.state)  # type: ignore[no-any-return]
+        return compile_fn(raw, inputs=model.state, outputs=model.state)
     return raw
 
 
@@ -191,7 +191,7 @@ def _build_stage_opt_step(
 
     compile_fn = getattr(mx, "compile", None)
     if compile_opt_step and callable(compile_fn) and hasattr(model, "state"):
-        return compile_fn(  # type: ignore[no-any-return]
+        return compile_fn(
             _raw_opt, inputs=[model.state, opt.state], outputs=[model.state, opt.state]
         )
     return _raw_opt
@@ -268,7 +268,7 @@ def _build_fused_step(
     raw = _make_fused_raw(opt, model, val_and_grad, mx, cfg, counts)
     compile_fn = getattr(mx, "compile", None)
     if compile_both and callable(compile_fn) and hasattr(model, "state"):
-        return compile_fn(raw, inputs=[model.state, opt.state], outputs=[model.state, opt.state])  # type: ignore[no-any-return]
+        return compile_fn(raw, inputs=[model.state, opt.state], outputs=[model.state, opt.state])
     return raw
 
 

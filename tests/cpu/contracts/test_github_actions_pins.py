@@ -118,3 +118,33 @@ def test_release_workflow_isolates_pypi_and_attaches_macos_arm64_only_to_gh_rele
     mac_attach = wf_text.split("\n  attach-macos-arm64-github-release:\n", 1)[1]
     assert "gh release upload" in mac_attach
     assert "gh-action-pypi-publish" not in mac_attach
+
+
+def test_cmake_patha_and_release_macos_matrix_contracts() -> None:
+    """Lock CMake METAL_LIB generator-expr fix and release.yml macos_wheels_only matrix."""
+    cmake_text = (
+        REPO_ROOT / "src" / "zipsr_mlx" / "kernels" / "cpp_primitive" / "CMakeLists.txt"
+    ).read_text(encoding="utf-8")
+    metal_lib_lines = [
+        ln for ln in cmake_text.splitlines() if ln.strip().startswith("set(METAL_LIB")
+    ]
+    assert len(metal_lib_lines) == 1, metal_lib_lines
+    assert "$<TARGET_FILE_DIR:" not in metal_lib_lines[0]
+    assert "option(ZIPSR_FORCE_RUNTIME_METAL_COMPILE" in cmake_text
+
+    wf_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert 'ZIPSR_FORCE_RUNTIME_METAL_COMPILE: "1"' in wf_text
+    assert "macos_wheels_only" in wf_text
+    assert (
+        "exclude:" in wf_text
+        and 'python-version: "3.10"' in wf_text
+        and 'mlx-minor: "0.33"' in wf_text
+    )
+    smoke_block = wf_text.split("Smoke-test PyInit MLX ABI guard in clean venv", 1)[1].split(
+        "Upload macOS arm64 wheel artifact", 1
+    )[0]
+    assert "MLX_SPEC=" in smoke_block and '"${MLX_SPEC}"' in smoke_block
+    assert (
+        "py3-none-any"
+        in wf_text.split("\n  publish-pypi:\n", 1)[1].split("\n  verify-metal-patha:\n", 1)[0]
+    )

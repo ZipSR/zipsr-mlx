@@ -31,6 +31,13 @@ def _allow_runtime_metal_compile_from_env() -> bool:
     return raw.strip().lower() not in ("0", "off", "false", "no")
 
 
+def _force_runtime_metal_compile_from_env() -> bool:
+    raw = os.environ.get("ZIPSR_FORCE_RUNTIME_METAL_COMPILE")
+    if raw is None:
+        return False
+    return raw.strip().lower() in ("1", "true", "on", "yes")
+
+
 def _probe_build_prereqs(allow_runtime_metal_compile: bool = True) -> list[str]:
     missing: list[str] = []
     if shutil.which("cmake") is None:
@@ -77,6 +84,7 @@ def _build_cmake_configure_cmd(
     nb_dir: str,
     *,
     allow_runtime_metal: bool,
+    force_runtime_metal: bool = False,
     mlx_version: str = "unknown",
 ) -> list[str]:
     runtime_flag = "ON" if allow_runtime_metal else "OFF"
@@ -93,6 +101,8 @@ def _build_cmake_configure_cmd(
         f"-DMLX_LIB_DIR={Path(mlx_dir) / 'lib'}",
         f"-DZIPSR_COMPILED_MLX_VERSION={mlx_version}",
     ]
+    if force_runtime_metal:
+        cmd.append("-DZIPSR_FORCE_RUNTIME_METAL_COMPILE=ON")
     mlx_cmake_dir = Path(mlx_dir) / "share" / "cmake" / "MLX"
     if (mlx_cmake_dir / "MLXConfig.cmake").is_file():
         cmd.append(f"-DMLX_DIR={mlx_cmake_dir}")
@@ -141,7 +151,9 @@ def _probe_mlx_and_nanobind_paths() -> tuple[str, str, str]:
     return mlx_dir, nb_dir, mlx_ver
 
 
-def _run_cmake_build(target_dir: Path, allow_runtime_metal: bool) -> list[Path]:
+def _run_cmake_build(
+    target_dir: Path, allow_runtime_metal: bool, force_runtime_metal: bool = False
+) -> list[Path]:
     cpp_dir = Path(__file__).resolve().parent
     build_dir = cpp_dir / "build"
     build_dir.mkdir(parents=True, exist_ok=True)
@@ -150,7 +162,9 @@ def _run_cmake_build(target_dir: Path, allow_runtime_metal: bool) -> list[Path]:
     subprocess.check_call(
         _build_cmake_configure_cmd(
             cpp_dir, build_dir, mlx_dir, nb_dir,
-            allow_runtime_metal=allow_runtime_metal, mlx_version=mlx_ver,
+            allow_runtime_metal=allow_runtime_metal,
+            force_runtime_metal=force_runtime_metal,
+            mlx_version=mlx_ver,
         ),
         env=env,
     )  # fmt: skip
@@ -167,10 +181,13 @@ def build_extension(argv: list[str] | None = None) -> None:
     ap.add_argument("--target-dir", type=Path, default=Path(__file__).resolve().parents[1])
     args = ap.parse_args(argv)
     allow_runtime_metal = _allow_runtime_metal_compile_from_env()
+    force_runtime_metal = _force_runtime_metal_compile_from_env()
     missing = _probe_build_prereqs(allow_runtime_metal_compile=allow_runtime_metal)
     if missing:
         raise SystemExit(f"M4_CPP_BUILD_BLOCKED: missing build prerequisites: {', '.join(missing)}")
-    installed = _run_cmake_build(args.target_dir.resolve(), allow_runtime_metal)
+    installed = _run_cmake_build(
+        args.target_dir.resolve(), allow_runtime_metal, force_runtime_metal=force_runtime_metal
+    )
     print("Installed zipsr_mlx_ext artifacts:", ", ".join(str(p) for p in installed))
 
 
