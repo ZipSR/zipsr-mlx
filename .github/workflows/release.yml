@@ -277,22 +277,18 @@ jobs:
           otool -L src/zipsr_mlx/kernels/zipsr_mlx_ext*.so
 
   build-macos-arm64-wheels:
-    name: build-macos-arm64-wheel (py${{ matrix.python-version }}, mlx ${{ matrix.mlx-minor }})
+    name: build-macos-arm64-wheels (py${{ matrix.python-version }})
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
       (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 30
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
-        mlx-minor: ["0.30", "0.31", "0.32", "0.33"]
-        exclude:
-          - python-version: "3.10"
-            mlx-minor: "0.33"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -305,27 +301,37 @@ jobs:
           python-version: "${{ matrix.python-version }}"
           enable-cache: false
 
-      - name: Build CMake-free Path B macosx_15_0_arm64 wheel (GitHub Releases only)
+      - name: Build and smoke-test CMake-free Path B macosx_15_0_arm64 wheels (GitHub Releases only)
         env:
           PY_VER: ${{ matrix.python-version }}
-          MLX_MINOR: ${{ matrix.mlx-minor }}
           ZIPSR_ALLOW_RUNTIME_METAL_COMPILE: "1"
           ZIPSR_FORCE_RUNTIME_METAL_COMPILE: "1"
         run: |
           set -euo pipefail
-          uv venv .venv-whl
-          PY=".venv-whl/bin/python"
-          NEXT_MINOR=$(( ${MLX_MINOR#0.} + 1 ))
-          if [ "${MLX_MINOR}" = "0.30" ]; then
-            MLX_SPEC="mlx>=0.30.1,<0.31.0"
-          else
-            MLX_SPEC="mlx>=${MLX_MINOR}.0,<0.${NEXT_MINOR}.0"
-          fi
-          uv pip install --python "${PY}" "${MLX_SPEC}" "nanobind>=2.0" "cmake>=3.25"
-          "${PY}" src/zipsr_mlx/kernels/cpp_primitive/setup.py
+          shopt -s nullglob
+          rm -rf dist-pure dist-macos
           uv build --wheel --out-dir dist-pure/
           mkdir -p dist-macos
-          "${PY}" - <<'PY'
+
+          if [ "${PY_VER}" = "3.10" ]; then
+            MLX_MINORS="0.31 0.32"
+          else
+            MLX_MINORS="0.31 0.32 0.33"
+          fi
+
+          for MLX_MINOR in ${MLX_MINORS}; do
+            echo "=== Building py${PY_VER} x mlx ${MLX_MINOR} ==="
+            rm -rf .venv-whl src/zipsr_mlx/kernels/cpp_primitive/build \
+              src/zipsr_mlx/kernels/zipsr_mlx_ext*.so \
+              src/zipsr_mlx/kernels/zipsr_metal.metallib \
+              "${RUNNER_TEMP}/venv-mac-smoke-${MLX_MINOR}"
+            uv venv .venv-whl
+            PY=".venv-whl/bin/python"
+            NEXT_MINOR=$(( ${MLX_MINOR#0.} + 1 ))
+            MLX_SPEC="mlx>=${MLX_MINOR}.0,<0.${NEXT_MINOR}.0"
+            uv pip install --python "${PY}" "${MLX_SPEC}" "nanobind>=2.0" "cmake>=3.25"
+            "${PY}" src/zipsr_mlx/kernels/cpp_primitive/setup.py
+            MLX_MINOR="${MLX_MINOR}" "${PY}" - <<'PY'
           import base64, glob, hashlib, os, pathlib, zipfile
 
           py_tag = "cp" + os.environ["PY_VER"].replace(".", "")
@@ -376,30 +382,25 @@ jobs:
               zout.writestr(rec_name, ("\n".join(rec_lines) + "\n").encode("utf-8"))
           print("BUILT_MACOS_WHEEL", out_whl.name)
           PY
-
-      - name: Smoke-test PyInit MLX ABI guard in clean venv
-        env:
-          PY_VER: ${{ matrix.python-version }}
-          MLX_MINOR: ${{ matrix.mlx-minor }}
-        run: |
-          set -euo pipefail
-          uv venv "${RUNNER_TEMP}/venv-mac-smoke"
-          NEXT_MINOR=$(( ${MLX_MINOR#0.} + 1 ))
-          if [ "${MLX_MINOR}" = "0.30" ]; then
-            MLX_SPEC="mlx>=0.30.1,<0.31.0"
-          else
-            MLX_SPEC="mlx>=${MLX_MINOR}.0,<0.${NEXT_MINOR}.0"
-          fi
-          uv pip install --python "${RUNNER_TEMP}/venv-mac-smoke/bin/python" "${MLX_SPEC}" dist-macos/zipsr_mlx-*-macosx_15_0_arm64.whl
-          (
-            cd "${RUNNER_TEMP}"
-            "${RUNNER_TEMP}/venv-mac-smoke/bin/python" -I -B -c 'from zipsr_mlx.kernels._ext_loader import try_load_cpp_extension; ext=try_load_cpp_extension(strict=True); assert ext is not None; print("MACOS_EXT_SMOKE_OK")'
-          )
+            MLX_MM="${MLX_MINOR/./}"
+            WHL_MATCHES=(dist-macos/zipsr_mlx-*-0mlx"${MLX_MM}"-*-macosx_15_0_arm64.whl)
+            test "${#WHL_MATCHES[@]}" -eq 1
+            OUT_WHL="${PWD}/${WHL_MATCHES[0]}"
+            SMOKE_VENV="${RUNNER_TEMP}/venv-mac-smoke-${MLX_MINOR}"
+            uv venv "${SMOKE_VENV}"
+            uv pip install --python "${SMOKE_VENV}/bin/python" "${MLX_SPEC}" "${OUT_WHL}"
+            (
+              cd "${RUNNER_TEMP}"
+              "${SMOKE_VENV}/bin/python" -I -B -c 'from zipsr_mlx.kernels._ext_loader import try_load_cpp_extension; ext=try_load_cpp_extension(strict=True); assert ext is not None; print("MACOS_EXT_SMOKE_OK")'
+            )
+            rm -rf "${SMOKE_VENV}"
+          done
+          ls -lh dist-macos/
 
       - name: Upload macOS arm64 wheel artifact (never uploaded to PyPI)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: macos-arm64-wheel-py${{ matrix.python-version }}-mlx${{ matrix.mlx-minor }}
+          name: macos-arm64-wheel-py${{ matrix.python-version }}
           path: dist-macos/zipsr_mlx-*-macosx_15_0_arm64.whl
           retention-days: 14
 
@@ -431,6 +432,15 @@ jobs:
           pattern: macos-arm64-wheel-*
           merge-multiple: true
           path: dist-macos/
+
+      - name: Verify expected 11 macOS arm64 wheels
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          WHLS=(dist-macos/zipsr_mlx-*-macosx_15_0_arm64.whl)
+          echo "FOUND_MACOS_WHEELS=${#WHLS[@]}"
+          test "${#WHLS[@]}" -eq 11
+          ls -lh "${WHLS[@]}"
 
       - name: Attest macOS arm64 wheels (Sigstore / SLSA)
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2

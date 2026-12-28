@@ -135,15 +135,12 @@ def test_cmake_patha_and_release_macos_matrix_contracts() -> None:
     wf_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert 'ZIPSR_FORCE_RUNTIME_METAL_COMPILE: "1"' in wf_text
     assert "macos_wheels_only" in wf_text
-    assert (
-        "exclude:" in wf_text
-        and 'python-version: "3.10"' in wf_text
-        and 'mlx-minor: "0.33"' in wf_text
-    )
-    smoke_block = wf_text.split("Smoke-test PyInit MLX ABI guard in clean venv", 1)[1].split(
-        "Upload macOS arm64 wheel artifact", 1
-    )[0]
-    assert "MLX_SPEC=" in smoke_block and '"${MLX_SPEC}"' in smoke_block
+    assert 'MLX_MINORS="0.31 0.32"' in wf_text
+    assert 'MLX_MINORS="0.31 0.32 0.33"' in wf_text
+    assert 'mlx-minor: "0.30"' not in wf_text
+    assert "MLX_SPEC=" in wf_text and '"${MLX_SPEC}"' in wf_text
+    assert "try_load_cpp_extension(strict=True)" in wf_text
+    assert 'test "${#WHLS[@]}" -eq 11' in wf_text
     assert (
         "py3-none-any"
         in wf_text.split("\n  publish-pypi:\n", 1)[1].split("\n  verify-metal-patha:\n", 1)[0]

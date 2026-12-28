@@ -11,7 +11,7 @@
 
 ## Install & Build
 - PyPI: `pip install zipsr-mlx` (add `pip install "zipsr-mlx[lm]"` for `mlx-lm`)
-- Optional C++26 zero-CoW Primitive extension (macOS arm64): `pip install "zipsr-mlx[cpp]" && zipsr-mlx-build-ext` (or install CMake-free prebuilt Path B `macosx_15_0_arm64` wheels for `cp310`–`cp313` × `mlx 0.30`–`0.33` attached strictly to GitHub Releases; PyPI publishes only `py3-none-any`)
+- Optional C++26 zero-CoW Primitive extension (macOS arm64): `pip install "zipsr-mlx[cpp]" && zipsr-mlx-build-ext` (or install CMake-free prebuilt Path B `macosx_15_0_arm64` wheels for `cp310`–`cp313` × `mlx 0.31`–`0.32` and `cp311`–`cp313` × `mlx 0.33` attached strictly to GitHub Releases; C++26 extension requires `mlx >= 0.31`, while pure-Python `metal_py` fallback supports `mlx >= 0.30.1`; PyPI publishes only `py3-none-any`)
 - CPU oracle, Z3 formal proofs & multi-arch contract tests (Linux/x86_64, zero `mlx`/`torch`): `pip install -e ".[dev]" && pytest tests/cpu/ -v -rs`
 
 ## Module Map (v0.2.1)
