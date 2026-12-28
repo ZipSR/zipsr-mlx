@@ -18,7 +18,7 @@ from __future__ import annotations
 import importlib
 import weakref
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..core.policy import (
     FP32IslandFn,
@@ -246,16 +246,18 @@ class ZipSRAdamWMLX(_OptimizerBase):
         *,
         max_grad_norm: float | None = None,
         grad_scale: float | None = None,
+        split_stages: bool | Literal["auto"] = "auto",
         compile_fwd_bwd: bool = True,
         compile_opt_step: bool = True,
     ) -> Callable[..., tuple[Any, dict[str, Any]]]:
-        """Build synchronous split-graph compiled trainer (no async_eval, 0-D mx.array scalars)."""
+        """Build compiled trainer (auto single-graph when unclipped, two-stage P1a otherwise)."""
         return build_compiled_trainer(
             self,
             model,
             loss_fn,
             max_grad_norm=max_grad_norm,
             grad_scale=grad_scale,
+            split_stages=split_stages,
             compile_fwd_bwd=compile_fwd_bwd,
             compile_opt_step=compile_opt_step,
         )

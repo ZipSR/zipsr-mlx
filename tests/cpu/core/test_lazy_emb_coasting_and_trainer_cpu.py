@@ -9,6 +9,12 @@ import numpy as np
 import pytest
 
 from zipsr_mlx.core.policy import ZipSRConfig
+from zipsr_mlx.optim._compiled_trainer import (
+    _clip_and_scale_grads,
+    _clip_grads_only,
+    _resolve_next_lr,
+    _resolve_split_stages,
+)
 from zipsr_mlx.optim._emb_lazy_ops import (
     LazyEmbCoastSchedule,
     _exact_coast_step_fp64,
@@ -114,3 +120,36 @@ def test_compiled_trainer_split_graph_cpu_backend(mlx_cpu_backend: object) -> No
         max_rms=0.5,
     )
     assert "w" in upd and upd["w"].shape == (128,)
+
+
+def test_compiled_trainer_split_routing_and_zero_based_lr(mlx_cpu_backend: object) -> None:
+    """Verify auto split_stages routing, 0-based LR alignment, and clip-only fast path."""
+    mx = mlx_cpu_backend.mx  # type: ignore[attr-defined]
+    assert _resolve_split_stages("auto", None, None) is False
+    assert _resolve_split_stages("auto", 1.0, None) is True
+    assert _resolve_split_stages("auto", None, 2.0) is True
+    assert _resolve_split_stages(True, None, None) is True
+    assert _resolve_split_stages(False, 1.0, None) is False
+    with pytest.raises(ValueError, match="split_stages"):
+        _resolve_split_stages("invalid", None, None)  # type: ignore[arg-type]
+
+    def _sched(s: object) -> float:
+        sv = int(s.item()) if hasattr(s, "item") else int(s)  # type: ignore[arg-type]
+        return 1e-3 * (0.5**sv)
+
+    opt = ZipSRAdamWMLX(learning_rate=_sched, emb_state_mode="fp32")
+    assert math.isclose(_resolve_next_lr(opt, 0, None, mx), 1e-3, rel_tol=1e-6)
+    assert math.isclose(_resolve_next_lr(opt, 1, None, mx), 5e-4, rel_tol=1e-6)
+    params = {"w": mx.array(np.ones((128,), dtype=np.float32), dtype=mx.bfloat16)}
+    grads = {"w": mx.array(np.full((128,), 0.25, dtype=np.float32), dtype=mx.float32)}
+    opt.init(params)
+    opt.apply_gradients(grads, params)
+    assert math.isclose(float(opt.learning_rate.item()), 1e-3, rel_tol=1e-6)
+    assert int(opt.step.item()) == 1
+
+    mn = mx.array(0.5, mx.float32)
+    one = mx.array(1.0, mx.float32)
+    g_a, gn_a = _clip_grads_only(grads, mn, mx)
+    g_b, gn_b = _clip_and_scale_grads(grads, one, mn, mx)
+    assert np.allclose(g_a["w"].as_numpy(), g_b["w"].as_numpy(), atol=0.0)
+    assert np.allclose(gn_a.as_numpy(), gn_b.as_numpy(), atol=0.0)

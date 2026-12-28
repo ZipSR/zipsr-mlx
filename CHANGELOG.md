@@ -10,6 +10,22 @@ All notable changes to `zipsr-mlx` are documented in this file.
   - Mode B 2D (`U < 512 && cols >= 2048`): Split into Pass-1a (`blk_g2` only), Pass-1b (`zipsr_emb_rowv_lazy_2d_row_scalars`, `1` TG per row, updates `v_row_out`/`last_step_out` exactly once and writes read-only `row_scalars`/`row_sprev` into `enc.add_temporary` scratch), and Pass-2 (never binds or mutates `v_row`/`last_step`).
   - **Upgrade guide**: Users on `v0.2.0` using `emb_state_mode="row_v_int8_m"` should upgrade to `v0.2.1` (no checkpoint migration required).
 
+### Added & Fixed
+- **Compiled trainer fast paths, `"auto"` routing & `0`-based LR parity (`MF-W2-01..03`, `optim/_compiled_trainer.py`, `optim/mlx_optimizer.py`)**:
+  - Added `split_stages: bool | Literal["auto"] = "auto"` to `make_compiled_trainer`: `"auto"` compiles a fused single-stage `[model.state, opt.state]` graph when `max_grad_norm is None and grad_scale is None`, and enables two-stage `P1a` otherwise.
+  - Explicit `split_stages=True` with no clip/scale now returns `val_and_grad(model, *args)` directly (bypassing `_clip_and_scale_grads`); clipped runs with `grad_scale is None` skip the redundant first `_tree_scale(grads, 1.0)` pass via `_clip_grads_only`.
+  - Fixed the off-by-1 LR schedule bug: `_resolve_next_lr` now evaluates with `0`-based `cur_step_idx` before incrementing `step_box[0]`, matching eager `ZipSRAdamWMLX.apply_gradients`.
+  - Replaced the vacuous `assert len(h_comp) == 64` check in `tests/metal/test_compiled_trainer_split_graph.py` with parametrized `20`-step dynamic-LR `0-bit` SHA-256 parity tests against eager `ZipSRAdamWMLX` across both `model.parameters()` and `opt.state` (`(None, "auto")`, `(None, True)`, `(1.0, "auto")`).
+- **3D MoE `ZipSRMuon` streaming (`<= 1.50x`), `release.yml` GH-only `arm64` wheels & telemetry polish (`MF-W2-05..06`, `r2`)**:
+  - Streamed 3D `SwitchLinear` experts (`expert_chunk_size=1`, `slot == -2` sentinel writeback, SYRK `G^2` reuse + sequential `mx.eval()`), cutting M4 `peak_active_ratio` to **`1.4493x`** (`(8, 512, 512)`, `71.777 ms`) and **`1.2496x`** (`(8, 1536, 1536)`, `298.898 ms`) with `inactive_wd_only_max_err = 0.00145` and zero `.item()` sync.
+  - Added SHA-pinned `macos-15 arm64` Path B wheel jobs (`cp310`–`cp313` × `mlx 0.30`–`0.33`) attached strictly to GitHub Releases while keeping `publish-pypi` isolated to `py3-none-any`.
+  - Added `/usr/sbin/sysctl` fallback in `cli/bench.py` and `cli/_fair_6axis.py` (stripped `PATH` verified: `chip="Apple M4"`, `ram_gib=16.0`), and confirmed `8/8` stateful C++26 primitives strictly donate (`all_primitives_donated_1p0: true`, `zipsr_emb_rowv_lazy_flush: 1.0`, `zipsr_muon_int8_step` `mq_in`/`ms_in` `2/2` pointer donation).
+- **Verified M4 Three-Regime Selection Table (`Qwen2.5-1.5B`, `V=151,936`, `row_v_int8_m`, `swap_delta_mb=0.0`, `MF-W2-04`)**:
+  - **Regime A — Unclipped (`max_grad_norm=None`)**: `make_compiled_trainer(..., split_stages="auto")` fuses to single graph (**`406.579 ms / 6.4794 GiB`**, `loss_step10=1.531215`, `val_loss=1.108203`, exact `6,957,198,320 B` peak match with manual `single_graph` `405.928 ms`; explicit `split_stages=True` noclip is `437.912 ms / 7.8011 GiB`, `loss_step10=1.524609`).
+  - **Regime B — Global L2 Clip (`max_grad_norm=1.0`)**: Two-stage `P1a` beats `v0.2.0` single-graph clip (`seq=64`: **`690.181 ms / 8.6429 GiB`** vs `896.87 ms / 11.415 GiB`; `seq=512 + grad_ckpt`: **`2,193.328 ms / 9.2294 GiB`** vs `2,728.04 ms / 9.205 GiB`).
+  - **Regime C — Tight 16 GiB RAM / No `grad_ckpt` (unclipped, untied)**: Opt-in `experimental_p1b=True` keeps peak flat at **`5.3687 GiB`** (`seq=64`, `599.348 ms`) to **`5.3765 GiB`** (`seq=512`, `2,799.258 ms`).
+- **Verification**: Linux Z3 `pytest tests/cpu/` **`115/115`** (`0` skipped), M4 `pytest tests/metal/` **`37/37`** (`7.38s`, `0` skipped), `a2o_checkpatch.py --strict total=0`, `check_github_actions_pins.py` `6/6`, `tla-trace-cpp` `4/4` (`TLA_DIRTY=0`).
+
 ## [0.2.0] - 2026-12-28
 
 ### Added & Refactored

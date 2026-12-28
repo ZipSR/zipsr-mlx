@@ -39,20 +39,20 @@ Measured on an **Apple Mac mini M4 (16.0 GiB, `applegpu_g16g`)** (`macOS 15.3.2`
 
 ## Hard-Offline 6-Axis E2E Summary (`scripts/bench_e2e_offline.py`, Apple M4 16.0 GiB, `Qwen2.5-1.5B` `V=151,936`, `vocab_shrunk=false`)
 
-> **Fairness note (`BG-W2-P1B-04`)**: `P1a` (`make_compiled_trainer`) is the default compiled trainer; `P1b` (`make_layerwise_compiled_trainer(..., experimental_p1b=True)`) is opt-in experimental and is always reported alongside unclipped `single_graph` and unclipped `P1a` controls. On `seq=64` unclipped, `P1b` trades **`+47.6%` step latency** (`599.35` vs `406.06 ms`) for **`-1.1107 GiB` peak reduction** (`5.3687` vs `6.4794 GiB`). On `seq=512`, `P1b` (no `grad_ckpt`) reduces peak by **`-3.7372 GiB`** vs `P1a` with `grad_ckpt` (`5.3765` vs `9.1137 GiB`) at `+24.6%` step latency (`2,799.26` vs `2,245.83 ms`).
+> **Fairness note & Three-Regime Selection (`BG-W2-P1B-04`, `MF-W2-04`)**: `make_compiled_trainer(..., split_stages="auto")` is the default compiled trainer: it fuses into a single graph when unclipped (`Regime A`, `406.58 ms / 6.479 GiB`) and switches to two-stage `P1a` when `max_grad_norm` or `grad_scale` is set (`Regime B`, `seq=64`: `690.18 ms / 8.643 GiB` vs `v0.2.0` single-graph clip `896.87 ms / 11.415 GiB`; `seq=512 + grad_ckpt`: `2,193.33 ms / 9.229 GiB` vs `2,728.04 ms / 9.205 GiB`). Two-stage splitting never beats single-graph fusion without clipping (explicit `split_stages=True` noclip is `437.91 ms / 7.801 GiB`). Opt-in `P1b` (`make_layerwise_compiled_trainer(..., experimental_p1b=True)`, `Regime C`) trades **`+47.6%` step latency** (`599.35` vs `405.93 ms`) for **`-1.1107 GiB` peak reduction** (`5.3687` vs `6.4794 GiB`) at `seq=64`, and reduces peak by **`-3.8529 GiB`** vs `r3` `P1a + grad_ckpt` (`5.3765` vs `9.2294 GiB`) at `+27.6%` latency (`2,799.26` vs `2,193.33 ms`) at `seq=512` without `grad_ckpt`.
 
 | Arm / Trainer Mode | `seq_len` / Steps | Clip Norm | `grad_ckpt` | Active (GiB) | Peak (GiB) | Swap Δ (MB) | Med ms/step | tok/s | `TTQ` (s) | Scope |
 | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
 | `stock_adamw_bf16_rtn` (`v0.2.0`) | 64 / 20 | 1.0 | `false` | 8.626 | 13.431 | `n/a` | 8,237.09 | 7.8 | `n/a` | `v0.2.0` anchor |
 | `ZipSRAdamWMLX` `row_v_int8_m` (`v0.2.0`) | 64 / 20 | 1.0 | `false` | 4.401 | 11.415 | `n/a` | 896.87 | 71.4 | `n/a` | `v0.2.0` anchor |
 | `ZipSRAdamWMLX` `row_v_int8_m` (`v0.2.0`) | 512 / 10 | 1.0 | `true` | 4.401 | 9.205 | `n/a` | 2,728.04 | 187.7 | `n/a` | `v0.2.0` anchor |
-| `single_graph` (`noclip`, control) | 64 / 10 | `null` | `false` | 4.437 | 6.479 | **0.0** | **406.06** | **157.61** | **2.85** | `smoke_validation_curve` |
-| `p1a_two_stage` (`noclip`, default) | 64 / 10 | `null` | `false` | 4.401 | 8.585 | **0.0** | 751.82 | 85.13 | 4.50 | `smoke_validation_curve` |
-| `p1a_two_stage` (`clip=1.0`, default) | 64 / 10 | 1.0 | `false` | 4.401 | 8.585 | **0.0** | 749.21 | 85.42 | 4.43 | `smoke_validation_curve` |
+| `single_graph` (`noclip`, control, `r3`) | 64 / 10 | `null` | `false` | 4.401 | **6.479** | **0.0** | **405.93** | **157.66** | `n/a` | `smoke_validation_curve` |
+| `p1a` (`noclip`, `split_stages="auto"`, `r3`) | 64 / 10 | `null` | `false` | 4.401 | **6.479** | **0.0** | **406.58** | **157.41** | `n/a` | `smoke_validation_curve` |
+| `p1a` (`noclip`, `split_stages=True`, `r3`) | 64 / 10 | `null` | `false` | 4.401 | 7.801 | **0.0** | 437.91 | 146.15 | `n/a` | `smoke_validation_curve` |
+| `p1a_two_stage` (`clip=1.0`, `r3`) | 64 / 10 | 1.0 | `false` | 4.401 | 8.643 | **0.0** | 690.18 | 92.73 | `n/a` | `smoke_validation_curve` |
 | `p1b_layerwise_optin` (`chunked_ce`) | 64 / 10 | `null` | `false` | 4.401 | **5.369** | **0.0** | 599.35 | 106.78 | 3.19 | `smoke_validation_curve` |
-| `p1a_two_stage` (`clip=1.0`, `gc`) | 512 / 6 | 1.0 | `true` | 4.401 | 9.114 | **0.0** | **2,245.83** | **227.98** | **12.01** | `smoke_validation_curve` |
+| `p1a_two_stage` (`clip=1.0`, `gc`, `r3`) | 512 / 6 | 1.0 | `true` | 4.401 | 9.229 | **0.0** | **2,193.33** | **233.44** | `n/a` | `smoke_validation_curve` |
 | `p1b_layerwise_optin` (no `gc`) | 512 / 6 | `null` | `false` | 4.401 | **5.377** | **0.0** | 2,799.26 | 182.91 | 14.04 | `smoke_validation_curve` |
-| `p1a_two_stage` (`noclip`, seeds `42/43`) | 64 / 10 | `null` | `false` | 4.401 / 4.437 | 8.585 | **0.0** | 753.22 / 751.15 | 84.97 / 85.20 | 4.56 / 4.55 | `smoke_validation_curve` |
 
 ## Open Community Slots
 
