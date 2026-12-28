@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from .optim.muon import is_muon_2d_param as is_muon_2d_param
     from .optim.muon import polar_express_ortho as polar_express_ortho
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 _PUBLIC_EXPORTS: dict[str, tuple[str, str]] = {
     "StepScalars": (".core.policy", "StepScalars"),

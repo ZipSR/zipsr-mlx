@@ -2,6 +2,26 @@
 
 All notable changes to `zipsr-mlx` are documented in this file.
 
+## [0.2.2] - 2026-12-28
+
+### Added & Optimized
+- **3D MoE `ZipSRMuon` adaptive microbatch `SYRK` & windowed zero-CoW writeback (`optim/_muon_moe3d.py`, `optim/_muon_pe_ops.py`)**:
+  - Adaptive `expert_chunk_size="auto"` with `K=8/16` batched `SYRK` and windowed zero-CoW writeback accelerates M4 3D `SwitchLinear` steps by **`5.10x`** (`(64, 512, 512)`, `K=8`, `112.5 ms`, `1.7578 ms/exp`, `peak/active=1.327`), **`5.67x`** (`(128, 512, 512)`, `K=16`, `202.664 ms`, `1.5833 ms/exp`, `1.327`), and **`5.54x`** (`(256, 512, 512)`, `K=16`, `414.925 ms`, `1.6208 ms/exp`, `1.2641`), while keeping `(8, 512, 512)` (`35.328 ms`, `1.50x`) and `(8, 1536, 1536)` (`261.474 ms`, `1.3273x`) within `<= 1.50x` peak/active.
+  - Preserves `inactive_wd_only_max_err = 0.001453`, zero hot-path `.item()` sync, and `0-bit` exact `mq`/`ms`/inactive & windowed-vs-nondonated writeback (active BF16 `max_diff = 0.00390625` = 1 BF16 ULP from upstream MLX `SteelGEMM` `batch=1` vs `batch=K` tile selection).
+- **Apple M3+ (`arch_gen >= 15`) L2-gated `direct_l1` `zipsr_bf16_syrk` (`kernels/zipsr_metal_ext.metal`, `kernels/cpp_primitive/zipsr_syrk_primitive.cpp`, `kernels/cpp_primitive/bindings.cpp`)**:
+  - 3-arm M4 (`metal_architecture_gen=16`) ablation selected `direct_l1` (`2.00 KiB` threadgroup memory, **`-81.4%`** vs `10.75 KiB`, `0` K-loop barriers, `0-bit` exact and bitwise symmetric) gated strictly to `arch_gen >= 15 && s % 64 == 0 && k % 8 == 0 && s <= 4096 && k <= 4096`, winning **`18/18`** L2-resident aligned shapes by **`+5.63%` to `+26.78%`** (median **`+16.3%`**).
+  - Shapes `> 4096`, unaligned, or `< M3` fall back to the universal **`8.75 KiB`** `union` scratch path (`-18.6%` vs `10.75 KiB`, `0-bit` exact), avoiding the M4 L2 cliff at `k >= 8192`. `backend_info()` now exposes `metal_architecture_gen`.
+- **`Kernel 3v` `mq/vq` aligned `ushort` coalescing (`kernels/zipsr_metal.metal`)**:
+  - Vectorized aligned `ushort` `mq/vq` loads/stores pass **`4/4`** `0-bit` CPU oracle checks and run `1.5b` at **`159.2 ms / 72.49 GB/s`** (`peak/active=1.0`, `swap_delta_mb=0.0`, honestly anchored to Base M4's `~75–78 GB/s` `1:1` R/W memory roof), leaving `L306` (`#pragma STDC FP_CONTRACT OFF`) and `L788` untouched.
+
+### Refactored & Hardened
+- **9-module structural refactor & checkpatch hardening**:
+  - Split monolithic modules into cohesive `< 500` LOC units (`core/emb_lazy_oracle.py`, `kernels/_metal_compiler.py`, `kernels/_metal_dispatch_ext.py`, `kernels/zipsr_metal_emb.metal`, `kernels/zipsr_metal_muon_wb.metal`, `optim/_adamw_helpers.py`, `optim/_chunked_ce.py`, `optim/_grad_clip_and_hook.py`, `optim/_layerwise_donate.py`, `optim/_mlx_leaf_runner.py`, `optim/_muon_policy.py`, `optim/_muon_state_io.py`).
+  - Split Z3 formal tests (`_z3_helpers.py`, `test_z3_emb_rowv_formal.py`), removed `5` orphan `.pyc` files, and hardened `scripts/a2o_checkpatch.py` anti-fossil regex (`wave\d*_|redteam_`) plus orphan `.pyc` gate (`max_stubs_per_optional_dep_file = 2`).
+- **C++26 extension build & encoder hygiene (`setup.py`, `CMakeLists.txt`, `zipsr_primitive_common.hpp`)**:
+  - Added `mlx >= 0.31` minimum C++ extension version guard in `setup.py`, Xcode 16 Path A CLI flag probe in `CMakeLists.txt`, and centralized `get_metal_command_encoder(d, s)` helper.
+- **Verification**: Linux CPU+Z3 **`118/118`** (`0` skipped), Apple M4 Metal **`40/40`** (`23.49s`, `0` skipped), `8/8` (`1.0x`) stateful C++26 donation, `a2o_checkpatch.py --strict total=0`, `check_github_actions_pins.py` `6/6`, `docs/PUBLIC_ABI.json` `0` diff, `tla-trace-cpp` `4/4` (`TLA_DIRTY=0`).
+
 ## [0.2.1] - 2026-12-28
 
 ### [Fixed — P0 Determinism]
