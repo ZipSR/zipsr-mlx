@@ -103,3 +103,10 @@ def test_no_5step_slice_in_muon_py() -> None:
     muon_src = (SRC_ROOT / "optim" / "muon.py").read_text(encoding="utf-8")
     assert "POLAR_EXPRESS_COEFFS[variant][:steps]" not in muon_src
     _ = np.float32(0.0)
+
+
+def test_muon_moe3d_zero_item_sync() -> None:
+    """Ensure 3D SwitchLinear streaming helper contains zero Python .item() calls."""
+    moe_src = (SRC_ROOT / "optim" / "_muon_moe3d.py").read_text(encoding="utf-8")
+    code_lines = [ln for ln in moe_src.splitlines() if not ln.lstrip().startswith("#")]
+    assert ".item(" not in "\n".join(code_lines).replace("zero .item()", "")

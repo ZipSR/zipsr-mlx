@@ -90,3 +90,9 @@ def test_axis6_scope_and_layerwise_fail_closed_guards() -> None:
     with pytest.raises(ValueError, match="grad_accum"):
         validate_layerwise_optin_args(experimental_p1b=True, max_grad_norm=None, grad_accum=4)
     validate_layerwise_optin_args(experimental_p1b=True, max_grad_norm=None, grad_accum=1)
+
+
+def test_sysctl_bin_fallback_resolves_string() -> None:
+    from zipsr_mlx.cli._fair_6axis import _sysctl_bin
+
+    assert _sysctl_bin() in ("sysctl", "/usr/sbin/sysctl") or _sysctl_bin().endswith("/sysctl")

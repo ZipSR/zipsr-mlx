@@ -89,8 +89,13 @@ def _machine_info() -> dict[str, Any]:
 
 
 def _sysctl_str(key: str) -> str:
+    import shutil
+
+    bin_path = shutil.which("sysctl") or (
+        "/usr/sbin/sysctl" if Path("/usr/sbin/sysctl").is_file() else "sysctl"
+    )
     try:
-        out = subprocess.check_output(["sysctl", "-n", key], text=True, stderr=subprocess.DEVNULL)
+        out = subprocess.check_output([bin_path, "-n", key], text=True, stderr=subprocess.DEVNULL)
         return out.strip()
     except (OSError, subprocess.CalledProcessError):
         return "unknown"

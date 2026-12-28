@@ -723,6 +723,12 @@ kernel void zipsr_muon_indexed_wb_kernel(
     uint e = gid / mat_numel;
     uint local_id = gid - e * mat_numel;
     int slot = expert_slot[e];
+    if (slot == -2) {
+        if (static_cast<device const ushort*>(p_3d_out) != p_3d_in) {
+            p_3d_out[gid] = p_3d_in[gid];
+        }
+        return;
+    }
     float decay = fparams[0];
     float eff_lr = fparams[1];
     uint seed_lo = uparams[0];

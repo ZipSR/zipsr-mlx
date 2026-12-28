@@ -90,3 +90,31 @@ def test_all_src_modules_carry_apache2_header() -> None:
         if "Apache License, Version 2.0" not in head:
             missing.append(str(p.relative_to(REPO_ROOT)))
     assert missing == [], f"Missing Apache-2.0 header: {missing}"
+
+
+def test_release_workflow_isolates_pypi_and_attaches_macos_arm64_only_to_gh_releases() -> None:
+    """Lock PyPI to pure py3-none-any and restrict macOS arm64 wheels to GitHub Releases."""
+    wf_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "\n  publish-pypi:\n" in wf_text
+    assert "\n  build-macos-arm64-wheels:\n" in wf_text
+    assert "\n  attach-macos-arm64-github-release:\n" in wf_text
+
+    pypi_block = wf_text.split("\n  publish-pypi:\n", 1)[1].split("\n  verify-metal-patha:\n", 1)[0]
+    assert "py3-none-any" in pypi_block
+    assert "build-macos-arm64-wheels" not in pypi_block
+    assert "macos-arm64-wheel" not in pypi_block
+    assert "macosx_15_0_arm64" not in pypi_block
+
+    mac_build = wf_text.split("\n  build-macos-arm64-wheels:\n", 1)[1].split(
+        "\n  attach-macos-arm64-github-release:\n", 1
+    )[0]
+    assert "runs-on: macos-15" in mac_build
+    for pyv in ('"3.10"', '"3.11"', '"3.12"', '"3.13"'):
+        assert pyv in mac_build
+    assert 'ZIPSR_ALLOW_RUNTIME_METAL_COMPILE: "1"' in mac_build
+    assert "macosx_15_0_arm64" in mac_build
+    assert "gh-action-pypi-publish" not in mac_build
+
+    mac_attach = wf_text.split("\n  attach-macos-arm64-github-release:\n", 1)[1]
+    assert "gh release upload" in mac_attach
+    assert "gh-action-pypi-publish" not in mac_attach

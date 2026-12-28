@@ -35,6 +35,13 @@ zipsr-mlx-build-ext
 pip install "zipsr-mlx[lm]"
 ```
 
+**Prebuilt macOS `arm64` Wheels (CMake-Free, GitHub Releases Only)**: PyPI publishes strictly the pure `py3-none-any` wheel to prevent MLX C++ ABI drift. Prebuilt Path B `macosx_15_0_arm64` wheels (`cp310`–`cp313` × `mlx 0.30`–`0.33`) are attached **only** to GitHub Releases and protected at import time by the `PyInit` exact MLX version guard:
+
+```bash
+# Replace <ver>, <mm> (e.g. 33 for mlx 0.33.x), and <py> (e.g. cp312) to match your environment:
+pip install "https://github.com/a2o-labs/zipsr-mlx/releases/download/v<ver>/zipsr_mlx-<ver>-0mlx<mm>-<py>-<py>-macosx_15_0_arm64.whl"
+```
+
 On Linux/x86_64, `zipsr-mlx` installs cleanly with zero `mlx` or PyTorch dependency so you can run the NumPy CPU oracle, Z3 formal donation proofs, static Metal hygiene checks, and multi-architecture routing contracts in CI.
 
 ## Quickstart (`ZipSRAdamWMLX` + `mx.compile` + `row_v_int8_m`)

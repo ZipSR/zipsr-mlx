@@ -91,20 +91,23 @@ def _pe_iterate(
 def _pe_syrk_step(
     cur: Any,
     abc: tuple[float, float, float],
-    dims: Any,
+    dims_pair: tuple[Any, Any],
     syrk_fn: Any,
     axpby: Any,
     mx: Any,
     *,
     tall: bool,
 ) -> Any:
-    gram = syrk_fn(cur, dims, tall=tall)
-    b_mat = axpby(
-        mx.array(abc[1], mx.float32), gram, mx.array(abc[2], mx.float32), mx.matmul(gram, gram)
-    )
-    del gram
+    gram = syrk_fn(cur, dims_pair[0], tall=tall)
+    mx.eval(gram)
+    g2 = syrk_fn(gram, dims_pair[1], tall=False)
+    mx.eval(g2)
+    b_mat = axpby(mx.array(abc[1], mx.float32), gram, mx.array(abc[2], mx.float32), g2)
+    del gram, g2
+    mx.eval(b_mat)
     prod = mx.matmul(cur, b_mat) if tall else mx.matmul(b_mat, cur)
     del b_mat
+    mx.eval(prod)
     nxt = axpby(mx.array(abc[0], mx.float32), cur, mx.array(1.0, mx.float32), prod)
     del cur, prod
     mx.eval(nxt)
@@ -124,11 +127,15 @@ def _pe_iterate_syrk(
     if not (callable(syrk_fn) and w_dt == mx.bfloat16):
         return _pe_iterate(x, coeffs, w_dt, mx, tall=tall)
     axpby = _get_compiled_axpby_fn(mx, w_dt)
-    dims = mx.array([1, int(x.shape[0]), int(x.shape[1]), 1 if tall else 0], dtype=mx.uint32)
+    s_dim = int(x.shape[1]) if tall else int(x.shape[0])
+    dims_pair = (
+        mx.array([1, int(x.shape[0]), int(x.shape[1]), 1 if tall else 0], dtype=mx.uint32),
+        mx.array([1, s_dim, s_dim, 0], dtype=mx.uint32),
+    )
     cur = x
     del x
     for abc in coeffs:
-        cur = _pe_syrk_step(cur, abc, dims, syrk_fn, axpby, mx, tall=tall)
+        cur = _pe_syrk_step(cur, abc, dims_pair, syrk_fn, axpby, mx, tall=tall)
     return cur
 
 

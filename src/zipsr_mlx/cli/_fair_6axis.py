@@ -19,6 +19,7 @@ import json
 import platform
 import re
 import resource
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -73,13 +74,19 @@ def parse_macos_swapusage(raw: str) -> float:
     return round(val, 4)
 
 
+def _sysctl_bin() -> str:
+    return shutil.which("sysctl") or (
+        "/usr/sbin/sysctl" if Path("/usr/sbin/sysctl").is_file() else "sysctl"
+    )
+
+
 def read_macos_swap_used_mb() -> float:
     """Query macOS ``sysctl -n vm.swapusage`` used MiB (returns 0.0 on non-macOS)."""
     if platform.system() != "Darwin":
         return 0.0
     try:
         out = subprocess.check_output(
-            ["sysctl", "-n", "vm.swapusage"], text=True, stderr=subprocess.DEVNULL
+            [_sysctl_bin(), "-n", "vm.swapusage"], text=True, stderr=subprocess.DEVNULL
         )
         return parse_macos_swapusage(out)
     except (OSError, subprocess.CalledProcessError, ValueError):
@@ -162,7 +169,9 @@ def evaluate_convergence_metrics(
 
 def _sysctl_str(key: str) -> str:
     try:
-        out = subprocess.check_output(["sysctl", "-n", key], text=True, stderr=subprocess.DEVNULL)
+        out = subprocess.check_output(
+            [_sysctl_bin(), "-n", key], text=True, stderr=subprocess.DEVNULL
+        )
         return out.strip()
     except (OSError, subprocess.CalledProcessError):
         return "unknown"

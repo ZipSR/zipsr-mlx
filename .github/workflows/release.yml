@@ -229,7 +229,9 @@ jobs:
           path: dist/
 
       - name: Remove non-distribution metadata before PyPI upload
-        run: rm -f dist/SHA256SUMS dist/*.cdx.json dist/*.intoto.jsonl dist/*.sigstore.json
+        run: |
+          rm -f dist/SHA256SUMS dist/*.cdx.json dist/*.intoto.jsonl dist/*.sigstore.json
+          python3 -c 'import glob; bad=[w for w in glob.glob("dist/*.whl") if "py3-none-any" not in w]; assert not bad, f"Refusing non-pure wheel on PyPI: {bad}"; print("PYPI_PURE_WHEEL_ONLY_OK")'
 
       - name: Publish to PyPI via OIDC Trusted Publishing (PEP 740 attestations ON)
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
@@ -264,3 +266,152 @@ jobs:
           ZIPSR_ALLOW_RUNTIME_METAL_COMPILE=0 .venv-metal/bin/zipsr-mlx-build-ext
           test -f src/zipsr_mlx/kernels/zipsr_metal.metallib
           otool -L src/zipsr_mlx/kernels/zipsr_mlx_ext*.so
+
+  build-macos-arm64-wheels:
+    name: build-macos-arm64-wheel (py${{ matrix.python-version }}, mlx ${{ matrix.mlx-minor }})
+    runs-on: macos-15
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        mlx-minor: ["0.30", "0.31", "0.32", "0.33"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python ${{ matrix.python-version }}
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "${{ matrix.python-version }}"
+          enable-cache: false
+
+      - name: Build CMake-free Path B macosx_15_0_arm64 wheel (GitHub Releases only)
+        env:
+          PY_VER: ${{ matrix.python-version }}
+          MLX_MINOR: ${{ matrix.mlx-minor }}
+          ZIPSR_ALLOW_RUNTIME_METAL_COMPILE: "1"
+        run: |
+          set -euo pipefail
+          uv venv .venv-whl
+          PY=".venv-whl/bin/python"
+          NEXT_MINOR=$(( ${MLX_MINOR#0.} + 1 ))
+          if [ "${MLX_MINOR}" = "0.30" ]; then
+            MLX_SPEC="mlx>=0.30.1,<0.31.0"
+          else
+            MLX_SPEC="mlx>=${MLX_MINOR}.0,<0.${NEXT_MINOR}.0"
+          fi
+          uv pip install --python "${PY}" "${MLX_SPEC}" "nanobind>=2.0" "cmake>=3.25"
+          "${PY}" src/zipsr_mlx/kernels/cpp_primitive/setup.py
+          uv build --wheel --out-dir dist-pure/
+          mkdir -p dist-macos
+          "${PY}" - <<'PY'
+          import base64, glob, hashlib, os, pathlib, zipfile
+
+          py_tag = "cp" + os.environ["PY_VER"].replace(".", "")
+          mlx_mm = os.environ["MLX_MINOR"].replace(".", "")
+          pure_whl = pathlib.Path(sorted(glob.glob("dist-pure/zipsr_mlx-*-py3-none-any.whl"))[0])
+          stem_prefix = pure_whl.name.split("-py3-none-any.whl")[0]
+          plat_tag = f"{py_tag}-{py_tag}-macosx_15_0_arm64"
+          out_whl = pathlib.Path("dist-macos") / f"{stem_prefix}-0mlx{mlx_mm}-{plat_tag}.whl"
+          extras = {
+              f"zipsr_mlx/kernels/{p.name}": p.read_bytes()
+              for p in sorted(pathlib.Path("src/zipsr_mlx/kernels").glob("zipsr_mlx_ext*.so"))
+          }
+          for asset in ("zipsr_metal.metal", "zipsr_metal_ext.metal"):
+              ap = pathlib.Path("src/zipsr_mlx/kernels") / asset
+              if ap.is_file():
+                  extras[f"zipsr_mlx/kernels/{asset}"] = ap.read_bytes()
+          assert any(k.endswith(".so") for k in extras), f"No built .so found: {list(extras)}"
+          with zipfile.ZipFile(pure_whl, "r") as zin, zipfile.ZipFile(out_whl, "w", zipfile.ZIP_DEFLATED) as zout:
+              entries: dict[str, bytes] = {}
+              dist_info = ""
+              for info in zin.infolist():
+                  name = info.filename
+                  if name.endswith(".dist-info/RECORD"):
+                      dist_info = name.rsplit("/", 1)[0]
+                      continue
+                  data = zin.read(name)
+                  if name.endswith(".dist-info/WHEEL"):
+                      dist_info = name.rsplit("/", 1)[0]
+                      lines = []
+                      for ln in data.decode("utf-8").splitlines():
+                          if ln.startswith("Root-Is-Purelib:"):
+                              lines.append("Root-Is-Purelib: false")
+                          elif ln.startswith("Tag:"):
+                              lines.append(f"Tag: {plat_tag}")
+                          else:
+                              lines.append(ln)
+                      data = ("\n".join(lines) + "\n").encode("utf-8")
+                  entries[name] = data
+              entries.update(extras)
+              rec_lines = []
+              for name in sorted(entries):
+                  data = entries[name]
+                  zout.writestr(name, data)
+                  digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+                  rec_lines.append(f"{name},sha256={digest},{len(data)}")
+              rec_name = f"{dist_info}/RECORD"
+              rec_lines.append(f"{rec_name},,")
+              zout.writestr(rec_name, ("\n".join(rec_lines) + "\n").encode("utf-8"))
+          print("BUILT_MACOS_WHEEL", out_whl.name)
+          PY
+
+      - name: Smoke-test PyInit MLX ABI guard in clean venv
+        run: |
+          set -euo pipefail
+          uv venv "${RUNNER_TEMP}/venv-mac-smoke"
+          uv pip install --python "${RUNNER_TEMP}/venv-mac-smoke/bin/python" dist-macos/zipsr_mlx-*-macosx_15_0_arm64.whl
+          (
+            cd "${RUNNER_TEMP}"
+            "${RUNNER_TEMP}/venv-mac-smoke/bin/python" -I -B -c 'from zipsr_mlx.kernels._ext_loader import try_load_cpp_extension; ext=try_load_cpp_extension(strict=True); assert ext is not None; print("MACOS_EXT_SMOKE_OK")'
+          )
+
+      - name: Upload macOS arm64 wheel artifact (never uploaded to PyPI)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-arm64-wheel-py${{ matrix.python-version }}-mlx${{ matrix.mlx-minor }}
+          path: dist-macos/zipsr_mlx-*-macosx_15_0_arm64.whl
+          retention-days: 14
+
+  attach-macos-arm64-github-release:
+    name: attach-macos-arm64-github-release
+    needs: [attest-and-github-release, build-macos-arm64-wheels]
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && inputs.tag_name != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # upload arm64 wheels to GitHub Releases only
+      id-token: write # Sigstore OIDC signing
+      attestations: write # SLSA build provenance
+    steps:
+      - name: Download macOS arm64 wheel artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: macos-arm64-wheel-*
+          merge-multiple: true
+          path: dist-macos/
+
+      - name: Attest macOS arm64 wheels (Sigstore / SLSA)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist-macos/zipsr_mlx-*-macosx_15_0_arm64.whl
+
+      - name: Upload macOS arm64 wheels to GitHub Release only (never PyPI)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ inputs.tag_name || github.ref_name }}
+        run: |
+          set -euo pipefail
+          (
+            cd dist-macos
+            sha256sum zipsr_mlx-*-macosx_15_0_arm64.whl > SHA256SUMS-macos-arm64
+          )
+          gh release upload "${TAG_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" --clobber \
+            dist-macos/zipsr_mlx-*-macosx_15_0_arm64.whl \
+            dist-macos/SHA256SUMS-macos-arm64

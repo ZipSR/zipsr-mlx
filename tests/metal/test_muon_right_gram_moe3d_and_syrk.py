@@ -86,3 +86,39 @@ def test_muon_moe3d_inactive_experts_skip_pe() -> None:
     assert np.max(np.abs(p_np[1] - 0.995)) <= 0.02
     assert np.max(np.abs(p_np[3] - 0.995)) <= 0.02
     assert np.max(np.abs(p_np[0] - 0.995)) > 0.02
+
+
+def test_muon_moe3d_streaming_peak_ratio_gate() -> None:
+    """Verify bounded-expert 3D SwitchLinear streaming stays <= 1.50x peak/active."""
+    import gc
+
+    import mlx.core as mx
+
+    ext = try_load_cpp_extension(strict=True, required_symbols=("zipsr_muon_indexed_writeback",))
+    assert ext is not None
+    cfg = ZipSRMuonConfig(
+        learning_rate=0.02, weight_decay=0.05, polar_express_variant="smooth_knee_8bit_1p02"
+    )
+    e_cnt, d_out, d_in = 8, 512, 512
+    p3 = mx.ones((e_cnt, d_out, d_in), mx.bfloat16) * mx.array(0.5, mx.bfloat16)
+    g3 = mx.random.normal((e_cnt, d_out, d_in)).astype(mx.bfloat16) * mx.array(0.05, mx.bfloat16)
+    counts = mx.array([10, 0, 5, 0, 8, 0, 3, 0], mx.int32)
+    mq3 = mx.zeros((e_cnt, d_out, d_in), mx.int8)
+    ms3 = mx.full((e_cnt, d_out, (d_in + 127) // 128), 127, mx.uint8)
+    mx.eval(p3, g3, counts, mq3, ms3)
+    gc.collect()
+    mx.clear_cache()
+    act_before = mx.get_active_memory()
+    mx.reset_peak_memory()
+    pb, mqb, msb = [p3], [mq3], [ms3]
+    del p3, mq3, ms3
+    p_new, mq_new, ms_new = step_muon_moe3d_param(
+        "layers.0.mlp.experts.w1", pb.pop(), g3, mqb.pop(), msb.pop(),
+        expert_counts=counts, cfg=cfg, step_bc=1, lr_f=0.02, mx=mx, ext=ext,
+    )  # fmt: skip
+    mx.eval(p_new, mq_new, ms_new)
+    pk = max(mx.get_peak_memory(), mx.get_active_memory())
+    ratio = pk / max(act_before, 1)
+    assert ratio <= 1.50, f"moe3d (8,512,512) peak/active={ratio:.4f} > 1.50"
+    exp_wd = 0.5 * (1.0 - 0.02 * 0.05)
+    assert float(mx.max(mx.abs(p_new[1].astype(mx.float32) - exp_wd)).item()) <= 0.02
