@@ -112,10 +112,12 @@ def _pe_syrk_step(
     g2 = syrk_fn(gram, dims_pair[1], tall=False)
     b_mat = axpby(mx.array(abc[1], mx.float32), gram, mx.array(abc[2], mx.float32), g2)
     del gram, g2
+    mx.eval(b_mat)
     prod = mx.matmul(cur, b_mat) if tall else mx.matmul(b_mat, cur)
     del b_mat
     nxt = axpby(mx.array(abc[0], mx.float32), cur, mx.array(1.0, mx.float32), prod)
     del cur, prod
+    mx.eval(nxt)
     return nxt
 
 

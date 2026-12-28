@@ -94,7 +94,7 @@ def _resolve_moe_chunk_size(
     while (k << 1) <= raw_cap:
         k <<= 1
     if m_dim * n_dim <= 512 * 512 and e_dim >= 16:
-        k = max(k, min(e_dim // 4, 16))
+        k = max(k, min(e_dim // 8, 16))
     return min(e_dim, k)
 
 

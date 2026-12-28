@@ -270,6 +270,7 @@ NB_MODULE(zipsr_mlx_ext, m) {
     nb::dict info;
     info["compiled_mlx_version"] = zipsr_mlx::compiled_mlx_version();
     info["metal_compile_path"] = zipsr_mlx::metal_compile_path();
+    info["metal_architecture_gen"] = zipsr_mlx::metal_architecture_gen();
     info["batch_chunk_size"] = zipsr_mlx::kAdamWBatchChunkSize;
     info["ext_dir"] = zipsr_mlx::resolve_ext_dir();
     return info;

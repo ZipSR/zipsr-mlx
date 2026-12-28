@@ -77,6 +77,8 @@ mlx::core::array zipsr_muon_indexed_writeback(
     const ZipSRMuonIdxWbConfig& cfg = {},
     mlx::core::StreamOrDevice s = {});
 
+int metal_architecture_gen();
+
 mlx::core::array zipsr_bf16_syrk(
     const mlx::core::array& x_in,
     const mlx::core::array& dims,

@@ -119,8 +119,8 @@ def test_muon_moe3d_zero_item_sync() -> None:
 def test_resolve_moe_chunk_size_and_arg_validation() -> None:
     """Verify closed-form auto chunking, small-expert floor, overrides, and error guards."""
     assert _resolve_moe_chunk_size((8, 512, 512), "auto") == 1
-    assert _resolve_moe_chunk_size((16, 512, 512), "auto") == 4
-    assert _resolve_moe_chunk_size((64, 512, 512), "auto") == 16
+    assert _resolve_moe_chunk_size((16, 512, 512), "auto") == 2
+    assert _resolve_moe_chunk_size((64, 512, 512), "auto") == 8
     assert _resolve_moe_chunk_size((128, 512, 512), "auto") == 16
     assert _resolve_moe_chunk_size((256, 512, 512), "auto") == 16
     assert _resolve_moe_chunk_size((8, 1536, 1536), "auto") == 1

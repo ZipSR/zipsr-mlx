@@ -176,6 +176,17 @@ inline uint2 decode_upper_tile(uint idx, uint n_tiles) {
     return uint2(r, c);
 }
 
+struct SyrkTiles {
+    bfloat tile_a[64][36];
+    bfloat tile_b[32][68];
+};
+
+union SyrkScratch {
+    SyrkTiles tiles;
+    float stage[8][8][8];
+};
+
+// Arm 1 (default M1-M5): union scratch overlapping {tile_a, tile_b} and stage (8.75 KiB TG, -18.6%).
 [[max_total_threads_per_threadgroup(256)]]
 kernel void zipsr_bf16_syrk(
     device const bfloat* x_in   [[buffer(0)]],
@@ -205,9 +216,7 @@ kernel void zipsr_bf16_syrk(
     uint sg_r = (sg_id >> 1u) * 16u;
     uint sg_c = (sg_id & 1u) * 32u;
     uint tid = sg_id * 32u + lane;
-    threadgroup bfloat tile_a[64][36];
-    threadgroup bfloat tile_b[32][68];
-    threadgroup float stage[8][8][8];
+    threadgroup SyrkScratch scratch;
     ulong batch_x_off = ulong(batch) * ulong(m_dim) * ulong(n_dim);
     ulong batch_g_off = ulong(batch) * ulong(s_dim) * ulong(s_dim);
 
@@ -236,8 +245,8 @@ kernel void zipsr_bf16_syrk(
                         vb = x_in[base + ulong(col0 + ls)];
                     }
                 }
-                tile_a[ls][lk] = va;
-                tile_b[lk][ls] = vb;
+                scratch.tiles.tile_a[ls][lk] = va;
+                scratch.tiles.tile_b[lk][ls] = vb;
             }
         } else {
             // Coalesced along k_dim (n_dim): thread reads contiguous columns.
@@ -255,19 +264,19 @@ kernel void zipsr_bf16_syrk(
                         vb = x_in[batch_x_off + ulong(col0 + ls) * ulong(n_dim) + ulong(gk)];
                     }
                 }
-                tile_a[ls][lk] = va;
-                tile_b[lk][ls] = vb;
+                scratch.tiles.tile_a[ls][lk] = va;
+                scratch.tiles.tile_b[lk][ls] = vb;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint kk = 0u; kk < 32u; kk += 8u) {
             simdgroup_matrix<bfloat, 8, 8> a0, a1, b0, b1, b2, b3;
-            simdgroup_load(a0, &tile_a[sg_r][kk], 36);
-            simdgroup_load(a1, &tile_a[sg_r + 8u][kk], 36);
-            simdgroup_load(b0, &tile_b[kk][sg_c], 68);
-            simdgroup_load(b1, &tile_b[kk][sg_c + 8u], 68);
-            simdgroup_load(b2, &tile_b[kk][sg_c + 16u], 68);
-            simdgroup_load(b3, &tile_b[kk][sg_c + 24u], 68);
+            simdgroup_load(a0, &scratch.tiles.tile_a[sg_r][kk], 36);
+            simdgroup_load(a1, &scratch.tiles.tile_a[sg_r + 8u][kk], 36);
+            simdgroup_load(b0, &scratch.tiles.tile_b[kk][sg_c], 68);
+            simdgroup_load(b1, &scratch.tiles.tile_b[kk][sg_c + 8u], 68);
+            simdgroup_load(b2, &scratch.tiles.tile_b[kk][sg_c + 16u], 68);
+            simdgroup_load(b3, &scratch.tiles.tile_b[kk][sg_c + 24u], 68);
             simdgroup_multiply_accumulate(acc[0][0], a0, b0, acc[0][0]);
             simdgroup_multiply_accumulate(acc[0][1], a0, b1, acc[0][1]);
             simdgroup_multiply_accumulate(acc[0][2], a0, b2, acc[0][2]);
@@ -278,6 +287,105 @@ kernel void zipsr_bf16_syrk(
             simdgroup_multiply_accumulate(acc[1][3], a1, b3, acc[1][3]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    bool is_diag = (tile_r == tile_c);
+    for (uint bi = 0u; bi < 2u; ++bi) {
+        for (uint bj = 0u; bj < 4u; ++bj) {
+            simdgroup_store(acc[bi][bj], &scratch.stage[sg_id][0][0], 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            uint br = row0 + sg_r + bi * 8u;
+            uint bc = col0 + sg_c + bj * 8u;
+            for (uint pass = 0u; pass < 2u; ++pass) {
+                uint e = lane + pass * 32u;
+                uint er = e >> 3u;
+                uint ec = e & 7u;
+                uint gr = br + er;
+                uint gc = bc + ec;
+                if (gr < s_dim && gc < s_dim) {
+                    if (!is_diag || gc >= gr) {
+                        bfloat v = bfloat(scratch.stage[sg_id][er][ec]);
+                        g_out[batch_g_off + ulong(gr) * ulong(s_dim) + ulong(gc)] = v;
+                        if (!is_diag || gc > gr) {
+                            g_out[batch_g_off + ulong(gc) * ulong(s_dim) + ulong(gr)] = v;
+                        }
+                    }
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+// Arm 2 (M3+ architecture_gen >= 15, aligned s_dim % 64 == 0 && k_dim % 8 == 0 && s/k <= 4096):
+// Direct L1 simdgroup_load, zero K-loop barriers, 2.00 KiB TG (-81.4%).
+[[max_total_threads_per_threadgroup(256)]]
+kernel void zipsr_bf16_syrk_direct_l1(
+    device const bfloat* x_in   [[buffer(0)]],
+    device bfloat* g_out        [[buffer(1)]],
+    device const uint* dims     [[buffer(2)]],
+    uint3 tgid                  [[threadgroup_position_in_grid]],
+    uint sg_id                  [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]]
+) {
+    uint m_dim = dims[1];
+    uint n_dim = dims[2];
+    uint tall = dims[3];
+    uint s_dim = (tall != 0u) ? n_dim : m_dim;
+    uint k_dim = (tall != 0u) ? m_dim : n_dim;
+    uint n_tiles = (s_dim + 63u) >> 6u;
+    uint2 rc = decode_upper_tile(tgid.x, n_tiles);
+    uint tile_r = rc.x;
+    uint tile_c = rc.y;
+    uint row0 = tile_r * 64u;
+    uint col0 = tile_c * 64u;
+    uint batch = tgid.z;
+    if (row0 >= s_dim || col0 >= s_dim) {
+        return;
+    }
+
+    uint sg_r = (sg_id >> 1u) * 16u;
+    uint sg_c = (sg_id & 1u) * 32u;
+    threadgroup float stage[8][8][8];
+    ulong batch_x_off = ulong(batch) * ulong(m_dim) * ulong(n_dim);
+    ulong batch_g_off = ulong(batch) * ulong(s_dim) * ulong(s_dim);
+    ulong stride = ulong(n_dim);
+
+    simdgroup_matrix<float, 8, 8> acc[2][4];
+    for (uint bi = 0u; bi < 2u; ++bi) {
+        for (uint bj = 0u; bj < 4u; ++bj) {
+            acc[bi][bj] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    for (uint kk = 0u; kk < k_dim; kk += 8u) {
+        simdgroup_matrix<bfloat, 8, 8> a0, a1, b0, b1, b2, b3;
+        if (tall != 0u) {
+            ulong base = batch_x_off + ulong(kk) * stride;
+            simdgroup_load(a0, x_in + base + ulong(row0 + sg_r), stride, ulong2(0, 0), true);
+            simdgroup_load(a1, x_in + base + ulong(row0 + sg_r + 8u), stride, ulong2(0, 0), true);
+            simdgroup_load(b0, x_in + base + ulong(col0 + sg_c), stride, ulong2(0, 0), false);
+            simdgroup_load(b1, x_in + base + ulong(col0 + sg_c + 8u), stride, ulong2(0, 0), false);
+            simdgroup_load(b2, x_in + base + ulong(col0 + sg_c + 16u), stride, ulong2(0, 0), false);
+            simdgroup_load(b3, x_in + base + ulong(col0 + sg_c + 24u), stride, ulong2(0, 0), false);
+        } else {
+            ulong base_r = batch_x_off + ulong(row0 + sg_r) * stride + ulong(kk);
+            ulong base_c = batch_x_off + ulong(col0 + sg_c) * stride + ulong(kk);
+            simdgroup_load(a0, x_in + base_r, stride, ulong2(0, 0), false);
+            simdgroup_load(a1, x_in + base_r + 8ul * stride, stride, ulong2(0, 0), false);
+            simdgroup_load(b0, x_in + base_c, stride, ulong2(0, 0), true);
+            simdgroup_load(b1, x_in + base_c + 8ul * stride, stride, ulong2(0, 0), true);
+            simdgroup_load(b2, x_in + base_c + 16ul * stride, stride, ulong2(0, 0), true);
+            simdgroup_load(b3, x_in + base_c + 24ul * stride, stride, ulong2(0, 0), true);
+        }
+        simdgroup_multiply_accumulate(acc[0][0], a0, b0, acc[0][0]);
+        simdgroup_multiply_accumulate(acc[0][1], a0, b1, acc[0][1]);
+        simdgroup_multiply_accumulate(acc[0][2], a0, b2, acc[0][2]);
+        simdgroup_multiply_accumulate(acc[0][3], a0, b3, acc[0][3]);
+        simdgroup_multiply_accumulate(acc[1][0], a1, b0, acc[1][0]);
+        simdgroup_multiply_accumulate(acc[1][1], a1, b1, acc[1][1]);
+        simdgroup_multiply_accumulate(acc[1][2], a1, b2, acc[1][2]);
+        simdgroup_multiply_accumulate(acc[1][3], a1, b3, acc[1][3]);
     }
 
     bool is_diag = (tile_r == tile_c);

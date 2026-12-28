@@ -5,6 +5,7 @@
 #include "zipsr_muon_ext_primitive.hpp"
 #include "zipsr_metal_library.hpp"
 
+#include <concepts>
 #include <cstddef>
 #include <stdexcept>
 #include <vector>
@@ -55,6 +56,20 @@ void validate_muon_idx_wb(
   }
   for (std::size_t k = 0u; k < kMuonIdxWbInputCount; ++k) {
     (void)require_row_contiguous(inputs[k], "muon_idx_wb_input");
+  }
+}
+
+template <typename DevT>
+concept HasArchitectureGen = requires(const DevT& dev) {
+  { dev.get_architecture_gen() } -> std::convertible_to<int>;
+};
+
+template <typename DevT>
+inline int query_metal_arch_gen(const DevT& dev) noexcept {
+  if constexpr (HasArchitectureGen<DevT>) {
+    return static_cast<int>(dev.get_architecture_gen());
+  } else {
+    return 0;
   }
 }
 
@@ -153,22 +168,33 @@ void ZipSRBf16SyrkPrimitive::eval_gpu(
   // Phase 2: bind & dispatch only.
   auto s = stream();
   auto& d = mlx::core::metal::device(s.device);
+  const auto& x = inputs[0];
+  const std::size_t batch = (x.ndim() == 3) ? static_cast<std::size_t>(x.shape(0)) : 1u;
+  const std::size_t m_dim = static_cast<std::size_t>(x.shape(x.ndim() - 2));
+  const std::size_t n_dim = static_cast<std::size_t>(x.shape(x.ndim() - 1));
+  const std::size_t s_dim = cfg_.tall ? n_dim : m_dim;
+  const std::size_t k_dim = cfg_.tall ? m_dim : n_dim;
+  const bool use_direct_l1 = ((s_dim % 64u) == 0u) && ((k_dim % 8u) == 0u) &&
+                             (k_dim <= 4096u) && (s_dim <= 4096u) &&
+                             (query_metal_arch_gen(d) >= 15);
+  const char* kname = use_direct_l1 ? "zipsr_bf16_syrk_direct_l1" : "zipsr_bf16_syrk";
   auto* lib = load_zipsr_metal_library(d, resolve_ext_dir());
-  auto* kernel = get_cached_kernel(d, lib, "zipsr_bf16_syrk");
+  auto* kernel = get_cached_kernel(d, lib, kname);
   auto& enc = get_metal_command_encoder(d, s);
   enc.set_compute_pipeline_state(kernel);
   enc.set_input_array(inputs[0], 0);
   enc.set_output_array(outputs[0], 1);
   enc.set_input_array(inputs[1], 2);
 
-  const auto& x = inputs[0];
-  const std::size_t batch = (x.ndim() == 3) ? static_cast<std::size_t>(x.shape(0)) : 1u;
-  const std::size_t m_dim = static_cast<std::size_t>(x.shape(x.ndim() - 2));
-  const std::size_t n_dim = static_cast<std::size_t>(x.shape(x.ndim() - 1));
-  const std::size_t s_dim = cfg_.tall ? n_dim : m_dim;
   const std::size_t n_tiles = (s_dim + 63u) / 64u;
   const std::size_t n_upper = (n_tiles * (n_tiles + 1u)) / 2u;
   enc.dispatch_threadgroups(MTL::Size(n_upper, 1u, batch), MTL::Size(256u, 1u, 1u));
+}
+
+int metal_architecture_gen() {
+  auto s = mlx::core::default_stream(mlx::core::Device::gpu);
+  auto& d = mlx::core::metal::device(s.device);
+  return query_metal_arch_gen(d);
 }
 
 bool ZipSRBf16SyrkPrimitive::is_equivalent(const mlx::core::Primitive& other) const {
