@@ -105,17 +105,26 @@ def test_release_workflow_isolates_pypi_and_attaches_macos_arm64_only_to_gh_rele
     assert "macos-arm64-wheel" not in pypi_block
     assert "macosx_15_0_arm64" not in pypi_block
 
+    verify_patha = wf_text.split("\n  verify-metal-patha:\n", 1)[1].split(
+        "\n  build-macos-arm64-wheels:\n", 1
+    )[0]
+    assert "inputs.macos_wheels_only == false" in verify_patha
+
     mac_build = wf_text.split("\n  build-macos-arm64-wheels:\n", 1)[1].split(
         "\n  attach-macos-arm64-github-release:\n", 1
     )[0]
     assert "runs-on: macos-15" in mac_build
-    for pyv in ('"3.10"', '"3.11"', '"3.12"', '"3.13"'):
-        assert pyv in mac_build
+    assert "matrix:" not in mac_build
+    assert "for PY_VER in 3.10 3.11 3.12 3.13; do" in mac_build
+    assert "inputs.tag_name" in mac_build
+    assert "name: macos-arm64-wheels-all" in mac_build
     assert 'ZIPSR_ALLOW_RUNTIME_METAL_COMPILE: "1"' in mac_build
     assert "macosx_15_0_arm64" in mac_build
     assert "gh-action-pypi-publish" not in mac_build
 
     mac_attach = wf_text.split("\n  attach-macos-arm64-github-release:\n", 1)[1]
+    assert "name: macos-arm64-wheels-all" in mac_attach
+    assert "actions/attest@" in mac_attach
     assert "gh release upload" in mac_attach
     assert "gh-action-pypi-publish" not in mac_attach
 
