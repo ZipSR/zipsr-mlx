@@ -2,6 +2,19 @@
 
 All notable changes to `zipsr-mlx` are documented in this file.
 
+## [0.2.3] - 2026-12-28
+
+### Added & Optimized
+- **Track A-1 — 3D MoE `uint32 last_step[E]` $O(1)$ lazy decay & auto-flush (`core/muon_lazy_oracle.py`, `optim/_muon_moe_lazy.py`, `optim/_muon_moe3d.py`, `optim/muon.py`, `kernels/zipsr_metal_muon_wb.metal`, `kernels/cpp_primitive/zipsr_muon_lazy_primitive.{hpp,cpp}`)**:
+  - Exposed strictly via `ZipSRMuon.step_model(..., lazy_experts: bool = False)` and `ZipSRMuon.flush_lazy_experts(model=None) -> int` (zero changes to `ZipSRMuon.__init__` / `ZipSRMuonConfig`), using `float64` prefix log-WD sums (`log1p(-lr * wd)` with `lr * wd < 1.0`), `W_sat = 405` (`beta = 0.95`), negative `beta_eff` sentinel, zero `.item()` sync (AST-guarded), and `Schema v1` 3D checkpoint flatten/restore.
+  - Added `FU-V023-LAZY-TO-EAGER-AUTOFLUSH` (`step_model` auto-flushes dirty lazy 3D MoE experts when switching `lazy_experts=True -> False`) and synced `compute_muon_w_sat` docstring `(405 for beta=0.95)`.
+  - Verified live on Apple M4 (`mlx 0.33.0`, `metal_architecture_gen=16`, `c++26`): **`10/10`** Path B C++26 primitives strictly donate (`donation_ratio = 1.0`, `extra_live_bytes = 0`), `(8, 512, 512)` runs at `peak/active = 1.4493x` (`33.93` vs `41.341 ms`, **`1.218x`**), `(64, 512, 512)` (`k_cur=8 < E`) runs at `peak/active = 1.327x` (`109.337` vs `111.531 ms`, **`1.02x`**), `double_flush` returns `1 -> 0` strictly `0-bit` idempotent, and `state_dict()` auto-flushes (fail-closed `RuntimeError` if weakref expired).
+  - Honest BF16-SR accounting (`inactive_wd_only` zero-drift sparse Muon): `lazy` applies exact `float64` prefix `D_wd(0, 8) = 0.995508` with a single BF16-SR rounding on flush (`inactive_wd_err = 0.00166 <= 0.002` vs analytic), whereas `eager` applies `8` consecutive Philox-7 BF16-SR roundings (`max_err = 0.011426`, `mean_err = 0.001473`, `|lazy - eager| = 0.011719`).
+- **Track A-2 — Pure `Layer 0` static memory planner `plan_memory()` (`core/memory_plan.py`, `cli/_plan_cli.py`, `docs/PUBLIC_ABI.json`)**:
+  - Zero-`mlx` static planner aligned to `16,384` B Apple Silicon pages, separating `persistent_bytes_exact` from `peak_bytes_estimated`, `P1a` vs `P1b`, `fits_budget`, and `headroom_bytes`; exposed via `zipsr-mlx-bench --plan-memory` and atomic `+2` exports (`MemoryPlan`, `plan_memory`) in `docs/PUBLIC_ABI.json` (`17` total, original `15` untouched).
+  - M4 `4/4` real `ZipSRAdamWMLX` calibration: `500m` (`fp32`: **`-0.0005%`** persist / **`+1.829%`** peak), `1.5b` (`fp32`: **`-0.0002%`** / **`+1.6166%`**), `1.5b-emb` (`row_v_int8_m`: **`-0.0001%`** / **`+1.6001%`**), `moe-switch` (`fp32`: **`-0.0001%`** / **`+1.3973%`**) — zero underestimation.
+- **Verification**: Linux CPU+Z3 **`127/127`** (`0` skipped), Apple M4 Metal **`43/43`** (`0` skipped, `0` warnings), `10/10` (`1.0x`) stateful C++26 donation, `a2o_checkpatch.py --strict total=0`, `check_github_actions_pins.py` `6/6`, `tla-trace-cpp` `4/4` (`TLA_DIRTY=0`).
+
 ## [0.2.2] - 2026-12-28
 
 ### Added & Optimized

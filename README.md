@@ -19,7 +19,7 @@ Masterless **BF16 + stochastic rounding** and **4-bit block-128 NF4/Dyn4 AdamW**
   <img alt="ZipSR-MLX Apple M4 16 GB Scaling Overview" src="https://raw.githubusercontent.com/a2o-labs/zipsr-mlx/main/assets/hero-mechanism.svg" width="840">
 </p>
 
-*Codebase footprint (v0.2.2): `9,743` physical Python LOC (`8,118` non-blank/non-comment) across `39` core files in `src/zipsr_mlx/{__init__.py,core,kernels,optim}`, `642` CLI LOC (`3` files), `3,074` C++26 Primitive LOC (`19` `.cpp`/`.hpp` files under `src/zipsr_mlx/kernels/cpp_primitive/`), and `2,432` Metal 3.1 LOC across `zipsr_metal.metal` (`847`), `zipsr_metal_emb.metal` (`837`), `zipsr_metal_ext.metal` (`418`), and `zipsr_metal_muon_wb.metal` (`330`).*
+*Codebase footprint (v0.2.3): `10,562` physical Python LOC (`8,837` non-blank/non-comment) across `40` core files in `src/zipsr_mlx/{__init__.py,core,kernels,optim}`, `712` CLI LOC (`4` files), `3,497` C++26 Primitive LOC (`21` `.cpp`/`.hpp` files under `src/zipsr_mlx/kernels/cpp_primitive/`), and `2,687` Metal 3.1 LOC across `zipsr_metal.metal` (`847`), `zipsr_metal_emb.metal` (`837`), `zipsr_metal_ext.metal` (`418`), and `zipsr_metal_muon_wb.metal` (`585`).*
 
 ## Installation
 
@@ -76,7 +76,7 @@ def train_step(batch):
 
 - **Custom-loop legacy optimizer (`ZipSRAdamW`)**: remains available with `eval_chunk_size=8` and `consume_grads=True` for loops outside `mx.compile`, plus `save_optimizer_safetensors` / `load_optimizer_safetensors` aligned `16 KiB` mmap checkpoints (Schema v1/v2, zero `pickle`).
 - **Multi-architecture routing protections (`core/arch_tokens.py`)**: exact-segment matching protects PLE/N-gram/vision position embeddings (`_EMB_ROWV_DENY_SEGMENTS`), SSM/GDN/Mamba/HC/DSA parameters, MoE routers, norms, biases, and final output heads; `emb_rowv_min_vocab` defaults to **`32000`** (covering `Llama-2`/`TinyLlama`/`Mistral` `32k` as well as `Qwen` `151,936`).
-- **Cross-backend `Smooth-Knee` `Polar Express` & 3D MoE `ZipSRMuon` (`v0.2.2`)**: `ZipSRMuon` preserves `"nanochat_prebaked_1p02"` default, recommends explicit `polar_express_variant="smooth_knee_8bit_1p02"` for `INT8-UE8M0` runs (`30/30` IEEE-754 `float64` bit-identical with `zipsr-adamw`), and supports 4-step `Smooth-Knee` (`0.207635 <= 0.25` worst ortho error on `512x256`). 3D MoE `SwitchLinear` experts run natively on `ZipSRMuon` via adaptive microbatch `expert_chunk_size="auto"` + windowed zero-CoW writeback (zero `.item()` sync, `<= 1.50x`: `(64, 512, 512)` `112.5 ms` / **`5.10x`**, `(128, 512, 512)` `202.664 ms` / **`5.67x`**, `(256, 512, 512)` `414.925 ms` / **`5.54x`**, `(8, 512, 512)` `35.328 ms` / `1.50x`, `(8, 1536, 1536)` `261.474 ms` / `1.3273x`, `inactive_wd_only_max_err = 0.001453`). On Apple M3+ (`arch_gen >= 15`), L2-gated `direct_l1` `zipsr_bf16_syrk` (`2.00 KiB` TG, `-81.4%`, `0` K-loop barriers) wins `18/18` aligned shapes `<= 4096` by `+5.63%` to `+26.78%` (median **`+16.3%`**), falling back to `8.75 KiB` `union` scratch (`-18.6%`) otherwise (`backend_info()` exposes `metal_architecture_gen`).
+- **Cross-backend `Smooth-Knee` `Polar Express`, 3D MoE `O(1)` Lazy Decay & `plan_memory()` (`v0.2.3`)**: `ZipSRMuon` preserves `"nanochat_prebaked_1p02"` default, recommends explicit `polar_express_variant="smooth_knee_8bit_1p02"` for `INT8-UE8M0` runs (`30/30` IEEE-754 `float64` bit-identical with `zipsr-adamw`), and supports 4-step `Smooth-Knee` (`0.207635 <= 0.25` worst ortho error on `512x256`). 3D MoE `SwitchLinear` experts support adaptive microbatch `expert_chunk_size="auto"` plus opt-in `step_model(..., lazy_experts=True)` + `flush_lazy_experts()` (zero `.item()` sync, `float64` prefix log-WD, `W_sat=405`, auto-flushed on `lazy_experts=True -> False` and `state_dict()`, `double_flush` `1 -> 0` `0-bit` idempotent, `inactive_wd_err = 0.00166 <= 0.002` vs analytic `0.995508`; `10/10` Path B primitives strictly donate at `1.0x`, `extra_live_bytes = 0`). Static zero-`mlx` memory planner `plan_memory()` / `MemoryPlan` (`16,384` B page aligned) is exposed via `zipsr-mlx-bench --plan-memory` (`PUBLIC_ABI.json` `17` exports). On Apple M3+ (`arch_gen >= 15`), L2-gated `direct_l1` `zipsr_bf16_syrk` (`2.00 KiB` TG, `-81.4%`, `0` K-loop barriers) wins `18/18` aligned shapes `<= 4096` by `+5.63%` to `+26.78%` (median **`+16.3%`**), falling back to `8.75 KiB` `union` scratch (`-18.6%`) otherwise (`backend_info()` exposes `metal_architecture_gen`).
 - **Sparse Mode B `lazy_row_v_int8_m` & Compiled Trainers**: `emb_state_mode="lazy_row_v_int8_m"` enables race-free sparse embedding updates (`tie=True` fail-closed; `8/8` stateful C++26 primitives strictly pointer-donated `1.0x`, `lazy_flush` `5/5`). `opt.make_compiled_trainer(model, loss_fn, ..., split_stages="auto")` is the default compiled trainer (fuses into a single graph when unclipped, switches to two-stage `P1a` when `max_grad_norm` or `grad_scale` is set, and aligns `0`-based LR scheduling with eager `apply_gradients`). For tight unified memory or long sequences without `grad_checkpoint`, explicit opt-in `opt.make_layerwise_compiled_trainer(model, experimental_p1b=True)` is available.
 
 ### M4 Unified Memory Three-Regime Selection Guide (`Qwen2.5-1.5B`, `V=151,936`, `row_v_int8_m`, `swap_delta_mb=0.0`)
@@ -128,15 +128,41 @@ Each arm runs in an **isolated subprocess** starting from **`0` active bytes** w
 - **Embedding savings**: `Arm C - Arm D` steady active drops **`2.3834 GiB`** (**`2.5592 GB` decimal**, `2,559,180,652 B`); `TinyLlama-1.1B` peak drops **`-1.3388 GiB`** (`emb_rowv_tensors=2`); `Qwen2.5-0.5B` peak drops **`-1.3901 GiB`** (`emb_rowv_tensors=1`).
 - **Honest Arm C vs Arm B loss note**: `loss_step20` differs by `2.57%` (`2.475701` vs `2.413772`) because Apple's `mx.fast.metal_kernel` API (`metal_py`) exposes `math_mode="safe"` without `MTLMathFloatingPointFunctionsPrecise` (only the C++26 Path B extension sets both!). Under the unique-token `[1, 65]` 0-bit check, C++26 `ZipSRAdamWMLX` matches the NumPy CPU oracle **`196/196` trunk leaves (`100.0%`, `0` mismatches)** plus **`embed_tokens` `1/1`**, while legacy `metal_py` matched `146/196`.
 
-## Verification Suite (`118/118` CPU + Z3, `40/40` Metal, `0` Skipped)
+### 3. Apple M3+ Dynamic Caching `zipsr_bf16_syrk` 3-Arm M4 Ablation (`metal_architecture_gen = 16`)
+
+Independent hardware-mechanism verification inspired by the public M3+ Dynamic Caching discussion in [`ml-explore/mlx#5298`](https://github.com/ml-explore/mlx/issues/5298) (and `@zcbenz`'s public technical notes) — not an official Apple endorsement. Single SIMD-32 `Kernel 3v` already uses **`0 B`** `threadgroup` memory; this ablation targets `zipsr_bf16_syrk` scratch sizing.
+
+| Arm | Kernel / Scratch Layout | Threadgroup Bytes | vs Arm 0 TG | K-loop Barriers | L2-Resident Aligned (`<= 4096`, `18` shapes) | L2 Cliff (`k >= 8192`) | Parity |
+| :--- | :--- | ---: | ---: | ---: | :--- | :--- | :--- |
+| **Arm 0** | Baseline separate tiles | `10.75 KiB` (`11,008 B`) | baseline | baseline | baseline | baseline | `0-bit` sym |
+| **Arm 1** | Universal `union` scratch | `8.75 KiB` (`8,960 B`) | **`-18.6%`** | unchanged | median `-0.56%` (fallback path) | **safe fallback** | `0-bit` exact |
+| **Arm 2** | Gated `direct_l1` (`arch_gen >= 15`) | **`2.00 KiB` (`2,048 B`)** | **`-81.4%`** | **`0`** | **`18/18` wins (`+5.63% .. +26.78%`, med `+16.3%`)** | cliff: `-10.78%`, `-36.84%`, `-46.29%` (auto-fallback to Arm 1) | `0-bit` exact |
+
+### 4. `v0.2.3` 3D MoE `O(1)` Lazy Decay & `plan_memory()` 4-Scale M4 Calibration
+
+| 3D MoE Case (`8` cosine steps, `beta=0.95`, `wd=0.05`) | Peak / Active | Pre-flush Sleep `0-bit` | `wd_err` vs Analytic (`0.995508`) | `double_flush` | `lazy` / `eager` ms/step | Speedup |
+| :--- | ---: | :---: | ---: | :--- | ---: | ---: |
+| `[8, 512, 512]` (`auto`) | **`1.4493x`** (`<= 1.50`) | `true` | **`0.00166`** (`<= 0.002`) | `1 -> 0` (`0-bit`) | `33.93` / `41.341` | **`1.218x`** |
+| `[64, 512, 512]` (`k_cur=8 < E`) | **`1.327x`** (`<= 1.50`) | `true` | **`0.00166`** (`<= 0.002`) | `1 -> 0` (`0-bit`) | `109.337` / `111.531` | **`1.02x`** |
+
+*Honest BF16-SR drift note (`inactive_wd_only`): `eager` applies `8` consecutive Philox-7 BF16-SR roundings (`max_err = 0.011426`, `mean_err = 0.001473` vs analytic; `|lazy - eager| = 0.011719`), whereas `lazy` applies exact `float64` prefix `D_wd(0, 8)` with a single rounding on flush (`0.00166`).*
+
+| Preset (`plan_memory()`, `16,384` B page) | `emb_state_mode` | `persistent_bytes_exact` | Actual Persist (B) | Persist Err | `peak_bytes_estimated` | Actual Peak (B) | Peak Err | Underest. |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `500m` | `fp32` | `1,541,406,720` | `1,541,413,844` | **`-0.0005%`** | `2,594,652,160` | `2,548,047,178` | **`+1.829%`** | `false` |
+| `1.5b` | `fp32` | `4,353,556,480` | `4,353,563,268` | **`-0.0002%`** | `7,310,458,880` | `7,194,156,026` | **`+1.6166%`** | `false` |
+| `1.5b-emb` | `row_v_int8_m` | `5,061,607,424` | `5,061,614,212` | **`-0.0001%`** | `8,502,870,016` | `8,368,954,494` | **`+1.6001%`** | `false` |
+| `moe-switch` | `fp32` | `2,576,351,232` | `2,576,354,660` | **`-0.0001%`** | `4,327,342,080` | `4,267,707,893` | **`+1.3973%`** | `false` |
+
+## Verification Suite (`127/127` CPU + Z3, `43/43` Metal, `0` Skipped)
 
 ```bash
 ruff format --check src tests scripts
 ruff check src tests scripts
 python3 -B scripts/a2o_checkpatch.py --strict   # total=0 (A2O-E01..E09)
 python3 -B tests/cpu/contracts/test_no_tautological_mocks.py --plant-fault
-pytest tests/cpu/ -v -rs                        # 118/118 passed (incl. Z3, 0 skipped)
-pytest tests/metal/ -v -rs                      # 40/40 passed in 23.49s (0 warnings, 0 skipped)
+pytest tests/cpu/ -v -rs                        # 127/127 passed (incl. Z3, 0 skipped)
+pytest tests/metal/ -v -rs                      # 43/43 passed (0 warnings, 0 skipped)
 ```
 
 All golden SHA-256 vectors (`philox4x32_7`, `bf16_sr_special`, `muon_int8_ue8m0_edges`, `adamw_block128_nf4_dyn4`, `muon_step1_3x200`, `muon_step2_3x200`, `emb_rowv_golden`) remain **`0`-bit identical** between CPU oracle and live Apple M4 Metal 3.1 execution.

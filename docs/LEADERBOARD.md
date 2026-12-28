@@ -21,6 +21,8 @@ pip install "zipsr-mlx[cpp]"
 zipsr-mlx-build-ext
 zipsr-mlx-bench --backend cpp_ext --scales 500m,1.5b,moe-switch --cache-limit-mb 512 --emit-leaderboard-row
 zipsr-mlx-bench --backend cpp_ext --emb-state-mode lazy_row_v_int8_m --scales 1.5b-emb --cache-limit-mb 512 --emit-leaderboard-row
+# Zero-MLX static pre-flight memory plan (16 KiB Apple Silicon page aligned):
+zipsr-mlx-bench --plan-memory --scales 500m,1.5b,1.5b-emb,moe-switch
 # Add 3b-emb, 7b-emb, 14b, or 32b on >=32 GB / 64 GB / 128 GB unified-memory Macs
 ```
 
@@ -53,6 +55,30 @@ Measured on an **Apple Mac mini M4 (16.0 GiB, `applegpu_g16g`)** (`macOS 15.3.2`
 | `p1b_layerwise_optin` (`chunked_ce`) | 64 / 10 | `null` | `false` | 4.401 | **5.369** | **0.0** | 599.35 | 106.78 | 3.19 | `smoke_validation_curve` |
 | `p1a_two_stage` (`clip=1.0`, `gc`, `r3`) | 512 / 6 | 1.0 | `true` | 4.401 | 9.229 | **0.0** | **2,193.33** | **233.44** | `n/a` | `smoke_validation_curve` |
 | `p1b_layerwise_optin` (no `gc`) | 512 / 6 | `null` | `false` | 4.401 | **5.377** | **0.0** | 2,799.26 | 182.91 | 14.04 | `smoke_validation_curve` |
+
+## Apple M3+ Dynamic Caching `zipsr_bf16_syrk` 3-Arm M4 Ablation (`metal_architecture_gen = 16`)
+
+Independent hardware-mechanism verification inspired by [`ml-explore/mlx#5298`](https://github.com/ml-explore/mlx/issues/5298) (and `@zcbenz`'s public technical notes) — not an official Apple endorsement. Single SIMD-32 `Kernel 3v` already uses `0 B` `threadgroup` memory.
+
+| Arm | Kernel / Scratch Layout | Threadgroup Bytes | vs Arm 0 TG | L2-Resident Aligned (`<= 4096`, `18` shapes) | L2 Cliff (`k >= 8192`) | Parity |
+| :--- | :--- | ---: | ---: | :--- | :--- | :--- |
+| **Arm 0** | Baseline separate tiles | `10.75 KiB` | baseline | baseline | baseline | `0-bit` sym |
+| **Arm 1** | Universal `union` scratch | `8.75 KiB` | **`-18.6%`** | median `-0.56%` (fallback path) | **safe fallback** | `0-bit` exact |
+| **Arm 2** | Gated `direct_l1` (`arch_gen >= 15`) | **`2.00 KiB`** | **`-81.4%`** | **`18/18` wins (`+5.63% .. +26.78%`, med `+16.3%`)** | `-10.78%`, `-36.84%`, `-46.29%` (fallback to Arm 1) | `0-bit` exact |
+
+## `v0.2.3` 3D MoE `O(1)` Lazy Decay & `plan_memory()` 4-Scale M4 Calibration
+
+| 3D MoE Case (`8` cosine steps, `beta=0.95`, `wd=0.05`) | Peak / Active | `wd_err` vs Analytic (`0.995508`) | `double_flush` | `lazy` / `eager` ms/step | Speedup |
+| :--- | ---: | ---: | :--- | ---: | ---: |
+| `[8, 512, 512]` (`auto`) | **`1.4493x`** | **`0.00166`** | `1 -> 0` (`0-bit`) | `33.93` / `41.341` | **`1.218x`** |
+| `[64, 512, 512]` (`k_cur=8 < E`) | **`1.327x`** | **`0.00166`** | `1 -> 0` (`0-bit`) | `109.337` / `111.531` | **`1.02x`** |
+
+| Preset (`plan_memory()`, `16,384` B page) | `emb_state_mode` | `persistent_bytes_exact` | Actual Persist (B) | Persist Err | `peak_bytes_estimated` | Actual Peak (B) | Peak Err |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `500m` | `fp32` | `1,541,406,720` | `1,541,413,844` | **`-0.0005%`** | `2,594,652,160` | `2,548,047,178` | **`+1.829%`** |
+| `1.5b` | `fp32` | `4,353,556,480` | `4,353,563,268` | **`-0.0002%`** | `7,310,458,880` | `7,194,156,026` | **`+1.6166%`** |
+| `1.5b-emb` | `row_v_int8_m` | `5,061,607,424` | `5,061,614,212` | **`-0.0001%`** | `8,502,870,016` | `8,368,954,494` | **`+1.6001%`** |
+| `moe-switch` | `fp32` | `2,576,351,232` | `2,576,354,660` | **`-0.0001%`** | `4,327,342,080` | `4,267,707,893` | **`+1.3973%`** |
 
 ## Open Community Slots
 
