@@ -238,7 +238,7 @@ kernel void zipsr_muon_sparse_tile_bf16_sr_writeback_kernel<ushort>(
 // ============================================================================
 // 3D SwitchLinear MoE Indexed In-Place Writeback (count_e==0 skips PE -> WD only)
 // ============================================================================
-template <typename OrthoT>
+template <typename OrthoT, bool Windowed = false>
 kernel void zipsr_muon_indexed_wb_kernel(
     device const ushort* p_3d_in    [[buffer(0)]],
     device const OrthoT* o_win      [[buffer(1)]],
@@ -247,14 +247,25 @@ kernel void zipsr_muon_indexed_wb_kernel(
     device const uint* dims         [[buffer(4)]],
     device const float* fparams     [[buffer(5)]],
     device const uint* uparams      [[buffer(6)]],
-    uint gid                        [[thread_position_in_grid]]
+    uint local_tid                  [[thread_position_in_grid]]
 ) {
-    // dims: [E, mat_numel, total_numel]
+    // dims: [E, mat_numel, total_numel] or [E, mat_numel, total_numel, win_start_e, win_count_e]
+    uint mat_numel = dims[1];
     uint total = dims[2];
-    if (gid >= total) {
+    uint gid = local_tid;
+    if (Windowed) {
+        uint win_start = dims[3];
+        uint win_count = dims[4];
+        if (local_tid >= win_count * mat_numel) {
+            return;
+        }
+        gid = win_start * mat_numel + local_tid;
+        if (gid >= (win_start + win_count) * mat_numel || gid >= total) {
+            return;
+        }
+    } else if (gid >= total) {
         return;
     }
-    uint mat_numel = dims[1];
     uint e = gid / mat_numel;
     uint local_id = gid - e * mat_numel;
     int slot = expert_slot[e];
@@ -287,11 +298,19 @@ kernel void zipsr_muon_indexed_wb_kernel(
 }
 
 template [[host_name("zipsr_muon_indexed_wb_f32o")]]
-kernel void zipsr_muon_indexed_wb_kernel<float>(
+kernel void zipsr_muon_indexed_wb_kernel<float, false>(
     device const ushort*, device const float*, device const int*, device ushort*,
     device const uint*, device const float*, device const uint*, uint);
 template [[host_name("zipsr_muon_indexed_wb_bf16o")]]
-kernel void zipsr_muon_indexed_wb_kernel<ushort>(
+kernel void zipsr_muon_indexed_wb_kernel<ushort, false>(
+    device const ushort*, device const ushort*, device const int*, device ushort*,
+    device const uint*, device const float*, device const uint*, uint);
+template [[host_name("zipsr_muon_indexed_wb_win_f32o")]]
+kernel void zipsr_muon_indexed_wb_kernel<float, true>(
+    device const ushort*, device const float*, device const int*, device ushort*,
+    device const uint*, device const float*, device const uint*, uint);
+template [[host_name("zipsr_muon_indexed_wb_win_bf16o")]]
+kernel void zipsr_muon_indexed_wb_kernel<ushort, true>(
     device const ushort*, device const ushort*, device const int*, device ushort*,
     device const uint*, device const float*, device const uint*, uint);
 

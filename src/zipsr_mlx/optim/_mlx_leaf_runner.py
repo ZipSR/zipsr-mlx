@@ -233,3 +233,16 @@ def compute_updated_canon(
     if batch_entries:
         updated.update(dispatch_batch_entries(opt._ext, batch_entries, opt, ctx))
     return updated
+
+
+def apply_single_impl(
+    opt: Any, gradient: Any, parameter: Any, state: dict[str, Any], ctx: GraphStepContext, mx: Any
+) -> Any:
+    label = opt._single_leaf_ids.setdefault(id(state), f"_single_{len(opt._single_leaf_ids)}")
+    kp: KeyPath = (label,)
+    if has_restored_state(state):
+        meta = opt._build_restored_meta(kp, parameter, state)
+    else:
+        meta = opt._classify_leaf(kp, parameter, mx)
+        opt._allocate_leaf_state(meta, parameter, state, mx)
+    return opt._apply_leaf_with_meta(label, gradient, parameter, state, meta, ctx)

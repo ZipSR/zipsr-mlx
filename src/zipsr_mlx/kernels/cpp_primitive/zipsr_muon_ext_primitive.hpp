@@ -19,6 +19,8 @@ inline constexpr std::size_t kMuonIdxWbOutputCount = 1u;
 
 struct ZipSRMuonIdxWbConfig {
   bool bf16_ortho = false;
+  int win_start_e = 0;
+  int win_count_e = -1;
 };
 
 struct ZipSRBf16SyrkConfig {

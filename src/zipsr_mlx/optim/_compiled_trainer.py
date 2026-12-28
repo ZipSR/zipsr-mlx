@@ -16,28 +16,35 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import Any, Literal
 
-from ._emb_rowv_ops import _eval_scheduler
 from ._grad_clip_and_hook import (
     _clip_and_scale_grads,
     _clip_grads_only,
+    _TrainerCfg,
     _tree_scale,
+    build_override_arrays,
+    build_trainer_cfg,
+    gnorm_to_float,
+    read_current_step,
     step_layer_group_impl,
+    validate_overrides,
+)
+from ._grad_clip_and_hook import (
+    resolve_next_lr as _resolve_next_lr,
+)
+from ._grad_clip_and_hook import (
+    resolve_split_stages as _resolve_split_stages,
 )
 from ._shared import import_mx
 
-__all__ = ["_clip_grads_only", "build_compiled_trainer", "step_layer_group_impl"]
-
-
-@dataclass(frozen=True)
-class _TrainerCfg:
-    use_split: bool
-    use_clip: bool
-    use_scale: bool
-    base_scale: float
-    base_max_norm: float
+__all__ = [
+    "_clip_grads_only",
+    "_resolve_next_lr",
+    "_resolve_split_stages",
+    "build_compiled_trainer",
+    "step_layer_group_impl",
+]
 
 
 def _import_value_and_grad(model: Any, loss_fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -49,40 +56,6 @@ def _import_value_and_grad(model: Any, loss_fn: Callable[..., Any]) -> Callable[
         import mlx.core as mx
 
         return mx.value_and_grad(loss_fn)
-
-
-def _resolve_split_stages(
-    split_stages: bool | Literal["auto"],
-    max_grad_norm: float | None,
-    grad_scale: float | None,
-) -> bool:
-    if isinstance(split_stages, bool):
-        return split_stages
-    if split_stages == "auto":
-        return (max_grad_norm is not None) or (grad_scale is not None)
-    raise ValueError(f"split_stages must be 'auto', True, or False; got {split_stages!r}")
-
-
-def _resolve_next_lr(
-    opt: Any, cur_step_idx: int, lr_override: float | None, mx: Any | None = None
-) -> float:
-    if lr_override is not None:
-        return float(lr_override)
-    sched = opt._schedulers.get("learning_rate")
-    if callable(sched):
-        if mx is not None:
-            u64_dt = getattr(mx, "uint64", mx.uint32)
-            val = _eval_scheduler(sched, mx.array(int(cur_step_idx), u64_dt), mx)
-        else:
-            val = sched(int(cur_step_idx))
-        return float(val.item()) if hasattr(val, "item") else float(val)
-    cur = opt.learning_rate
-    return float(cur.item()) if hasattr(cur, "item") else float(cur)
-
-
-def _read_current_step(opt: Any) -> int:
-    st = opt.state.get("step", 0)
-    return int(st.item()) if hasattr(st, "item") else int(st)
 
 
 def _make_fwd_raw(
@@ -239,17 +212,6 @@ def _build_fused_step(
     return raw
 
 
-def _validate_overrides(
-    cfg: _TrainerCfg, scale_override: float | None, max_norm_override: float | None
-) -> None:
-    if scale_override is not None and not cfg.use_scale:
-        raise ValueError("scale_override requires grad_scale to be set at trainer build time.")
-    if max_norm_override is not None and not cfg.use_clip:
-        raise ValueError(
-            "max_norm_override requires max_grad_norm to be set at trainer build time."
-        )
-
-
 def _invoke_fwd(
     fwd_fn: Callable[..., Any],
     args: tuple[Any, ...],
@@ -288,39 +250,6 @@ def _invoke_fused(
         return loss, gnorm
     loss, gnorm = fused_fn(args, lr_arr, step_arr, sc_arr, mn_arr)
     return loss, gnorm
-
-
-def _build_override_arrays(
-    cfg: _TrainerCfg, scale_override: float | None, max_norm_override: float | None, mx: Any
-) -> tuple[Any | None, Any | None]:
-    sc = (
-        mx.array(cfg.base_scale if scale_override is None else float(scale_override), mx.float32)
-        if cfg.use_scale
-        else None
-    )
-    mn = (
-        mx.array(
-            cfg.base_max_norm if max_norm_override is None else float(max_norm_override),
-            mx.float32,
-        )
-        if cfg.use_clip
-        else None
-    )
-    return sc, mn
-
-
-def _build_trainer_cfg(
-    split_stages: bool | Literal["auto"],
-    max_grad_norm: float | None,
-    grad_scale: float | None,
-) -> _TrainerCfg:
-    return _TrainerCfg(
-        use_split=_resolve_split_stages(split_stages, max_grad_norm, grad_scale),
-        use_clip=max_grad_norm is not None,
-        use_scale=grad_scale is not None,
-        base_scale=1.0 if grad_scale is None else float(grad_scale),
-        base_max_norm=0.0 if max_grad_norm is None else float(max_grad_norm),
-    )
 
 
 def _model_state_ref(model: Any) -> Any:
@@ -369,12 +298,6 @@ def _make_step_runner(
     return _exec_fused
 
 
-def _gnorm_to_float(gnorm: Any | None) -> float | None:
-    if gnorm is None:
-        return None
-    return float(gnorm.item()) if hasattr(gnorm, "item") else float(gnorm)
-
-
 def build_compiled_trainer(
     opt: Any,
     model: Any,
@@ -387,7 +310,7 @@ def build_compiled_trainer(
     compile_opt_step: bool = True,
 ) -> Callable[..., tuple[Any, dict[str, Any]]]:
     """Build compiled trainer (single-graph fused when unclipped on 'auto', two-stage P1a else)."""
-    cfg = _build_trainer_cfg(split_stages, max_grad_norm, grad_scale)
+    cfg = build_trainer_cfg(split_stages, max_grad_norm, grad_scale)
     mx = import_mx()
     u64_dt = getattr(mx, "uint64", mx.uint32)
     opt.init(model.trainable_parameters())
@@ -398,7 +321,7 @@ def build_compiled_trainer(
     run_step = _make_step_runner(
         opt, model, loss_fn, mx, cfg, (compile_fwd_bwd, compile_opt_step), counts
     )
-    step_box = [_read_current_step(opt)]
+    step_box = [read_current_step(opt)]
 
     def _train_step(
         *args: Any,
@@ -406,18 +329,18 @@ def build_compiled_trainer(
         scale_override: float | None = None,
         max_norm_override: float | None = None,
     ) -> tuple[Any, dict[str, Any]]:
-        _validate_overrides(cfg, scale_override, max_norm_override)
+        validate_overrides(cfg, scale_override, max_norm_override)
         cur_step_idx = step_box[0]
         lr_val = _resolve_next_lr(opt, cur_step_idx, lr, mx)
         next_step = cur_step_idx + 1
         lr_step = (mx.array(lr_val, mx.float32), mx.array(next_step, u64_dt))
-        sc_mn = _build_override_arrays(cfg, scale_override, max_norm_override, mx)
+        sc_mn = build_override_arrays(cfg, scale_override, max_norm_override, mx)
         loss, gnorm = run_step(args, lr_step, sc_mn)
         step_box[0] = next_step
         meta = {
             "step": next_step,
             "lr": lr_val,
-            "grad_norm": _gnorm_to_float(gnorm),
+            "grad_norm": gnorm_to_float(gnorm),
             "split_stages": cfg.use_split,
             "compile_counts": dict(counts),
         }

@@ -252,7 +252,8 @@ def test_cpp_primitive_static_defects_d1_to_d8_closed() -> None:
     assert "struct ZipSRStaticConfig" in adamw_hpp
     assert "StepHyperParams" not in adamw_hpp and "StepHyperParams" not in all_cpp
     assert "output_shapes(" in adamw_hpp and "output_shapes(" in adamw_cpp
-    assert "mlx::core::metal::get_command_encoder(s)" in all_cpp
+    assert "mlx::core::metal::get_command_encoder(s)" in common_hpp
+    assert "get_metal_command_encoder(d, s)" in all_cpp
     assert "d.get_command_encoder(" not in all_cpp and "waitUntilCompleted" not in all_cpp
     assert "dladdr(" in metal_lib_cpp and 'd.get_library("zipsr_metal", ext_dir)' in metal_lib_cpp
     assert "std::call_once(" in metal_lib_cpp

@@ -12,14 +12,18 @@
 #include <vector>
 
 #include "mlx/array.h"
+#include "mlx/backend/metal/device.h"
 #include "mlx/stream.h"
 #include "zipsr_formal_guards.hpp"
 
-namespace mlx::core::metal {
-class Device;
-}
-
 namespace zipsr_mlx {
+
+inline mlx::core::metal::CommandEncoder& get_metal_command_encoder(
+    mlx::core::metal::Device& d,
+    const mlx::core::Stream& s) {
+  (void)d;
+  return mlx::core::metal::get_command_encoder(s);
+}
 
 using DonationPair = guards::DonationPair;
 

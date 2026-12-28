@@ -148,7 +148,7 @@ void ZipSREmbRowvDensePrimitive::eval_gpu(
   auto* lib = load_zipsr_metal_library(d, resolve_ext_dir());
   const char* kname = select_emb_rowv_kernel_name(cfg_.bf16_grad, all_donated, use_vec4);
   auto* kernel = get_cached_kernel(d, lib, kname);
-  auto& enc = mlx::core::metal::get_command_encoder(s);
+  auto& enc = get_metal_command_encoder(d, s);
   enc.set_compute_pipeline_state(kernel);
   enc.set_input_array(inputs[0], 0);
   enc.set_input_array(inputs[1], 1);

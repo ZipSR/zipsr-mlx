@@ -48,9 +48,18 @@ def _get_compiled_axpby_fn(mx: Any, w_dt: Any) -> Any:
 def _syrk_or_matmul(x: Any, *, tall: bool, ext: Any | None, mx: Any) -> Any:
     syrk_fn = getattr(ext, "zipsr_bf16_syrk", None) if ext is not None else None
     if callable(syrk_fn) and getattr(x, "dtype", None) == mx.bfloat16:
-        dims = mx.array([1, int(x.shape[0]), int(x.shape[1]), 1 if tall else 0], dtype=mx.uint32)
+        if len(x.shape) == 3:
+            dims = mx.array(
+                [int(x.shape[0]), int(x.shape[1]), int(x.shape[2]), 1 if tall else 0],
+                dtype=mx.uint32,
+            )
+        else:
+            dims = mx.array(
+                [1, int(x.shape[0]), int(x.shape[1]), 1 if tall else 0], dtype=mx.uint32
+            )
         return syrk_fn(x, dims, tall=tall)
-    return mx.matmul(x.T, x) if tall else mx.matmul(x, x.T)
+    xt = mx.swapaxes(x, -1, -2) if len(x.shape) == 3 else x.T
+    return mx.matmul(xt, x) if tall else mx.matmul(x, xt)
 
 
 def _get_compiled_pe_fn(
@@ -63,7 +72,8 @@ def _get_compiled_pe_fn(
 
     def _pe_core(x: Any) -> Any:
         for ak, bk, ck in coeffs:
-            gram = mx.matmul(x.T, x) if tall else mx.matmul(x, x.T)
+            xt = mx.swapaxes(x, -1, -2) if len(x.shape) == 3 else x.T
+            gram = mx.matmul(xt, x) if tall else mx.matmul(x, xt)
             g2 = mx.matmul(gram, gram)
             b_mat = (bk * gram.astype(mx.float32) + ck * g2.astype(mx.float32)).astype(w_dt)
             prod = mx.matmul(x, b_mat) if tall else mx.matmul(b_mat, x)
@@ -99,18 +109,13 @@ def _pe_syrk_step(
     tall: bool,
 ) -> Any:
     gram = syrk_fn(cur, dims_pair[0], tall=tall)
-    mx.eval(gram)
     g2 = syrk_fn(gram, dims_pair[1], tall=False)
-    mx.eval(g2)
     b_mat = axpby(mx.array(abc[1], mx.float32), gram, mx.array(abc[2], mx.float32), g2)
     del gram, g2
-    mx.eval(b_mat)
     prod = mx.matmul(cur, b_mat) if tall else mx.matmul(b_mat, cur)
     del b_mat
-    mx.eval(prod)
     nxt = axpby(mx.array(abc[0], mx.float32), cur, mx.array(1.0, mx.float32), prod)
     del cur, prod
-    mx.eval(nxt)
     return nxt
 
 
@@ -127,10 +132,13 @@ def _pe_iterate_syrk(
     if not (callable(syrk_fn) and w_dt == mx.bfloat16):
         return _pe_iterate(x, coeffs, w_dt, mx, tall=tall)
     axpby = _get_compiled_axpby_fn(mx, w_dt)
-    s_dim = int(x.shape[1]) if tall else int(x.shape[0])
+    batch = int(x.shape[0]) if len(x.shape) == 3 else 1
+    m_dim = int(x.shape[-2])
+    n_dim = int(x.shape[-1])
+    s_dim = n_dim if tall else m_dim
     dims_pair = (
-        mx.array([1, int(x.shape[0]), int(x.shape[1]), 1 if tall else 0], dtype=mx.uint32),
-        mx.array([1, s_dim, s_dim, 0], dtype=mx.uint32),
+        mx.array([batch, m_dim, n_dim, 1 if tall else 0], dtype=mx.uint32),
+        mx.array([batch, s_dim, s_dim, 0], dtype=mx.uint32),
     )
     cur = x
     del x

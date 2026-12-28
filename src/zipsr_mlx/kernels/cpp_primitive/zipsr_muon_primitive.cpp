@@ -122,7 +122,7 @@ void ZipSRMuonInt8Primitive::eval_gpu(
       ? (cfg_.bf16_grad ? "zipsr_muon_int8_ue8m0_norm_bf16g" : "zipsr_muon_int8_ue8m0_norm_f32g")
       : (cfg_.bf16_grad ? "zipsr_muon_int8_ue8m0_packed_bf16g" : "zipsr_muon_int8_ue8m0_packed_f32g");
   auto* kernel = get_cached_kernel(d, lib, kname);
-  auto& enc = mlx::core::metal::get_command_encoder(s);
+  auto& enc = get_metal_command_encoder(d, s);
   enc.set_compute_pipeline_state(kernel);
   enc.set_input_array(g_read, 0);
   enc.set_input_array(state_reads[0], 1);
@@ -192,7 +192,7 @@ void ZipSRMuonWritebackPrimitive::eval_gpu(
   const char* kname = cfg_.bf16_ortho ? "zipsr_muon_bf16_sr_wb_packed_bf16o"
                                       : "zipsr_muon_bf16_sr_wb_packed_f32o";
   auto* kernel = get_cached_kernel(d, lib, kname);
-  auto& enc = mlx::core::metal::get_command_encoder(s);
+  auto& enc = get_metal_command_encoder(d, s);
   enc.set_compute_pipeline_state(kernel);
   enc.set_input_array(p_read, 0);
   enc.set_input_array(o_read, 1);

@@ -13,7 +13,11 @@ from zipsr_mlx.core.constants import (
     POLAR_EXPRESS_COEFFS_BY_STEPS,
     resolve_polar_express_coeffs,
 )
-from zipsr_mlx.optim._muon_moe3d import is_muon_3d_moe_param
+from zipsr_mlx.optim._muon_moe3d import (
+    _resolve_chunk_args,
+    _resolve_moe_chunk_size,
+    is_muon_3d_moe_param,
+)
 from zipsr_mlx.optim.muon import ZipSRMuonConfig
 
 CPP_DIR = SRC_ROOT / "kernels" / "cpp_primitive"
@@ -110,3 +114,22 @@ def test_muon_moe3d_zero_item_sync() -> None:
     moe_src = (SRC_ROOT / "optim" / "_muon_moe3d.py").read_text(encoding="utf-8")
     code_lines = [ln for ln in moe_src.splitlines() if not ln.lstrip().startswith("#")]
     assert ".item(" not in "\n".join(code_lines).replace("zero .item()", "")
+
+
+def test_resolve_moe_chunk_size_and_arg_validation() -> None:
+    """Verify closed-form auto chunking, small-expert floor, overrides, and error guards."""
+    assert _resolve_moe_chunk_size((8, 512, 512), "auto") == 1
+    assert _resolve_moe_chunk_size((16, 512, 512), "auto") == 4
+    assert _resolve_moe_chunk_size((64, 512, 512), "auto") == 16
+    assert _resolve_moe_chunk_size((128, 512, 512), "auto") == 16
+    assert _resolve_moe_chunk_size((256, 512, 512), "auto") == 16
+    assert _resolve_moe_chunk_size((8, 1536, 1536), "auto") == 1
+    assert _resolve_moe_chunk_size((8, 512, 512), 4) == 4
+    assert _resolve_moe_chunk_size((8, 512, 512), 32) == 8
+    assert _resolve_chunk_args("auto", 4) == 4
+    assert _resolve_chunk_args(4, 4) == 4
+    for bad in (0, -2, True, "bad"):
+        with pytest.raises(ValueError):
+            _resolve_moe_chunk_size((8, 512, 512), bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Conflicting"):
+        _resolve_chunk_args(4, 8)

@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 from collections.abc import Callable
 from typing import Any
 
@@ -24,25 +23,25 @@ from ..core.policy import (
     StepScalars,
     ZipSRConfig,
     compute_cautious_min_phi,
-    compute_step_scalars,
     is_fp32_island,
     is_no_decay_param,
 )
+from ..core.policy import (
+    compute_step_scalars as compute_step_scalars,
+)
 from ..kernels.metal_dispatch import (
     build_adamw_dims_seed_flags,
-    build_adamw_fparams,
-    build_adamw_step_u,
     launch_adamw_block128,
 )
 from ._adamw_helpers import (
-    _append_updates,
-    _clear_group_grads,
     _group_cautious_exempt,
-    _group_no_decay,
     _pop_chunk_with_grads,
     _StepContext,
     _validate_cached_fp32_state,
     _validate_cached_q_state,
+    build_step_ctx_impl,
+    run_island_chunk_impl,
+    run_trunk_chunk_impl,
 )
 from ._shared import (
     SMALL_ISLAND_MAX_NUMEL,
@@ -51,7 +50,6 @@ from ._shared import (
     get_compiled_fp32_step,
     group_tied_params,
     import_mlx_utils,
-    make_fp32_scalar_tuples,
     run_fp32_split_4x1_step,
     stable_param_seed,
     sum_tied_grads,
@@ -321,83 +319,15 @@ class ZipSRAdamW:
     def _run_trunk_chunk(
         self, model: Any, batch: list[Any], grads: Any, consume_grads: bool, ctx: _StepContext
     ) -> None:
-        for paths, param, grad in batch:
-            self._validate_zipsr_leaf(paths[0], param, grad, ctx.mx)
-        eval_bufs: list[Any] = []
-        new_states: list[tuple[str, tuple[Any, Any, Any, Any]]] = []
-        updates: list[tuple[str, Any]] = []
-        while batch:
-            paths, param, grad = batch.pop(0)
-            if consume_grads:
-                _clear_group_grads(paths, grads)
-            no_decay = _group_no_decay(paths, tuple(param.shape))
-            p_new, q_st = self._launch_zipsr_leaf(
-                paths[0],
-                param,
-                grad,
-                ctx.step_bc,
-                ctx.sc_nodecay if no_decay else ctx.sc,
-                ctx.mx,
-                fparams=ctx.fparams_nodecay if no_decay else ctx.fparams_decay,
-                step_u=ctx.step_u_pair[1 if paths[0] not in self.q_state else 0],
-            )
-            eval_bufs.extend((p_new, *q_st))
-            new_states.append((paths[0], q_st))
-            _append_updates(updates, paths, p_new)
-            del param, grad, p_new, q_st
-        ctx.mx.eval(*eval_bufs)
-        self.q_state.update(new_states)
-        model.update(ctx.tree_unflatten(updates))
+        run_trunk_chunk_impl(self, model, batch, grads, consume_grads, ctx)
 
     def _run_island_chunk(
         self, model: Any, batch: list[Any], grads: Any, consume_grads: bool, ctx: _StepContext
     ) -> None:
-        for paths, param, grad in batch:
-            self._validate_fp32_leaf(paths[0], param, grad, ctx.mx)
-        eval_bufs: list[Any] = []
-        new_states: list[tuple[str, tuple[Any, Any, Any]]] = []
-        updates: list[tuple[str, Any]] = []
-        while batch:
-            paths, param, grad = batch.pop(0)
-            self._record_fp16_if_fallback(paths, param, ctx)
-            if consume_grads:
-                _clear_group_grads(paths, grads)
-            sc_t = ctx.fp32_scalars[1 if _group_no_decay(paths, tuple(param.shape)) else 0]
-            use_caut = (
-                self._fp32_island_cautious
-                and self.config.use_cautious
-                and not _group_cautious_exempt(paths)
-            )
-            out = self._launch_fp32_leaf(paths[0], param, grad, sc_t, ctx.mx, use_cautious=use_caut)
-            eval_bufs.extend(out)
-            new_states.append((paths[0], (out[0], out[1], out[2])))
-            _append_updates(updates, paths, out[3])
-            del param, grad, out
-        ctx.mx.eval(*eval_bufs)
-        self.fp32_state.update(new_states)
-        model.update(ctx.tree_unflatten(updates))
+        run_island_chunk_impl(self, model, batch, grads, consume_grads, ctx)
 
     def _build_step_ctx(self, mx: Any, tree_unflatten: Any) -> _StepContext:
-        step_bc = self.step_num + 1
-        sc = compute_step_scalars(self.config, step_bc, lr_override=self._last_lr)
-        sc_nd = compute_step_scalars(
-            dataclasses.replace(self.config, weight_decay=0.0), step_bc, lr_override=self._last_lr
-        )
-        return _StepContext(
-            step_bc=step_bc,
-            sc=sc,
-            sc_nodecay=sc_nd,
-            fparams_decay=build_adamw_fparams(sc, self.config, mx),
-            fparams_nodecay=build_adamw_fparams(sc_nd, self.config, mx),
-            step_u_pair=(
-                build_adamw_step_u(step_bc, False, mx),
-                build_adamw_step_u(step_bc, True, mx),
-            ),
-            fp32_scalars=make_fp32_scalar_tuples(sc, mx),
-            fp16_paths=[],
-            mx=mx,
-            tree_unflatten=tree_unflatten,
-        )
+        return build_step_ctx_impl(self, mx, tree_unflatten)
 
     def step_model(
         self, model: Any, grads: Any, *, lr: float | None = None, consume_grads: bool = False

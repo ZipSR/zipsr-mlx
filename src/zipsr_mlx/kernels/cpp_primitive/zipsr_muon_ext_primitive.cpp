@@ -44,6 +44,15 @@ void validate_muon_idx_wb(
   if (slot.dtype() != mlx::core::int32 || slot.ndim() != 1 || slot.shape(0) != p_3d.shape(0)) {
     throw std::invalid_argument("expert_slot must be int32[E].");
   }
+  if (cfg.win_count_e >= 0) {
+    if (cfg.win_count_e == 0 || cfg.win_start_e < 0 ||
+        static_cast<std::int64_t>(cfg.win_start_e) + cfg.win_count_e > p_3d.shape(0)) {
+      throw std::invalid_argument("Invalid win_start_e/win_count_e for p_3d.");
+    }
+    if (inputs[3].dtype() != mlx::core::uint32 || inputs[3].size() < 5u) {
+      throw std::invalid_argument("Windowed muon_idx_wb dims must be uint32[5].");
+    }
+  }
   for (std::size_t k = 0u; k < kMuonIdxWbInputCount; ++k) {
     (void)require_row_contiguous(inputs[k], "muon_idx_wb_input");
   }
@@ -87,13 +96,16 @@ void ZipSRMuonIndexedWritebackPrimitive::eval_gpu(
   auto s = stream();
   auto& d = mlx::core::metal::device(s.device);
   mlx::core::array p_read = donate_or_allocate_output(inputs, 0u, outputs[0], s, d, &di);
+  const bool is_donated = (outputs[0].buffer().ptr() == p_read.buffer().ptr());
+  const bool use_windowed = is_donated && cfg_.win_count_e > 0;
 
   // Phase 2: bind & dispatch only.
   auto* lib = load_zipsr_metal_library(d, resolve_ext_dir());
-  const char* kname =
-      cfg_.bf16_ortho ? "zipsr_muon_indexed_wb_bf16o" : "zipsr_muon_indexed_wb_f32o";
+  const char* kname = use_windowed
+      ? (cfg_.bf16_ortho ? "zipsr_muon_indexed_wb_win_bf16o" : "zipsr_muon_indexed_wb_win_f32o")
+      : (cfg_.bf16_ortho ? "zipsr_muon_indexed_wb_bf16o" : "zipsr_muon_indexed_wb_f32o");
   auto* kernel = get_cached_kernel(d, lib, kname);
-  auto& enc = mlx::core::metal::get_command_encoder(s);
+  auto& enc = get_metal_command_encoder(d, s);
   enc.set_compute_pipeline_state(kernel);
   enc.set_input_array(p_read, 0);
   enc.set_input_array(inputs[1], 1);
@@ -103,14 +115,18 @@ void ZipSRMuonIndexedWritebackPrimitive::eval_gpu(
   enc.set_input_array(inputs[4], 5);
   enc.set_input_array(inputs[5], 6);
 
-  const std::size_t numel = inputs[0].size();
+  const std::size_t mat_numel =
+      static_cast<std::size_t>(inputs[0].shape(1)) * static_cast<std::size_t>(inputs[0].shape(2));
+  const std::size_t numel =
+      use_windowed ? (static_cast<std::size_t>(cfg_.win_count_e) * mat_numel) : inputs[0].size();
   const std::size_t tg = numel < 256u ? numel : 256u;
   enc.dispatch_threads(MTL::Size(numel, 1, 1), MTL::Size(tg, 1, 1));
 }
 
 bool ZipSRMuonIndexedWritebackPrimitive::is_equivalent(const mlx::core::Primitive& other) const {
   const auto* o = dynamic_cast<const ZipSRMuonIndexedWritebackPrimitive*>(&other);
-  return o != nullptr && cfg_.bf16_ortho == o->cfg_.bf16_ortho;
+  return o != nullptr && cfg_.bf16_ortho == o->cfg_.bf16_ortho &&
+         cfg_.win_start_e == o->cfg_.win_start_e && cfg_.win_count_e == o->cfg_.win_count_e;
 }
 
 std::vector<mlx::core::Shape> ZipSRMuonIndexedWritebackPrimitive::output_shapes(
@@ -139,7 +155,7 @@ void ZipSRBf16SyrkPrimitive::eval_gpu(
   auto& d = mlx::core::metal::device(s.device);
   auto* lib = load_zipsr_metal_library(d, resolve_ext_dir());
   auto* kernel = get_cached_kernel(d, lib, "zipsr_bf16_syrk");
-  auto& enc = mlx::core::metal::get_command_encoder(s);
+  auto& enc = get_metal_command_encoder(d, s);
   enc.set_compute_pipeline_state(kernel);
   enc.set_input_array(inputs[0], 0);
   enc.set_output_array(outputs[0], 1);

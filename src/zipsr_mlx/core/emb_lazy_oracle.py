@@ -272,3 +272,26 @@ def _flush_one_row_np(
     bufs[1][r] = np.float32(aw[2])
     bufs[2][r], bufs[3][r] = _quantize_m_row(aw[1], cols, n_blk)
     bufs[4][r] = np.uint32(target)
+
+
+def dedup_and_segment_sum_np(
+    token_ids: Any, grad_rows: Any, vocab_size: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Validate token bounds and aggregate duplicate token IDs in ascending order."""
+    ids_np = np.asarray(token_ids, dtype=np.int64).reshape(-1)
+    if ids_np.size == 0:
+        raise ValueError("token_ids must be non-empty for lazy_row_v_int8_m update.")
+    if int(ids_np.min()) < 0 or int(ids_np.max()) >= int(vocab_size):
+        raise ValueError(
+            f"token_id out of bounds for vocab_size={vocab_size}: "
+            f"min={int(ids_np.min())}, max={int(ids_np.max())}"
+        )
+    grads_np = np.asarray(grad_rows, dtype=np.float32)
+    if grads_np.ndim != 2 or grads_np.shape[0] != ids_np.size:
+        raise ValueError(
+            f"grad_rows shape {grads_np.shape} incompatible with {ids_np.size} token_ids."
+        )
+    uniq_ids, inv = np.unique(ids_np, return_inverse=True)
+    grad_sum = np.zeros((uniq_ids.size, grads_np.shape[1]), dtype=np.float32)
+    np.add.at(grad_sum, inv, grads_np)
+    return uniq_ids.astype(np.uint32), grad_sum

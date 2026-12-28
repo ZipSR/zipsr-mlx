@@ -23,6 +23,7 @@ from ..core.emb_lazy_oracle import (
     LazyEmbCoastSchedule,
     _exact_coast_step_fp64,
     _flush_one_row_np,
+    dedup_and_segment_sum_np,
     step_emb_rowv_lazy_cpu_ref,
 )
 from ..core.policy import ZipSRConfig, compute_step_scalars
@@ -45,26 +46,8 @@ def dedup_and_segment_sum_rows(
     mx: Any,
 ) -> tuple[Any, Any]:
     """Validate bounds and deterministically aggregate duplicate token IDs in ascending order."""
-    ids_np = np.asarray(token_ids, dtype=np.int64).reshape(-1)
-    if ids_np.size == 0:
-        raise ValueError("token_ids must be non-empty for lazy_row_v_int8_m update.")
-    if int(ids_np.min()) < 0 or int(ids_np.max()) >= int(vocab_size):
-        raise ValueError(
-            f"token_id out of bounds for vocab_size={vocab_size}: "
-            f"min={int(ids_np.min())}, max={int(ids_np.max())}"
-        )
-    grads_np = np.asarray(grad_rows, dtype=np.float32)
-    if grads_np.ndim != 2 or grads_np.shape[0] != ids_np.size:
-        raise ValueError(
-            f"grad_rows shape {grads_np.shape} incompatible with {ids_np.size} token_ids."
-        )
-    uniq_ids, inv = np.unique(ids_np, return_inverse=True)
-    grad_sum = np.zeros((uniq_ids.size, grads_np.shape[1]), dtype=np.float32)
-    np.add.at(grad_sum, inv, grads_np)
-    return (
-        mx.array(uniq_ids.astype(np.uint32), dtype=mx.uint32),
-        mx.array(grad_sum, dtype=mx.float32),
-    )
+    uniq_ids, grad_sum = dedup_and_segment_sum_np(token_ids, grad_rows, vocab_size)
+    return mx.array(uniq_ids, dtype=mx.uint32), mx.array(grad_sum, dtype=mx.float32)
 
 
 def allocate_emb_lazy_state(parameter: Any, state: dict[str, Any], mx: Any) -> None:

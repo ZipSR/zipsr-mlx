@@ -137,7 +137,7 @@ void ZipSREmbRowvLazyPrimitive::eval_gpu(
 
   // Phase 2: bind & dispatch only.
   auto* lib = load_zipsr_metal_library(d, resolve_ext_dir());
-  auto& enc = mlx::core::metal::get_command_encoder(s);
+  auto& enc = get_metal_command_encoder(d, s);
   if (!all_donated) {
     auto* k_copy = get_cached_kernel(d, lib, "zipsr_copy_u8");
     const auto& dmap = cfg_.flush_only ? kEmbLazyFlushDonationMap : kEmbLazyDonationMap;

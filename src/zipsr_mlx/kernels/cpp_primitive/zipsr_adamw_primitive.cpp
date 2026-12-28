@@ -222,7 +222,7 @@ void ZipSRInplaceStepPrimitive::eval_gpu(
   auto& d = mlx::core::metal::device(s.device);
   PreparedAdamWLeaf leaf = prepare_adamw_leaf_buffers(inputs, 0u, outputs, 0u, s, d);
   auto* lib = load_zipsr_metal_library(d, resolve_ext_dir());
-  auto& enc = mlx::core::metal::get_command_encoder(s);
+  auto& enc = get_metal_command_encoder(d, s);
   bind_and_dispatch_adamw_leaf(leaf, outputs, 0u, cfg_, d, enc, lib);
 }
 

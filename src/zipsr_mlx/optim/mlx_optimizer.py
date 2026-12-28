@@ -51,6 +51,7 @@ from ._mlx_leaf_runner import (
     alias_strs,
     allocate_leaf_state,
     apply_leaf_with_meta,
+    apply_single_impl,
     build_restored_meta,
     cache_trunk_dims,
     classify_leaf,
@@ -374,14 +375,7 @@ class ZipSRAdamWMLX(_OptimizerBase):
         mx = import_mx()
         self.state["step"] = self.step + mx.array(1, dtype=getattr(mx, "uint64", mx.uint32))
         ctx = build_graph_step_ctx(self.step, self.learning_rate, self.config, mx)
-        label = self._single_leaf_ids.setdefault(id(state), f"_single_{len(self._single_leaf_ids)}")
-        kp: KeyPath = (label,)
-        if has_restored_state(state):
-            meta = self._build_restored_meta(kp, parameter, state)
-        else:
-            meta = self._classify_leaf(kp, parameter, mx)
-            self._allocate_leaf_state(meta, parameter, state, mx)
-        res = self._apply_leaf_with_meta(label, gradient, parameter, state, meta, ctx)
+        res = apply_single_impl(self, gradient, parameter, state, ctx, mx)
         if ctx.fp16_paths and not self._warned_fp16:
             self._warned_fp16 = True
             emit_fp16_warning(ctx.fp16_paths, owner="ZipSRAdamWMLX")

@@ -757,8 +757,8 @@ kernel void zipsr_adamw_nf4_dyn4_step_vec4_kernel(
 
     float4 mp = float4(0.0f), vp = float4(0.0f);
     if (is_first == 0u) {
-        uint mp0 = uint(mq_in[pair0]), mp1 = uint(mq_in[pair1]);
-        uint vp0 = uint(vq_in[pair0]), vp1 = uint(vq_in[pair1]);
+        uint mp01 = uint(reinterpret_cast<device const ushort*>(mq_in)[vec_idx]), mp0 = mp01 & 0xFFu, mp1 = mp01 >> 8u;
+        uint vp01 = uint(reinterpret_cast<device const ushort*>(vq_in)[vec_idx]), vp0 = vp01 & 0xFFu, vp1 = vp01 >> 8u;
         mp = float4(
             NF4_LEVELS[mp0 & 0xFu] * ms_prev,
             NF4_LEVELS[(mp0 >> 4u) & 0xFu] * ms_prev,
@@ -788,14 +788,9 @@ kernel void zipsr_adamw_nf4_dyn4_step_vec4_kernel(
     simdgroup_barrier(mem_flags::mem_device);
     if ((lr_wd_host == 0.0f) && cold_all) {
         reinterpret_cast<device ushort4*>(p_out)[vec_idx] = pv;
-        mq_out[pair0] = uchar(0x77u);
-        mq_out[pair1] = uchar(0x77u);
-        vq_out[pair0] = uchar(0x00u);
-        vq_out[pair1] = uchar(0x00u);
-        if (tid == 0u) {
-            ms_out[blk_id] = GUARDED_ABSMAX_EPS;
-            vs_out[blk_id] = GUARDED_ABSMAX_EPS;
-        }
+        reinterpret_cast<device ushort*>(mq_out)[vec_idx] = ushort(0x7777u);
+        reinterpret_cast<device ushort*>(vq_out)[vec_idx] = ushort(0x0000u);
+        if (tid == 0u) { ms_out[blk_id] = GUARDED_ABSMAX_EPS; vs_out[blk_id] = GUARDED_ABSMAX_EPS; }
         return;
     }
     if (use_cautious != 0u) {
@@ -803,36 +798,23 @@ kernel void zipsr_adamw_nf4_dyn4_step_vec4_kernel(
         upd.x = a0 ? (upd.x / phi) : 0.0f; upd.y = a1 ? (upd.y / phi) : 0.0f;
         upd.z = a2 ? (upd.z / phi) : 0.0f; upd.w = a3 ? (upd.w / phi) : 0.0f;
     }
-
-    float lm = ((m.x != m.x) || (m.y != m.y) || (m.z != m.z) || (m.w != m.w)) ? NAN
-               : max(max(fabs(m.x), fabs(m.y)), max(fabs(m.z), fabs(m.w)));
-    float lv = ((v_pos.x != v_pos.x) || (v_pos.y != v_pos.y) || (v_pos.z != v_pos.z) || (v_pos.w != v_pos.w)) ? NAN
-               : max(max(v_pos.x, v_pos.y), max(v_pos.z, v_pos.w));
+    float lm = ((m.x != m.x) || (m.y != m.y) || (m.z != m.z) || (m.w != m.w)) ? NAN : max(max(fabs(m.x), fabs(m.y)), max(fabs(m.z), fabs(m.w)));
+    float lv = ((v_pos.x != v_pos.x) || (v_pos.y != v_pos.y) || (v_pos.z != v_pos.z) || (v_pos.w != v_pos.w)) ? NAN : max(max(v_pos.x, v_pos.y), max(v_pos.z, v_pos.w));
     float blk_m = simd_any(lm != lm) ? NAN : simd_max(lm);
     float blk_v = simd_any(lv != lv) ? NAN : simd_max(lv);
     float m_sc_new = (blk_m != blk_m) ? NAN : clamp(blk_m, GUARDED_ABSMAX_EPS, FP32_MAX_VAL);
     float v_sc_new = (blk_v != blk_v) ? NAN : clamp(blk_v, GUARDED_ABSMAX_EPS, FP32_MAX_VAL);
-    float inv_m_sc = 1.0f / m_sc_new;
-    float inv_v_sc = 1.0f / v_sc_new;
-    float scale_sqrt_bc2 = sqrt(v_sc_new) * inv_sqrt_bc2;
-    float inv_scale_sqrt_bc2 = 1.0f / max(scale_sqrt_bc2, 1e-30f);
-
-    uint4 r0 = (n_rounds == 7u)
-        ? philox4x32_7_unrolled(seed_lo, seed_hi, pair0, 0u, step_lo, step_hi)
-        : philox4x32_7(seed_lo, seed_hi, pair0, 0u, step_lo, step_hi, n_rounds);
-    uint4 r1 = (n_rounds == 7u)
-        ? philox4x32_7_unrolled(seed_lo, seed_hi, pair1, 0u, step_lo, step_hi)
-        : philox4x32_7(seed_lo, seed_hi, pair1, 0u, step_lo, step_hi, n_rounds);
+    float inv_m_sc = 1.0f / m_sc_new, inv_v_sc = 1.0f / v_sc_new;
+    float scale_sqrt_bc2 = sqrt(v_sc_new) * inv_sqrt_bc2, inv_scale_sqrt_bc2 = 1.0f / max(scale_sqrt_bc2, 1e-30f);
+    uint4 r0 = (n_rounds == 7u) ? philox4x32_7_unrolled(seed_lo, seed_hi, pair0, 0u, step_lo, step_hi) : philox4x32_7(seed_lo, seed_hi, pair0, 0u, step_lo, step_hi, n_rounds);
+    uint4 r1 = (n_rounds == 7u) ? philox4x32_7_unrolled(seed_lo, seed_hi, pair1, 0u, step_lo, step_hi) : philox4x32_7(seed_lo, seed_hi, pair1, 0u, step_lo, step_hi, n_rounds);
     float4 w = float4(bf16_u16_to_fp32(pv.x), bf16_u16_to_fp32(pv.y), bf16_u16_to_fp32(pv.z), bf16_u16_to_fp32(pv.w));
     float4 w_dec = w - lr_wd_host * w;
     float4 w_ideal = (lr != 0.0f) ? (w_dec - lr * upd) : w_dec;
-
     uint qm0, qm1, qm2, qm3;
     if (m_nf4_sr == 0u) {
-        qm0 = quantize_nf4_rtn_code(m.x, inv_m_sc);
-        qm1 = quantize_nf4_rtn_code(m.y, inv_m_sc);
-        qm2 = quantize_nf4_rtn_code(m.z, inv_m_sc);
-        qm3 = quantize_nf4_rtn_code(m.w, inv_m_sc);
+        qm0 = quantize_nf4_rtn_code(m.x, inv_m_sc); qm1 = quantize_nf4_rtn_code(m.y, inv_m_sc);
+        qm2 = quantize_nf4_rtn_code(m.z, inv_m_sc); qm3 = quantize_nf4_rtn_code(m.w, inv_m_sc);
     } else {
         qm0 = quantize_nf4_sr_code(m.x, inv_m_sc, float(r0.w & 0xFFFFu) * 1.52587890625e-05f);
         qm1 = quantize_nf4_sr_code(m.y, inv_m_sc, float((r0.w >> 16u) & 0xFFFFu) * 1.52587890625e-05f);
@@ -843,21 +825,13 @@ kernel void zipsr_adamw_nf4_dyn4_step_vec4_kernel(
     uint qv1 = dyn4_sr_quant_nodiv(v_pos.y, sqrt_v.y, inv_den.y, v_sc_new, inv_v_sc, scale_sqrt_bc2, inv_scale_sqrt_bc2, eps, float((r0.z >> 8u) & 0xFFFFFFu) * 5.960464477539063e-08f);
     uint qv2 = dyn4_sr_quant_nodiv(v_pos.z, sqrt_v.z, inv_den.z, v_sc_new, inv_v_sc, scale_sqrt_bc2, inv_scale_sqrt_bc2, eps, float((r1.y >> 8u) & 0xFFFFFFu) * 5.960464477539063e-08f);
     uint qv3 = dyn4_sr_quant_nodiv(v_pos.w, sqrt_v.w, inv_den.w, v_sc_new, inv_v_sc, scale_sqrt_bc2, inv_scale_sqrt_bc2, eps, float((r1.z >> 8u) & 0xFFFFFFu) * 5.960464477539063e-08f);
-
     reinterpret_cast<device ushort4*>(p_out)[vec_idx] = ushort4(
-        fp32_to_bf16_sr_u16(w_ideal.x, r0.x & 0xFFFFu),
-        fp32_to_bf16_sr_u16(w_ideal.y, (r0.x >> 16u) & 0xFFFFu),
-        fp32_to_bf16_sr_u16(w_ideal.z, r1.x & 0xFFFFu),
-        fp32_to_bf16_sr_u16(w_ideal.w, (r1.x >> 16u) & 0xFFFFu)
+        fp32_to_bf16_sr_u16(w_ideal.x, r0.x & 0xFFFFu), fp32_to_bf16_sr_u16(w_ideal.y, (r0.x >> 16u) & 0xFFFFu),
+        fp32_to_bf16_sr_u16(w_ideal.z, r1.x & 0xFFFFu), fp32_to_bf16_sr_u16(w_ideal.w, (r1.x >> 16u) & 0xFFFFu)
     );
-    mq_out[pair0] = uchar((qm0 & 0xFu) | ((qm1 & 0xFu) << 4u));
-    mq_out[pair1] = uchar((qm2 & 0xFu) | ((qm3 & 0xFu) << 4u));
-    vq_out[pair0] = uchar((qv0 & 0xFu) | ((qv1 & 0xFu) << 4u));
-    vq_out[pair1] = uchar((qv2 & 0xFu) | ((qv3 & 0xFu) << 4u));
-    if (tid == 0u) {
-        ms_out[blk_id] = m_sc_new;
-        vs_out[blk_id] = v_sc_new;
-    }
+    reinterpret_cast<device ushort*>(mq_out)[vec_idx] = ushort(((qm0 & 0xFu) | ((qm1 & 0xFu) << 4u)) | (((qm2 & 0xFu) | ((qm3 & 0xFu) << 4u)) << 8u));
+    reinterpret_cast<device ushort*>(vq_out)[vec_idx] = ushort(((qv0 & 0xFu) | ((qv1 & 0xFu) << 4u)) | (((qv2 & 0xFu) | ((qv3 & 0xFu) << 4u)) << 8u));
+    if (tid == 0u) { ms_out[blk_id] = m_sc_new; vs_out[blk_id] = v_sc_new; }
 }
 
 template [[host_name("zipsr_adamw_nf4_dyn4_step_vec4_f32g")]]

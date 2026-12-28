@@ -15,8 +15,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 
+from ._emb_rowv_ops import _eval_scheduler
 from ._mlx_graph import (
     build_graph_step_ctx,
     build_update_tree,
@@ -117,3 +119,96 @@ def step_layer_group_impl(
     ctx = build_graph_step_ctx(step_arr, lr_arr, opt.config, mx)
     updated = _apply_group_leaves(opt, layer_params, eff_grads, ctx, mx)
     return build_update_tree(layer_params, (), opt._alias_to_canonical, updated)
+
+
+@dataclass(frozen=True)
+class _TrainerCfg:
+    use_split: bool
+    use_clip: bool
+    use_scale: bool
+    base_scale: float
+    base_max_norm: float
+
+
+def resolve_split_stages(
+    split_stages: bool | Literal["auto"],
+    max_grad_norm: float | None,
+    grad_scale: float | None,
+) -> bool:
+    if isinstance(split_stages, bool):
+        return split_stages
+    if split_stages == "auto":
+        return (max_grad_norm is not None) or (grad_scale is not None)
+    raise ValueError(f"split_stages must be 'auto', True, or False; got {split_stages!r}")
+
+
+def resolve_next_lr(
+    opt: Any, cur_step_idx: int, lr_override: float | None, mx: Any | None = None
+) -> float:
+    if lr_override is not None:
+        return float(lr_override)
+    sched = opt._schedulers.get("learning_rate")
+    if callable(sched):
+        if mx is not None:
+            u64_dt = getattr(mx, "uint64", mx.uint32)
+            val = _eval_scheduler(sched, mx.array(int(cur_step_idx), u64_dt), mx)
+        else:
+            val = sched(int(cur_step_idx))
+        return float(val.item()) if hasattr(val, "item") else float(val)
+    cur = opt.learning_rate
+    return float(cur.item()) if hasattr(cur, "item") else float(cur)
+
+
+def read_current_step(opt: Any) -> int:
+    st = opt.state.get("step", 0)
+    return int(st.item()) if hasattr(st, "item") else int(st)
+
+
+def validate_overrides(
+    cfg: _TrainerCfg, scale_override: float | None, max_norm_override: float | None
+) -> None:
+    if scale_override is not None and not cfg.use_scale:
+        raise ValueError("scale_override requires grad_scale to be set at trainer build time.")
+    if max_norm_override is not None and not cfg.use_clip:
+        raise ValueError(
+            "max_norm_override requires max_grad_norm to be set at trainer build time."
+        )
+
+
+def build_override_arrays(
+    cfg: _TrainerCfg, scale_override: float | None, max_norm_override: float | None, mx: Any
+) -> tuple[Any | None, Any | None]:
+    sc = (
+        mx.array(cfg.base_scale if scale_override is None else float(scale_override), mx.float32)
+        if cfg.use_scale
+        else None
+    )
+    mn = (
+        mx.array(
+            cfg.base_max_norm if max_norm_override is None else float(max_norm_override),
+            mx.float32,
+        )
+        if cfg.use_clip
+        else None
+    )
+    return sc, mn
+
+
+def build_trainer_cfg(
+    split_stages: bool | Literal["auto"],
+    max_grad_norm: float | None,
+    grad_scale: float | None,
+) -> _TrainerCfg:
+    return _TrainerCfg(
+        use_split=resolve_split_stages(split_stages, max_grad_norm, grad_scale),
+        use_clip=max_grad_norm is not None,
+        use_scale=grad_scale is not None,
+        base_scale=1.0 if grad_scale is None else float(grad_scale),
+        base_max_norm=0.0 if max_grad_norm is None else float(max_grad_norm),
+    )
+
+
+def gnorm_to_float(gnorm: Any | None) -> float | None:
+    if gnorm is None:
+        return None
+    return float(gnorm.item()) if hasattr(gnorm, "item") else float(gnorm)

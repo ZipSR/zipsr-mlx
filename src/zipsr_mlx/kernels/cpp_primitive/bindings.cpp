@@ -135,13 +135,16 @@ NB_MODULE(zipsr_mlx_ext, m) {
          const mlx::core::array& dims,
          const mlx::core::array& fparams,
          const mlx::core::array& uparams,
-         bool bf16_ortho) {
+         bool bf16_ortho,
+         int win_start_e,
+         int win_count_e) {
         return zipsr_mlx::zipsr_muon_indexed_writeback(
             p_3d, o_win, expert_slot, dims, fparams, uparams,
-            zipsr_mlx::ZipSRMuonIdxWbConfig{bf16_ortho});
+            zipsr_mlx::ZipSRMuonIdxWbConfig{bf16_ortho, win_start_e, win_count_e});
       },
       nb::arg("p_3d"), nb::arg("o_win"), nb::arg("expert_slot"), nb::arg("dims"),
-      nb::arg("fparams"), nb::arg("uparams"), nb::arg("bf16_ortho") = false);
+      nb::arg("fparams"), nb::arg("uparams"), nb::arg("bf16_ortho") = false,
+      nb::arg("win_start_e") = 0, nb::arg("win_count_e") = -1);
 
   m.def(
       "zipsr_bf16_syrk",

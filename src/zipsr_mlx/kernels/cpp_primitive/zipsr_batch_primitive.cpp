@@ -68,7 +68,7 @@ void ZipSRBatchInplaceStepPrimitive::eval_gpu(
 
   // Phase 2: bind & dispatch only (zero donation/allocation inside Phase 2).
   auto* lib = load_zipsr_metal_library(d, resolve_ext_dir());
-  auto& enc = mlx::core::metal::get_command_encoder(s);
+  auto& enc = get_metal_command_encoder(d, s);
   MTL::ComputePipelineState* last_pso = nullptr;
   if (all_chunk_disjoint || max_leaf_numel < kAdamWConcurrentMaxNumel) {
     mlx::core::metal::CommandEncoder::ConcurrentContext concurrent(enc);
