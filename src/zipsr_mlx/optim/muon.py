@@ -23,7 +23,11 @@ from typing import Any
 import numpy as np
 
 from ..core.arch_tokens import MUON_EXCLUDED_SEGMENTS, MUON_EXCLUDED_SUFFIXES
-from ..core.constants import NS5_COEFFS, POLAR_EXPRESS_COEFFS
+from ..core.constants import (
+    NS5_COEFFS,
+    POLAR_EXPRESS_COEFFS,
+    resolve_polar_express_coeffs,
+)
 from ..core.policy import (
     FP32IslandFn,
     _is_conv_3d_path,
@@ -33,10 +37,15 @@ from ..core.policy import (
     is_no_decay_param,
 )  # fmt: skip
 from ..kernels._ext_loader import try_load_cpp_extension
+from ._muon_moe3d import is_muon_3d_moe_param, step_muon_moe3d_param
+from ._muon_pe_ops import (
+    _pe_iterate_syrk,
+    _syrk_or_matmul,
+    apply_normuon_post_ortho,
+    polar_express_ortho,
+)
 from ._muon_sparse_tile import (
-    VALID_ORTHO_PRECONDS,
     apply_sparse_normuon_post_ortho,
-    aurora_polar_express_run,
     compute_muon_memory_bytes,
     dispatch_muon_bf16_writeback,
     dispatch_muon_int8,
@@ -49,7 +58,6 @@ from ._muon_sparse_tile import (
     writeback_muon_sparse_tile,
 )  # fmt: skip
 from ._muon_sparse_tile import muon_param_seed as _muon_param_seed
-from ._muon_sparse_tile import resolve_work_dtype as _resolve_work_dtype
 from ._shared import (
     emit_fp16_warning as _emit_fp16_warning,
 )  # fmt: skip
@@ -135,6 +143,8 @@ def _validate_muon_config(cfg: ZipSRMuonConfig) -> None:
         raise ValueError(f"Unsupported seed_mode: {cfg.seed_mode!r}")
     if cfg.n_rounds < 1:
         raise ValueError(f"n_rounds must be >= 1, got {cfg.n_rounds}")
+    if cfg.ortho_method == "polar_express" and cfg.ortho_steps < 5:
+        resolve_polar_express_coeffs(cfg.polar_express_variant, cfg.ortho_steps)
     validate_sta_muon_config(cfg)
 
 
@@ -151,101 +161,6 @@ def is_muon_2d_param(paths: list[str], shape: tuple[int, ...]) -> bool:
         if any(_segment_matches(s, _MUON_EXCLUDED_SEGMENTS, _MUON_EXCLUDED_SUFFIXES) for s in segs):
             return False
     return True
-
-
-_PE_COMPILE_CACHE: dict[tuple[int, str, tuple[tuple[float, float, float], ...]], Any] = {}
-
-
-def _get_compiled_pe_fn(mx: Any, coeffs: tuple[tuple[float, float, float], ...], w_dt: Any) -> Any:
-    key = (id(mx), str(w_dt), coeffs)
-    cached = _PE_COMPILE_CACHE.get(key)
-    if cached is not None:
-        return cached
-
-    def _pe_core(x: Any) -> Any:
-        for ak, bk, ck in coeffs:
-            gram = mx.matmul(x, x.T)
-            g2 = mx.matmul(gram, gram)
-            b_mat = (bk * gram.astype(mx.float32) + ck * g2.astype(mx.float32)).astype(w_dt)
-            x = (ak * x.astype(mx.float32) + mx.matmul(b_mat, x).astype(mx.float32)).astype(w_dt)
-        return x
-
-    compile_fn = getattr(mx, "compile", None)
-    fn = compile_fn(_pe_core, shapeless=False) if callable(compile_fn) else _pe_core
-    _PE_COMPILE_CACHE[key] = fn
-    return fn
-
-
-def _pe_iterate(x: Any, coeffs: tuple[tuple[float, float, float], ...], w_dt: Any, mx: Any) -> Any:
-    """Run Polar Express iterations in one compiled graph with zero inner mx.eval calls."""
-    return _get_compiled_pe_fn(mx, coeffs, w_dt)(x)
-
-
-def polar_express_ortho(
-    u: Any,
-    *,
-    variant: str = "nanochat_prebaked_1p02",
-    steps: int = 5,
-    work_dtype: str | Any = "bfloat16",
-    ortho_method: str = "polar_express",
-    ortho_precond: str = "none",
-) -> Any:
-    """Orthogonalize 2D matrix via Polar Express or NS-5 (optional Aurora precond)."""
-    mx = _import_mlx_utils()[0]
-    if len(u.shape) != 2 or ortho_method not in ("polar_express", "ns5"):
-        raise ValueError(f"Invalid shape={u.shape} or ortho_method={ortho_method!r}")
-    if variant not in POLAR_EXPRESS_COEFFS or not (1 <= steps <= 5):
-        raise ValueError(f"Invalid variant={variant!r} or steps={steps}")
-    if ortho_precond not in VALID_ORTHO_PRECONDS:
-        raise ValueError(f"Unsupported ortho_precond: {ortho_precond!r}")
-    w_dt = _resolve_work_dtype(work_dtype, mx)
-    if getattr(u, "dtype", None) == getattr(mx, "float16", object()):
-        raise ValueError("Polar Express forbids float16 input; cast to bfloat16 or float32.")
-    coeffs = (
-        POLAR_EXPRESS_COEFFS[variant][:steps]
-        if ortho_method == "polar_express"
-        else (_NS5_COEFFS,) * steps
-    )
-    if ortho_precond == "aurora_diag":
-        return aurora_polar_express_run(u, coeffs, w_dt, ortho_method, _pe_iterate, mx)
-    tall = int(u.shape[0]) > int(u.shape[1])
-    x32 = (u.T if tall else u).astype(mx.float32)
-    eps, mult = (1e-6, 1.01) if ortho_method == "polar_express" else (1e-7, 1.0)
-    x = (x32 / (mx.sqrt(mx.sum(x32 * x32)) * mult + eps)).astype(w_dt)
-    mx.eval(x)
-    del x32
-    out = _pe_iterate(x, coeffs, w_dt, mx)
-    res = mx.contiguous(out.T) if (tall and hasattr(mx, "contiguous")) else (out.T if tall else out)
-    mx.eval(res)
-    return res
-
-
-def apply_normuon_post_ortho(
-    o_t: Any,
-    v_prev: Any | None,
-    *,
-    beta2: float = 0.95,
-    eps: float = 1e-10,
-    v_dtype: str = "float32",
-) -> tuple[Any, Any]:
-    """Post-ortho NorMuon row normalization (single-pass row-variance scaling, Frobenius-exact)."""
-    mx = _import_mlx_utils()[0]
-    cols = float(o_t.shape[-1])
-    v_mean = mx.mean(o_t.astype(mx.float32) ** 2, axis=-1, keepdims=True)
-    mx.eval(v_mean)
-    v_new = (
-        (1.0 - beta2) * v_mean
-        if v_prev is None
-        else (beta2 * v_prev.astype(mx.float32) + (1.0 - beta2) * v_mean)
-    )
-    row_s = 1.0 / (mx.sqrt(v_new) + eps)
-    v_norm = mx.sqrt(mx.sum(v_mean) * cols)
-    hat_norm = mx.sqrt(mx.sum(v_mean * (row_s * row_s)) * cols)
-    eff_s = row_s * (v_norm / (hat_norm + eps))
-    o_out = (o_t.astype(mx.float32) * eff_s).astype(o_t.dtype)
-    v_out = v_new.astype(mx.float32 if v_dtype == "float32" else mx.bfloat16)
-    mx.eval(o_out, v_out)
-    return o_out, v_out
 
 
 def _writeback_muon_param(
@@ -273,7 +188,11 @@ def _partition_muon_aux(
     muon_g: list[tuple[list[str], Any]] = []
     aux_g: list[tuple[list[str], Any]] = []
     for paths, param in raw_groups:
-        (muon_g if is_muon_2d_param(paths, tuple(param.shape)) else aux_g).append((paths, param))
+        sh = tuple(param.shape)
+        if is_muon_2d_param(paths, sh) or is_muon_3d_moe_param(paths, sh):
+            muon_g.append((paths, param))
+        else:
+            aux_g.append((paths, param))
     return muon_g, aux_g
 
 
@@ -442,64 +361,275 @@ class ZipSRMuon:
             self.normuon_v[name] = v_out
         return self._write_sparse_subtile(name, p, o_sub, (r_lut, c_lut), step_bc, lr_f, mx)
 
-    def _step_muon_param(
-        self, name: str, p: Any, g: Any, step_bc: int, lr_f: float, mx: Any
+    def _detach_and_writeback(
+        self,
+        name: str,
+        p_box: list[Any],
+        o_t: Any,
+        step_bc: int,
+        lr_f: float,
+        mx: Any,
+        model: Any | None,
+        paths: list[str] | None,
+        tree_unflatten: Any | None,
     ) -> Any:
-        if getattr(mx, "float16", object()) in (p.dtype, g.dtype):
-            raise ValueError(f"ZipSRMuon param {name!r} forbids float16; cast to bfloat16/float32.")
-        cfg, shape = self.config, (int(p.shape[0]), int(p.shape[1]))
-        is_first, mq_in, ms_in = self._pop_momentum(name, shape, mx)
+        p_dt = p_box[0].dtype
+        if model is not None and paths and tree_unflatten is not None:
+            model.update(tree_unflatten([(pt, mx.zeros((0,), dtype=p_dt)) for pt in paths]))
+        p_new = _writeback_muon_param(
+            name, p_box.pop(), o_t, self.config, step_bc, lr_f, mx, ext=self._ext
+        )
+        del o_t
+        mx.eval(p_new)
+        return p_new
+
+    def _run_norm_sq_pe(self, upd_box: list[Any], sq_box: list[Any], tall: bool, mx: Any) -> Any:
+        cfg = self.config
+        coeffs = (
+            resolve_polar_express_coeffs(cfg.polar_express_variant, cfg.ortho_steps)
+            if cfg.ortho_method == "polar_express"
+            else (_NS5_COEFFS,) * cfg.ortho_steps
+        )
+        eps = 1e-6 if cfg.ortho_method == "polar_express" else 1e-7
+        upd_bf16 = upd_box.pop()
+        blk_sq = sq_box.pop()
+        if cfg.ortho_method == "polar_express" and cfg.ortho_steps < 5:
+            g0_f = _syrk_or_matmul(upd_bf16, tall=tall, ext=self._ext, mx=mx).astype(mx.float32)
+            inv_s = (1.0 / (mx.power(mx.sum(g0_f * g0_f), 0.25) + eps)).astype(mx.bfloat16)
+            del g0_f
+        else:
+            mult = (
+                1.0
+                if cfg.polar_express_variant.endswith("_1p02")
+                else (1.01 if cfg.ortho_method == "polar_express" else 1.0)
+            )
+            inv_s = (1.0 / (mx.sqrt(mx.sum(blk_sq)) * mult + eps)).astype(mx.bfloat16)
+        x = upd_bf16 * inv_s
+        del upd_bf16, blk_sq
+        mx.eval(x)
+        return _pe_iterate_syrk(x, coeffs, mx.bfloat16, mx, self._ext, tall=tall)
+
+    def _dispatch_muon_momentum_and_ortho(
+        self, name: str, g: Any, mq_box: list[Any], ms_box: list[Any],
+        shape: tuple[int, int], nbytes: int, fast_syrk: bool, is_first: bool, mx: Any,
+    ) -> tuple[Any, Any, Any, bool]:  # fmt: skip
+        cfg = self.config
+        if fast_syrk:
+            mq_out, ms_out, upd_b, blk_sq = dispatch_muon_int8(
+                name, g, mq_box.pop(), ms_box.pop(), cfg, is_first, mx, self._ext,
+                return_norm_sq=True,
+            )  # fmt: skip
+            mx.eval(mq_out, ms_out, upd_b, blk_sq)
+            self.muon_state[name], self._muon_weight_bytes[name] = (mq_out, ms_out), nbytes
+            upd_box, sq_box = [upd_b], [blk_sq]
+            del upd_b, blk_sq
+            o_t = self._run_norm_sq_pe(upd_box, sq_box, shape[0] > shape[1], mx)
+            return mq_out, ms_out, o_t, False
         mq_out, ms_out, upd_u16 = dispatch_muon_int8(
-            name, g, mq_in, ms_in, cfg, is_first, mx, self._ext
+            name, g, mq_box.pop(), ms_box.pop(), cfg, is_first, mx, self._ext
         )
         mx.eval(mq_out, ms_out, upd_u16)
-        del mq_in, ms_in
-        self.muon_state[name], self._muon_weight_bytes[name] = (mq_out, ms_out), int(p.nbytes)
+        self.muon_state[name], self._muon_weight_bytes[name] = (mq_out, ms_out), nbytes
         if is_sparse_tile_eligible(
             name, shape, ffn_only=cfg.sparse_tile_ffn_only, frac=cfg.sparse_tile_frac
         ):
-            p_new = self._step_muon_sparse_tile(name, p, upd_u16, step_bc, lr_f, mx)
-            mx.eval(p_new)
-            return p_new
-        upd_u16 = upd_u16.view(mx.bfloat16)
+            return mq_out, ms_out, upd_u16, True
         o_t = polar_express_ortho(
-            upd_u16, variant=cfg.polar_express_variant,
-            steps=cfg.ortho_steps, work_dtype=cfg.work_dtype,
-            ortho_method=cfg.ortho_method, ortho_precond=cfg.ortho_precond,
+            upd_u16.view(mx.bfloat16), variant=cfg.polar_express_variant, steps=cfg.ortho_steps,
+            work_dtype=cfg.work_dtype, ortho_method=cfg.ortho_method, ortho_precond=cfg.ortho_precond,
         )  # fmt: skip
         del upd_u16
-        o_t = self._eval_and_normuon(name, mq_out, ms_out, o_t, mx)
-        p_new = _writeback_muon_param(name, p, o_t, cfg, step_bc, lr_f, mx, ext=self._ext)
-        del o_t
-        mx.eval(p_new)
+        return mq_out, ms_out, o_t, False
+
+    def _pop_momentum_boxes(
+        self, name: str, shape: tuple[int, int], mx: Any
+    ) -> tuple[bool, list[Any], list[Any]]:
+        is_first, mq_in, ms_in = self._pop_momentum(name, shape, mx)
+        return is_first, [mq_in], [ms_in]
+
+    def _step_muon_param_box(
+        self, name: str, p_box: list[Any], g: Any, step_bc: int, lr_f: float, mx: Any,
+        *, model: Any | None = None, paths: list[str] | None = None, tree_unflatten: Any | None = None,
+    ) -> Any:  # fmt: skip
+        if getattr(mx, "float16", object()) in (p_box[0].dtype, g.dtype):
+            raise ValueError(f"ZipSRMuon param {name!r} forbids float16; cast to bfloat16/float32.")
+        shape = (int(p_box[0].shape[0]), int(p_box[0].shape[1]))
+        is_first, mq_box, ms_box = self._pop_momentum_boxes(name, shape, mx)
+        mq_out, ms_out, payload, is_sparse = self._dispatch_muon_momentum_and_ortho(
+            name, g, mq_box, ms_box, shape, int(p_box[0].nbytes),
+            self._can_use_fast_syrk(name, shape), is_first, mx,
+        )  # fmt: skip
+        if is_sparse:
+            p_new = self._step_muon_sparse_tile(name, p_box.pop(), payload, step_bc, lr_f, mx)
+            mx.eval(p_new)
+            return p_new
+        return self._detach_and_writeback(
+            name, p_box, self._eval_and_normuon(name, mq_out, ms_out, payload, mx),
+            step_bc, lr_f, mx, model, paths, tree_unflatten,
+        )  # fmt: skip
+
+    def _can_use_fast_syrk(self, name: str, shape: tuple[int, int]) -> bool:
+        cfg = self.config
+        return (
+            self._ext is not None
+            and cfg.ortho_precond == "none"
+            and cfg.work_dtype == "bfloat16"
+            and not is_sparse_tile_eligible(
+                name, shape, ffn_only=cfg.sparse_tile_ffn_only, frac=cfg.sparse_tile_frac
+            )
+        )
+
+    def _step_muon_param(
+        self,
+        name: str,
+        p: Any,
+        g: Any,
+        step_bc: int,
+        lr_f: float,
+        mx: Any,
+        *,
+        model: Any | None = None,
+        paths: list[str] | None = None,
+        tree_unflatten: Any | None = None,
+    ) -> Any:
+        p_box = [p]
+        del p
+        return self._step_muon_param_box(
+            name, p_box, g, step_bc, lr_f, mx,
+            model=model, paths=paths, tree_unflatten=tree_unflatten,
+        )  # fmt: skip
+
+    def _step_muon_group_one(
+        self,
+        model: Any,
+        paths: list[str],
+        p_box: list[Any],
+        grad: Any,
+        step_bc: int,
+        mx: Any,
+        tree_unflatten: Any,
+        expert_counts: Any | None,
+    ) -> Any:
+        if len(p_box[0].shape) != 3:
+            return self._step_muon_param_box(
+                paths[0],
+                p_box,
+                grad,
+                step_bc,
+                self._last_lr,
+                mx,
+                model=model,
+                paths=paths,
+                tree_unflatten=tree_unflatten,
+            )
+        mq_in, ms_in = self.muon_state.pop(paths[0], (None, None))
+        mq_box, ms_box = [mq_in], [ms_in]
+        del mq_in, ms_in
+        ec = expert_counts.get(paths[0]) if isinstance(expert_counts, dict) else expert_counts
+        p_dt = p_box[0].dtype
+        model.update(tree_unflatten([(pt, mx.zeros((0,), dtype=p_dt)) for pt in paths]))
+        p_new, mq_out, ms_out = step_muon_moe3d_param(
+            paths[0],
+            p_box.pop(),
+            grad,
+            mq_box.pop(),
+            ms_box.pop(),
+            expert_counts=ec,
+            cfg=self.config,
+            step_bc=step_bc,
+            lr_f=self._last_lr,
+            mx=mx,
+            ext=self._ext,
+        )
+        self.muon_state[paths[0]] = (mq_out, ms_out)
+        self._muon_weight_bytes[paths[0]] = int(p_new.nbytes)
+        mx.eval(p_new, mq_out, ms_out)
         return p_new
 
     def _run_muon_groups(
         self, model: Any, muon_g: list[tuple[list[str], Any]],
         flat_g: dict[str, Any], step_bc: int, mx: Any, tree_unflatten: Any,
+        *, expert_counts: Any | None = None,
     ) -> None:  # fmt: skip
         while muon_g:
             paths, param = muon_g.pop(0)
-            if (grad := _sum_tied_grads(paths, flat_g, mx)) is not None:
-                p_new = self._step_muon_param(paths[0], param, grad, step_bc, self._last_lr, mx)
-                model.update(tree_unflatten([(path, p_new) for path in paths]))
-                del grad, p_new
+            grad = _sum_tied_grads(paths, flat_g, mx)
+            if grad is None:
+                del param
+                continue
+            p_box = [param]
             del param
+            p_new = self._step_muon_group_one(
+                model, paths, p_box, grad, step_bc, mx, tree_unflatten, expert_counts
+            )
+            model.update(tree_unflatten([(path, p_new) for path in paths]))
+            del grad, p_new
 
     def step_model(
-        self, model: Any, grads: Any, *, lr: float | None = None, aux_lr: float | None = None
+        self,
+        model: Any,
+        grads: Any,
+        *,
+        lr: float | None = None,
+        aux_lr: float | None = None,
+        expert_counts: dict[str, Any] | Any | None = None,
     ) -> float:
-        """Execute one hybrid step: Muon 2D trunk per-leaf + ZipSRAdamW auxiliary params."""
+        """Execute one hybrid step: Muon 2D/3D-MoE trunk + ZipSRAdamW auxiliary params."""
         mx, tree_flatten, tree_unflatten = _import_mlx_utils()
         self._last_lr = self._resolve_lr(self.step_num, lr)
         flat_g = dict(tree_flatten(grads))
         muon_g, aux_g = _partition_muon_aux(
             _group_tied_params(list(tree_flatten(model.trainable_parameters())))
         )
-        self._run_muon_groups(model, muon_g, flat_g, self.step_num + 1, mx, tree_unflatten)
+        self._run_muon_groups(
+            model,
+            muon_g,
+            flat_g,
+            self.step_num + 1,
+            mx,
+            tree_unflatten,
+            expert_counts=expert_counts,
+        )
         _run_aux_groups(model, self.aux_optimizer, aux_g, flat_g, aux_lr, mx, tree_unflatten)
         self.step_num += 1
         return self._last_lr
+
+    # mlx.optimizers.Optimizer protocol methods (for mlx_lm.tuner.trainer compatibility).
+    def init(self, parameters: Any) -> None:
+        """Initialize optimizer state skeleton matching MLX Optimizer protocol."""
+        del parameters
+
+    def update(self, model: Any, gradients: Any) -> None:
+        """MLX Optimizer protocol update entrypoint delegating to step_model."""
+        self.step_model(model, gradients)
+
+    def apply_gradients(self, gradients: Any, model: Any) -> Any:
+        """MLX Optimizer protocol apply_gradients (returns updated model parameters)."""
+        self.step_model(model, gradients)
+        return model.parameters() if hasattr(model, "parameters") else model
+
+    @property
+    def step(self) -> Any:
+        mx = _import_mlx_utils()[0]
+        return mx.array(self.step_num, dtype=getattr(mx, "uint64", mx.uint32))
+
+    @property
+    def state(self) -> dict[str, Any]:
+        return {
+            "step": self.step,
+            "learning_rate": self._last_lr,
+            "muon_state": self.muon_state,
+            "normuon_v": self.normuon_v,
+        }
+
+    @state.setter
+    def state(self, val: dict[str, Any]) -> None:
+        st = val.get("step", self.step_num)
+        self.step_num = int(st.item()) if hasattr(st, "item") else int(st)
+        if "muon_state" in val:
+            self.muon_state = dict(val["muon_state"])
+        if "normuon_v" in val:
+            self.normuon_v = dict(val["normuon_v"])
 
     def memory_summary(self) -> dict[str, Any]:
         """Exact shape-derived byte accounting (never hardcodes 0.003 B/p)."""

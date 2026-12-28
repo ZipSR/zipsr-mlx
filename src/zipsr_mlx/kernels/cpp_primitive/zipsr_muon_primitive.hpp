@@ -15,6 +15,7 @@ namespace zipsr_mlx {
 
 struct ZipSRMuonInt8Config {
   bool bf16_grad = false;
+  bool return_norm_sq = false;
 };
 
 struct ZipSRMuonWbConfig {

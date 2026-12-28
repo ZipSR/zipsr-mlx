@@ -221,3 +221,32 @@ POLAR_EXPRESS_COEFFS: dict[str, tuple[tuple[float, float, float], ...]] = {
     ),
 }
 NS5_COEFFS: tuple[float, float, float] = (3.4445, -4.7750, 2.0315)
+
+# Independently refitted Schatten-4 Remez coefficients for steps < 5 (never slice 5-step tables).
+# Only step counts that pass the 512x256 high-rank ||O^T O - I||_2 <= 0.25 gate (incl. all-BF16 RTN)
+# are registered: smooth_knee_8bit_1p02 s4 worst=0.207176 (PASS); s3 worst=1.297456 (REJECTED).
+POLAR_EXPRESS_COEFFS_BY_STEPS: dict[tuple[str, int], tuple[tuple[float, float, float], ...]] = {
+    ("smooth_knee_8bit_1p02", 4): (
+        (4.15417607648586, -11.754520463747907, 8.365951000278892),
+        (4.134576219218343, -11.616435848972795, 8.36578486693424),
+        (3.883542744279056, -9.731746157241062, 6.759449771364237),
+        (3.360317015355637, -5.486462731234994, 3.1935975884284513),
+    ),
+}
+
+
+def resolve_polar_express_coeffs(
+    variant: str, steps: int
+) -> tuple[tuple[float, float, float], ...]:
+    """Return validated Polar Express coefficients without silently truncating 5-step Remez tables."""
+    if variant not in POLAR_EXPRESS_COEFFS:
+        raise ValueError(f"Unsupported polar_express_variant: {variant!r}")
+    if steps == 5:
+        return POLAR_EXPRESS_COEFFS[variant]
+    key = (variant, int(steps))
+    if key in POLAR_EXPRESS_COEFFS_BY_STEPS:
+        return POLAR_EXPRESS_COEFFS_BY_STEPS[key]
+    raise ValueError(
+        f"No Schatten-4 refitted Polar Express coefficients registered for "
+        f"variant={variant!r}, steps={steps}; slicing 5-step Remez tables is forbidden."
+    )

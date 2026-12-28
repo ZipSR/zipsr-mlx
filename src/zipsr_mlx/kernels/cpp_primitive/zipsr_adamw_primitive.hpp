@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -32,6 +33,16 @@ struct ZipSRStaticConfig {
   uint32_t n_rounds = 7u;
 };
 
+struct PreparedAdamWLeaf {
+  std::array<mlx::core::array, kAdamWOutputCount> state_reads;
+  const mlx::core::array* g_read = nullptr;
+  const mlx::core::array* dims_read = nullptr;
+  const mlx::core::array* fparams_read = nullptr;
+  const mlx::core::array* step_u_read = nullptr;
+  std::size_t n_blocks = 0u;
+  bool use_vec4 = false;
+};
+
 std::size_t select_vec4_tg_size(std::size_t n_blocks) noexcept;
 
 void validate_adamw_eval_inputs(
@@ -40,6 +51,25 @@ void validate_adamw_eval_inputs(
     const std::vector<mlx::core::array>& outputs,
     std::size_t out_base,
     const ZipSRStaticConfig& cfg);
+
+PreparedAdamWLeaf prepare_adamw_leaf_buffers(
+    const std::vector<mlx::core::array>& inputs,
+    std::size_t in_base,
+    std::vector<mlx::core::array>& outputs,
+    std::size_t out_base,
+    const mlx::core::Stream& s,
+    mlx::core::metal::Device& d,
+    const BufferDisjointnessIndex* disjoint_index = nullptr);
+
+void bind_and_dispatch_adamw_leaf(
+    const PreparedAdamWLeaf& leaf,
+    std::vector<mlx::core::array>& outputs,
+    std::size_t out_base,
+    const ZipSRStaticConfig& cfg,
+    mlx::core::metal::Device& d,
+    mlx::core::metal::CommandEncoder& enc,
+    MTL::Library* lib,
+    MTL::ComputePipelineState** last_pso = nullptr);
 
 void encode_single_adamw_leaf(
     const std::vector<mlx::core::array>& inputs,

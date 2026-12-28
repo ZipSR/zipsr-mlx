@@ -47,7 +47,9 @@ nanobind_add_module(
   zipsr_adamw_primitive.cpp
   zipsr_batch_primitive.cpp
   zipsr_muon_primitive.cpp
+  zipsr_muon_ext_primitive.cpp
   zipsr_emb_rowv_primitive.cpp
+  zipsr_emb_lazy_primitive.cpp
   bindings.cpp
 )
 
@@ -83,6 +85,8 @@ if(APPLE)
   )
   target_link_libraries(zipsr_mlx_ext PRIVATE "-framework Metal" "-framework Foundation" objc)
   set(METAL_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../zipsr_metal.metal")
+  set(METAL_EXT_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../zipsr_metal_ext.metal")
+  set(METAL_BUNDLE "${CMAKE_CURRENT_BINARY_DIR}/zipsr_metal_bundle.metal")
   set(METAL_AIR "${CMAKE_CURRENT_BINARY_DIR}/zipsr_metal.air")
   set(METAL_LIB "$<TARGET_FILE_DIR:zipsr_mlx_ext>/zipsr_metal.metallib")
   set(METAL_COMPILE_FLAGS
@@ -110,9 +114,15 @@ if(APPLE)
   if(_ZIPSR_XCRUN_METAL_RC EQUAL 0 AND _ZIPSR_XCRUN_METALLIB_RC EQUAL 0)
     message(STATUS "ZipSR-MLX: Path A enabled (Xcode metal/metallib CLI found)")
     add_custom_command(
+      OUTPUT "${METAL_BUNDLE}"
+      COMMAND ${CMAKE_COMMAND} -E cat "${METAL_SRC}" "${METAL_EXT_SRC}" > "${METAL_BUNDLE}"
+      DEPENDS "${METAL_SRC}" "${METAL_EXT_SRC}"
+      COMMENT "Bundling zipsr_metal.metal + zipsr_metal_ext.metal"
+    )
+    add_custom_command(
       OUTPUT "${METAL_AIR}"
-      COMMAND xcrun -sdk macosx metal ${METAL_COMPILE_FLAGS} -c "${METAL_SRC}" -o "${METAL_AIR}"
-      DEPENDS "${METAL_SRC}"
+      COMMAND xcrun -sdk macosx metal ${METAL_COMPILE_FLAGS} -c "${METAL_BUNDLE}" -o "${METAL_AIR}"
+      DEPENDS "${METAL_BUNDLE}"
       COMMENT "Compiling Metal 3.1 AIR with -fmath-mode=safe -fmath-floating-point-functions=precise"
     )
     add_custom_command(
@@ -128,7 +138,8 @@ if(APPLE)
     add_custom_command(
       TARGET zipsr_mlx_ext POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E copy_if_different "${METAL_SRC}" "$<TARGET_FILE_DIR:zipsr_mlx_ext>/zipsr_metal.metal"
-      COMMENT "Copying zipsr_metal.metal for Path B runtime safe+precise compilation"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${METAL_EXT_SRC}" "$<TARGET_FILE_DIR:zipsr_mlx_ext>/zipsr_metal_ext.metal"
+      COMMENT "Copying zipsr_metal.metal and zipsr_metal_ext.metal for Path B runtime safe+precise compilation"
     )
   else()
     message(FATAL_ERROR "Xcode metal/metallib CLI unavailable and ZIPSR_ALLOW_RUNTIME_METAL_COMPILE=OFF")

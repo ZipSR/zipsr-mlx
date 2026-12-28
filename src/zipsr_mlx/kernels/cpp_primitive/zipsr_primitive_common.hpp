@@ -38,7 +38,7 @@ inline constexpr std::size_t kMuonWbInputCount = 5u;
 inline constexpr std::size_t kMuonWbOutputCount = 1u;
 inline constexpr std::size_t kEmbRowvInputCount = 8u;
 inline constexpr std::size_t kEmbRowvOutputCount = 4u;
-inline constexpr std::size_t kEmbRowvThreadgroupSize = 64u;
+inline constexpr std::size_t kEmbRowvThreadgroupSize = 32u;
 inline constexpr std::size_t kAppleSiliconPageBytes = guards::kAppleSiliconPageBytes;
 inline constexpr std::size_t kMaxKernelNumel = guards::kMaxKernelNumel;
 

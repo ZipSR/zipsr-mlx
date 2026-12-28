@@ -110,7 +110,7 @@ def _install_built_artifacts(build_dir: Path, target_dir: Path) -> list[Path]:
             dst = target_dir / src.name
             shutil.copy2(src, dst)
             installed.append(dst)
-        for asset in ("zipsr_metal.metallib", "zipsr_metal.metal"):
+        for asset in ("zipsr_metal.metallib", "zipsr_metal.metal", "zipsr_metal_ext.metal"):
             src_asset = build_dir / asset
             if src_asset.is_file():
                 dst_asset = target_dir / asset

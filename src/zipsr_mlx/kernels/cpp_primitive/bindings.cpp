@@ -8,14 +8,58 @@
 
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "zipsr_mlx_primitive.hpp"
 
+#ifndef ZIPSR_COMPILED_MLX_VERSION
+#define ZIPSR_COMPILED_MLX_VERSION "unknown"
+#endif
+
 namespace nb = nanobind;
 
+namespace {
+
+void verify_runtime_mlx_version_exact() {
+  const std::string compiled_ver = ZIPSR_COMPILED_MLX_VERSION;
+  if (compiled_ver.empty() || compiled_ver == "unknown") {
+    return;
+  }
+  std::string runtime_ver;
+  try {
+    nb::object mlx_mod = nb::module_::import_("mlx.core");
+    if (nb::hasattr(mlx_mod, "__version__")) {
+      runtime_ver = nb::cast<std::string>(nb::str(mlx_mod.attr("__version__")));
+    } else {
+      nb::object top_mod = nb::module_::import_("mlx");
+      if (nb::hasattr(top_mod, "__version__")) {
+        runtime_ver = nb::cast<std::string>(nb::str(top_mod.attr("__version__")));
+      }
+    }
+  } catch (const nb::python_error&) {
+    throw;
+  } catch (const std::exception& exc) {
+    const std::string msg =
+        std::string("zipsr_mlx_ext ABI guard failed importing mlx.__version__: ") + exc.what();
+    PyErr_SetString(PyExc_ImportError, msg.c_str());
+    throw nb::python_error();
+  }
+  if (runtime_ver != compiled_ver) {
+    const std::string msg =
+        "zipsr_mlx_ext compiled against mlx==" + compiled_ver +
+        " but runtime mlx==" + runtime_ver +
+        " (ABI mismatch); rebuild with `zipsr-mlx-build-ext`.";
+    PyErr_SetString(PyExc_ImportError, msg.c_str());
+    throw nb::python_error();
+  }
+}
+
+}  // namespace
+
 NB_MODULE(zipsr_mlx_ext, m) {
+  verify_runtime_mlx_version_exact();
   m.doc() = "Zero-CoW ZipSR-MLX C++26 Primitive extension (AdamW K3/K3v, Muon K2/K4, emb_rowv K5).";
 
   m.def(
@@ -73,12 +117,86 @@ NB_MODULE(zipsr_mlx_ext, m) {
          const mlx::core::array& dims,
          const mlx::core::array& fparams,
          const mlx::core::array& uparams,
-         bool bf16_grad) {
+         bool bf16_grad,
+         bool return_norm_sq) {
         return zipsr_mlx::zipsr_muon_int8_step(
-            g_in, mq_in, ms_in, dims, fparams, uparams, zipsr_mlx::ZipSRMuonInt8Config{bf16_grad});
+            g_in, mq_in, ms_in, dims, fparams, uparams,
+            zipsr_mlx::ZipSRMuonInt8Config{bf16_grad, return_norm_sq});
       },
       nb::arg("g_in"), nb::arg("mq_in"), nb::arg("ms_in"), nb::arg("dims"),
-      nb::arg("fparams"), nb::arg("uparams"), nb::arg("bf16_grad") = false);
+      nb::arg("fparams"), nb::arg("uparams"), nb::arg("bf16_grad") = false,
+      nb::arg("return_norm_sq") = false);
+
+  m.def(
+      "zipsr_muon_indexed_writeback",
+      [](const mlx::core::array& p_3d,
+         const mlx::core::array& o_win,
+         const mlx::core::array& expert_slot,
+         const mlx::core::array& dims,
+         const mlx::core::array& fparams,
+         const mlx::core::array& uparams,
+         bool bf16_ortho) {
+        return zipsr_mlx::zipsr_muon_indexed_writeback(
+            p_3d, o_win, expert_slot, dims, fparams, uparams,
+            zipsr_mlx::ZipSRMuonIdxWbConfig{bf16_ortho});
+      },
+      nb::arg("p_3d"), nb::arg("o_win"), nb::arg("expert_slot"), nb::arg("dims"),
+      nb::arg("fparams"), nb::arg("uparams"), nb::arg("bf16_ortho") = false);
+
+  m.def(
+      "zipsr_bf16_syrk",
+      [](const mlx::core::array& x_in, const mlx::core::array& dims, bool tall) {
+        return zipsr_mlx::zipsr_bf16_syrk(x_in, dims, zipsr_mlx::ZipSRBf16SyrkConfig{tall});
+      },
+      nb::arg("x_in"), nb::arg("dims"), nb::arg("tall") = false);
+
+  m.def(
+      "zipsr_emb_rowv_lazy_step",
+      [](const mlx::core::array& p_bf16,
+         const mlx::core::array& g_uniq,
+         const mlx::core::array& uniq_ids,
+         const mlx::core::array& v_row,
+         const mlx::core::array& m_q_i8,
+         const mlx::core::array& m_scale_i8,
+         const mlx::core::array& last_step,
+         const mlx::core::array& d_wd_tbl,
+         const mlx::core::array& alpha_tbl,
+         const mlx::core::array& b1_tbl,
+         const mlx::core::array& b2_tbl,
+         const mlx::core::array& dims_u,
+         const mlx::core::array& fparams,
+         bool bf16_grad,
+         int force_grid_mode) {
+        return zipsr_mlx::zipsr_emb_rowv_lazy_step(
+            p_bf16, g_uniq, uniq_ids, v_row, m_q_i8, m_scale_i8, last_step,
+            d_wd_tbl, alpha_tbl, b1_tbl, b2_tbl, dims_u, fparams,
+            zipsr_mlx::ZipSREmbLazyConfig{bf16_grad, false, force_grid_mode});
+      },
+      nb::arg("p_bf16"), nb::arg("g_uniq"), nb::arg("uniq_ids"), nb::arg("v_row"),
+      nb::arg("m_q_i8"), nb::arg("m_scale_i8"), nb::arg("last_step"), nb::arg("d_wd_tbl"),
+      nb::arg("alpha_tbl"), nb::arg("b1_tbl"), nb::arg("b2_tbl"), nb::arg("dims_u"),
+      nb::arg("fparams"), nb::arg("bf16_grad") = false, nb::arg("force_grid_mode") = 0);
+
+  m.def(
+      "zipsr_emb_rowv_lazy_flush",
+      [](const mlx::core::array& p_bf16,
+         const mlx::core::array& v_row,
+         const mlx::core::array& m_q_i8,
+         const mlx::core::array& m_scale_i8,
+         const mlx::core::array& last_step,
+         const mlx::core::array& d_wd_tbl,
+         const mlx::core::array& alpha_tbl,
+         const mlx::core::array& b1_tbl,
+         const mlx::core::array& b2_tbl,
+         const mlx::core::array& dims_u,
+         const mlx::core::array& fparams) {
+        return zipsr_mlx::zipsr_emb_rowv_lazy_flush(
+            p_bf16, v_row, m_q_i8, m_scale_i8, last_step,
+            d_wd_tbl, alpha_tbl, b1_tbl, b2_tbl, dims_u, fparams);
+      },
+      nb::arg("p_bf16"), nb::arg("v_row"), nb::arg("m_q_i8"), nb::arg("m_scale_i8"),
+      nb::arg("last_step"), nb::arg("d_wd_tbl"), nb::arg("alpha_tbl"), nb::arg("b1_tbl"),
+      nb::arg("b2_tbl"), nb::arg("dims_u"), nb::arg("fparams"));
 
   m.def(
       "zipsr_muon_writeback",

@@ -32,6 +32,12 @@ def _minor_tuple(ver: str) -> tuple[int, int] | None:
         return None
 
 
+def _warn_once(key: tuple[str, str], msg: str) -> None:
+    if key not in _WARNED_ABI_KEYS:
+        _WARNED_ABI_KEYS.add(key)
+        warnings.warn(msg, RuntimeWarning, stacklevel=3)
+
+
 def _check_mlx_abi(mod: Any, *, strict: bool) -> bool:
     compiled_fn = getattr(mod, "compiled_mlx_version", None)
     if not callable(compiled_fn):
@@ -45,20 +51,31 @@ def _check_mlx_abi(mod: Any, *, strict: bool) -> bool:
         runtime_ver = str(getattr(mx, "__version__", ""))
     except ImportError:
         return True
-    c_mm, r_mm = _minor_tuple(compiled_ver), _minor_tuple(runtime_ver)
-    if c_mm is None or r_mm is None or c_mm == r_mm:
+    if runtime_ver == compiled_ver:
         return True
     msg = (
         f"zipsr_mlx_ext compiled against mlx=={compiled_ver} but runtime mlx=={runtime_ver} "
-        "(minor version mismatch); rebuild with `zipsr-mlx-build-ext`."
+        "(ABI mismatch); rebuild with `zipsr-mlx-build-ext`."
     )
     if strict:
         raise RuntimeError(msg)
-    key = (compiled_ver, runtime_ver)
-    if key not in _WARNED_ABI_KEYS:
-        _WARNED_ABI_KEYS.add(key)
-        warnings.warn(msg, RuntimeWarning, stacklevel=3)
+    _warn_once((compiled_ver, runtime_ver), msg)
     return False
+
+
+def _is_abi_mismatch_error(exc: BaseException) -> bool:
+    text = f"{exc} {exc.__cause__ or ''}"
+    return "ABI mismatch" in text or "compiled against mlx==" in text
+
+
+def _handle_import_error(exc: BaseException, *, strict: bool) -> bool:
+    if not _is_abi_mismatch_error(exc):
+        return False
+    msg = str(exc.__cause__) if exc.__cause__ is not None else str(exc)
+    if strict:
+        raise RuntimeError(msg) from exc
+    _warn_once(("pyinit", msg), msg)
+    return True
 
 
 def try_load_cpp_extension(
@@ -66,7 +83,7 @@ def try_load_cpp_extension(
     strict: bool = False,
     required_symbols: tuple[str, ...] = ("zipsr_inplace_step",),
 ) -> Any | None:
-    """Load packaged or top-level zipsr_mlx_ext with MLX minor-version ABI guard."""
+    """Load packaged or top-level zipsr_mlx_ext with exact MLX version ABI guard."""
     mod: Any | None = None
     last_err: BaseException | None = None
     for mod_name in ("zipsr_mlx.kernels.zipsr_mlx_ext", "zipsr_mlx_ext"):
@@ -75,6 +92,8 @@ def try_load_cpp_extension(
             break
         except (ImportError, OSError) as exc:
             last_err = exc
+            if _handle_import_error(exc, strict=strict):
+                return None
     if mod is None:
         if strict:
             raise RuntimeError(

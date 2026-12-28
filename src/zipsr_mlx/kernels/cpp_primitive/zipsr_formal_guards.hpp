@@ -139,7 +139,7 @@ static_assert(threadgroup_bounds_ok(64u, kSimdWidth, 2u), "Kernel 2/3 64t x 2e b
 static_assert(vec4_multi_block_bounds_ok(32u, kSimdWidth), "Kernel 3v 32t (1 blk)");
 static_assert(vec4_multi_block_bounds_ok(128u, kSimdWidth), "Kernel 3v 128t (4 blk)");
 static_assert(vec4_multi_block_bounds_ok(256u, kSimdWidth), "Kernel 3v 256t (8 blk)");
-static_assert(threadgroup_bounds_ok(64u, kSimdWidth, 2u), "Kernel 5 emb_rowv 64t x 2e bounds");
+static_assert(vec4_multi_block_bounds_ok(32u, kSimdWidth), "Kernel 5 emb_rowv 32t (0 shared)");
 static_assert(buffer_slot_count_ok(14u), "Kernel 3 14/31 slots");
 static_assert(buffer_slot_count_ok(13u), "Kernel 2 13/31 static slots");
 static_assert(buffer_slot_count_ok(12u), "Kernel 4 12/31 static slots");

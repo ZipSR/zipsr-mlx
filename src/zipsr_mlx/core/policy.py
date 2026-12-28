@@ -40,7 +40,7 @@ from .arch_tokens import (
 
 FP32IslandFn = Callable[[str, tuple[int, ...]], bool | None]
 EMB_ROWV_BLOCK_C: int = 128
-SUPPORTED_EMB_STATE_MODES: tuple[str, ...] = ("fp32", "row_v_int8_m")
+SUPPORTED_EMB_STATE_MODES: tuple[str, ...] = ("fp32", "row_v_int8_m", "lazy_row_v_int8_m")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -261,8 +261,8 @@ def is_no_decay_param(name: str, shape: tuple[int, ...]) -> bool:
 
 
 def should_use_emb_rowv(path: str, shape: tuple[int, ...], cfg: ZipSRConfig) -> bool:
-    """Return True when a 2D token embedding weight should route to Mode A emb_rowv."""
-    if cfg.emb_state_mode != "row_v_int8_m":
+    """Return True when a 2D token embedding weight routes to Mode A/B emb_rowv."""
+    if cfg.emb_state_mode not in ("row_v_int8_m", "lazy_row_v_int8_m"):
         return False
     if len(shape) != 2 or shape[0] <= 0 or shape[1] <= 0:
         return False

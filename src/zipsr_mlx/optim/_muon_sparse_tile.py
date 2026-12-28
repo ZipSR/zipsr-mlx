@@ -375,9 +375,9 @@ def compute_muon_memory_bytes(
     }
 
 
-def _norm_pe_input(x32: Any, w_dt: Any, ortho_method: str, mx: Any) -> Any:
+def _norm_pe_input(x32: Any, w_dt: Any, ortho_method: str, mx: Any, *, variant: str = "") -> Any:
     eps = 1e-6 if ortho_method == "polar_express" else 1e-7
-    mult = 1.01 if ortho_method == "polar_express" else 1.0
+    mult = 1.0 if variant.endswith("_1p02") else (1.01 if ortho_method == "polar_express" else 1.0)
     x = (x32 / (mx.sqrt(mx.sum(x32 * x32)) * mult + eps)).astype(w_dt)
     mx.eval(x)
     return x
@@ -423,35 +423,62 @@ def resolve_work_dtype(work_dtype: str | Any, mx: Any) -> Any:
     raise ValueError(f"Unsupported Polar Express work_dtype: {work_dtype!r}")
 
 
-def dispatch_muon_int8(
-    name: str, g: Any, mq_in: Any, ms_in: Any, cfg: Any, is_first: bool, mx: Any, ext: Any | None
-) -> tuple[Any, Any, Any]:
+def _dispatch_muon_int8_ext(
+    ext: Any,
+    g: Any,
+    mq_in: Any,
+    ms_in: Any,
+    cfg: Any,
+    is_first: bool,
+    mx: Any,
+    return_norm_sq: bool,
+) -> tuple[Any, ...]:
     rows, cols = int(g.shape[0]), int(g.shape[1])
-    validate_numel_bounds(name, rows * cols, require_block128=False)
+    is_bf16_g = getattr(g, "dtype", None) == mx.bfloat16
+    outs = ext.zipsr_muon_int8_step(
+        g if is_bf16_g else g.astype(mx.float32),
+        mq_in,
+        ms_in,
+        mx.array([rows, cols, (cols + 127) // 128], dtype=mx.uint32),
+        mx.array([float(cfg.momentum), 1.0 - float(cfg.momentum)], dtype=mx.float32),
+        mx.array([1 if is_first else 0, 1 if cfg.nesterov else 0], dtype=mx.uint32),
+        bf16_grad=is_bf16_g,
+        return_norm_sq=return_norm_sq,
+    )
+    return (outs[0], outs[1], outs[2], outs[3]) if return_norm_sq else (outs[0], outs[1], outs[2])
+
+
+def dispatch_muon_int8(
+    name: str,
+    g: Any,
+    mq_in: Any,
+    ms_in: Any,
+    cfg: Any,
+    is_first: bool,
+    mx: Any,
+    ext: Any | None,
+    *,
+    return_norm_sq: bool = False,
+) -> tuple[Any, ...]:
+    validate_numel_bounds(name, int(g.shape[0]) * int(g.shape[1]), require_block128=False)
     if ext is not None:
-        is_bf16_g = getattr(g, "dtype", None) == mx.bfloat16
-        g_in = g if is_bf16_g else g.astype(mx.float32)
-        dims = mx.array([rows, cols, (cols + 127) // 128], dtype=mx.uint32)
-        fparams = mx.array([float(cfg.momentum), 1.0 - float(cfg.momentum)], dtype=mx.float32)
-        uparams = mx.array([1 if is_first else 0, 1 if cfg.nesterov else 0], dtype=mx.uint32)
-        outs = ext.zipsr_muon_int8_step(
-            g_in, mq_in, ms_in, dims, fparams, uparams, bf16_grad=is_bf16_g
-        )
-        return outs[0], outs[1], outs[2]
-    return launch_muon_int8(
+        return _dispatch_muon_int8_ext(ext, g, mq_in, ms_in, cfg, is_first, mx, return_norm_sq)
+    mq_out, ms_out, upd_u16 = launch_muon_int8(
         g, mq_in, ms_in, beta=cfg.momentum, is_first=is_first, nesterov=cfg.nesterov
     )
+    if return_norm_sq:
+        upd_b = upd_u16.view(mx.bfloat16)
+        return mq_out, ms_out, upd_b, mx.sum(upd_b.astype(mx.float32) ** 2, keepdims=True)
+    return mq_out, ms_out, upd_u16
 
 
 def dispatch_muon_bf16_writeback(
     p: Any, o_t: Any, decay: float, eff_lr: float, seed: int, step_bc: int,
     n_rounds: int, use_cwd: bool, mx: Any, ext: Any | None,
 ) -> Any:  # fmt: skip
-    p_u16 = p.reshape((-1,)).view(mx.uint16)
-    o_flat = o_t.reshape((-1,))
     if ext is not None:
-        is_bf16_o = getattr(o_flat, "dtype", None) == mx.bfloat16
-        o_in = o_flat if is_bf16_o else o_flat.astype(mx.float32)
+        is_bf16_o = getattr(o_t, "dtype", None) == mx.bfloat16
+        o_in = o_t if is_bf16_o else o_t.astype(mx.float32)
         dims = mx.array([int(p.size)], dtype=mx.uint32)
         fparams = mx.array([float(decay), float(eff_lr)], dtype=mx.float32)
         uparams = mx.array(
@@ -462,8 +489,9 @@ def dispatch_muon_bf16_writeback(
             ],
             dtype=mx.uint32,
         )  # fmt: skip
-        out = ext.zipsr_muon_writeback(p_u16, o_in, dims, fparams, uparams, bf16_ortho=is_bf16_o)
-        return out.view(mx.bfloat16).reshape(p.shape)
+        return ext.zipsr_muon_writeback(p, o_in, dims, fparams, uparams, bf16_ortho=is_bf16_o)
+    p_u16 = p.reshape((-1,)).view(mx.uint16)
+    o_flat = o_t.reshape((-1,))
     out = launch_muon_bf16_sr_writeback(
         p_u16, o_flat, decay=decay, eff_lr=eff_lr, seed=seed,
         step=step_bc, n_rounds=n_rounds, use_cwd=use_cwd,

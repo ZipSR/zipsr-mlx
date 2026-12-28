@@ -39,7 +39,7 @@ inline constexpr bool threadgroup_launch_bounds_ok(
 static_assert(threadgroup_launch_bounds_ok(kAdamWThreadgroupSize, 32u, 2u), "K3 64t bounds");
 static_assert(threadgroup_launch_bounds_ok(kAdamWVec4ThreadgroupSize, 32u, 1u), "K3v 32t bounds");
 static_assert(threadgroup_launch_bounds_ok(kMuonThreadgroupSize, 32u, 2u), "K2 64t bounds");
-static_assert(threadgroup_launch_bounds_ok(kEmbRowvThreadgroupSize, 32u, 2u), "K5 64t bounds");
+static_assert(threadgroup_launch_bounds_ok(kEmbRowvThreadgroupSize, 32u, 1u), "K5 32t bounds");
 
 }  // namespace
 

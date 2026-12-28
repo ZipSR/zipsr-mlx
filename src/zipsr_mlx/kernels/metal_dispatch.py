@@ -431,11 +431,12 @@ def launch_muon_bf16_sr_writeback(
 
 
 def get_emb_rowv_kernel(*, bf16_grad: bool = False) -> Any:
-    """Compile and cache 64t Mode A dense emb_rowv Metal kernel (in_place_donated=0u fallback)."""
+    """Compile and cache 32t Mode A dense emb_rowv Metal kernel (in_place_donated=0u fallback)."""
     _, raw = _load_metal_parts()
-    cache_key = "zipsr_emb_rowv_dense_v1_bf16g" if bf16_grad else "zipsr_emb_rowv_dense_v1_f32g"
+    cache_key = "zipsr_emb_rowv_dense_v2_bf16g" if bf16_grad else "zipsr_emb_rowv_dense_v2_f32g"
     body = (
         "constexpr bool ForceCopyOnCold = false;\n"
+        "constexpr bool Vec4Fast = false;\n"
         "uint r = threadgroup_position_in_grid.x; uint tid = thread_index_in_threadgroup;\n"
         + _extract_body(raw, "zipsr_emb_rowv_dense_kernel")
     )
@@ -542,6 +543,6 @@ def launch_emb_rowv_dense(
         inputs=[p_u16, g_buf, *emb_state, dims_arr, fp_arr, step_arr],
         output_shapes=[(rows, cols), (rows,), (rows, cols), (rows, n_blk)],
         output_dtypes=[mx.uint16, mx.float32, mx.int8, mx.float32],
-        grid=(rows * 64, 1, 1),
-        threadgroup=(64, 1, 1),
+        grid=(rows * 32, 1, 1),
+        threadgroup=(32, 1, 1),
     )

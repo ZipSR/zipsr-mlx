@@ -47,9 +47,14 @@ void ZipSRBatchInplaceStepPrimitive::eval_gpu(
   BufferDisjointnessIndex disjoint_index(inputs);
   auto s = stream();
   auto& d = mlx::core::metal::device(s.device);
-  auto* lib = load_zipsr_metal_library(d, resolve_ext_dir());
-  auto& enc = mlx::core::metal::get_command_encoder(s);
-  MTL::ComputePipelineState* last_pso = nullptr;
+
+  // Phase 1: strictly donate/allocate ALL leaves & slots before any encoder binding.
+  std::vector<PreparedAdamWLeaf> prepared;
+  prepared.reserve(n_leaves);
+  for (std::size_t i = 0u; i < n_leaves; ++i) {
+    prepared.push_back(prepare_adamw_leaf_buffers(
+        inputs, i * kAdamWInputCount, outputs, i * kAdamWOutputCount, s, d, &disjoint_index));
+  }
 
   bool all_chunk_disjoint = true;
   for (std::size_t i = 0u; i < n_leaves && all_chunk_disjoint; ++i) {
@@ -60,19 +65,22 @@ void ZipSRBatchInplaceStepPrimitive::eval_gpu(
       }
     }
   }
+
+  // Phase 2: bind & dispatch only (zero donation/allocation inside Phase 2).
+  auto* lib = load_zipsr_metal_library(d, resolve_ext_dir());
+  auto& enc = mlx::core::metal::get_command_encoder(s);
+  MTL::ComputePipelineState* last_pso = nullptr;
   if (all_chunk_disjoint || max_leaf_numel < kAdamWConcurrentMaxNumel) {
     mlx::core::metal::CommandEncoder::ConcurrentContext concurrent(enc);
     for (std::size_t i = 0u; i < n_leaves; ++i) {
-      encode_single_adamw_leaf(
-          inputs, i * kAdamWInputCount, outputs, i * kAdamWOutputCount,
-          cfgs_[i], s, d, enc, lib, &disjoint_index, &last_pso);
+      bind_and_dispatch_adamw_leaf(
+          prepared[i], outputs, i * kAdamWOutputCount, cfgs_[i], d, enc, lib, &last_pso);
     }
     return;
   }
   for (std::size_t i = 0u; i < n_leaves; ++i) {
-    encode_single_adamw_leaf(
-        inputs, i * kAdamWInputCount, outputs, i * kAdamWOutputCount,
-        cfgs_[i], s, d, enc, lib, &disjoint_index, &last_pso);
+    bind_and_dispatch_adamw_leaf(
+        prepared[i], outputs, i * kAdamWOutputCount, cfgs_[i], d, enc, lib, &last_pso);
   }
 }
 

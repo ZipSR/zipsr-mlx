@@ -5,7 +5,9 @@
 #include "zipsr_emb_rowv_primitive.hpp"
 #include "zipsr_metal_library.hpp"
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <vector>
 
@@ -89,6 +91,37 @@ bool donate_all_or_allocate(
   return all_donated;
 }
 
+bool emb_vec4_aligned(
+    const std::vector<mlx::core::array>& inputs,
+    const std::vector<mlx::core::array>& outputs) noexcept {
+  const std::size_t cols = static_cast<std::size_t>(inputs[0].shape(1));
+  if ((cols & 3u) != 0u) {
+    return false;
+  }
+  const std::array<std::uintptr_t, 5> addrs = {{
+      reinterpret_cast<std::uintptr_t>(inputs[0].data<std::uint8_t>()),
+      reinterpret_cast<std::uintptr_t>(inputs[1].data<std::uint8_t>()),
+      reinterpret_cast<std::uintptr_t>(inputs[3].data<std::uint8_t>()),
+      reinterpret_cast<std::uintptr_t>(outputs[0].data<std::uint8_t>()),
+      reinterpret_cast<std::uintptr_t>(outputs[2].data<std::uint8_t>()),
+  }};
+  return guards::all_ptrs_vec4_aligned(addrs);
+}
+
+const char* select_emb_rowv_kernel_name(bool bf16_grad, bool all_donated, bool use_vec4) noexcept {
+  if (use_vec4) {
+    if (all_donated) {
+      return bf16_grad ? "zipsr_emb_rowv_dense_bf16g_vec4" : "zipsr_emb_rowv_dense_f32g_vec4";
+    }
+    return bf16_grad ? "zipsr_emb_rowv_dense_bf16g_copy_vec4"
+                     : "zipsr_emb_rowv_dense_f32g_copy_vec4";
+  }
+  if (all_donated) {
+    return bf16_grad ? "zipsr_emb_rowv_dense_bf16g" : "zipsr_emb_rowv_dense_f32g";
+  }
+  return bf16_grad ? "zipsr_emb_rowv_dense_bf16g_copy" : "zipsr_emb_rowv_dense_f32g_copy";
+}
+
 }  // namespace
 
 void ZipSREmbRowvDensePrimitive::eval_cpu(
@@ -103,16 +136,17 @@ void ZipSREmbRowvDensePrimitive::eval_cpu(
 void ZipSREmbRowvDensePrimitive::eval_gpu(
     const std::vector<mlx::core::array>& inputs,
     std::vector<mlx::core::array>& outputs) {
+  // Phase 1: validate, donate/allocate all 4 slots strictly before encoder binding.
   validate_emb_rowv_inputs(inputs, outputs, cfg_);
   release_non_owner_sibling_inputs(inputs, outputs);
   const bool all_donated = donate_all_or_allocate(inputs, outputs);
+  const bool use_vec4 = emb_vec4_aligned(inputs, outputs);
 
+  // Phase 2: bind & dispatch only.
   auto s = stream();
   auto& d = mlx::core::metal::device(s.device);
   auto* lib = load_zipsr_metal_library(d, resolve_ext_dir());
-  const char* kname = all_donated
-      ? (cfg_.bf16_grad ? "zipsr_emb_rowv_dense_bf16g" : "zipsr_emb_rowv_dense_f32g")
-      : (cfg_.bf16_grad ? "zipsr_emb_rowv_dense_bf16g_copy" : "zipsr_emb_rowv_dense_f32g_copy");
+  const char* kname = select_emb_rowv_kernel_name(cfg_.bf16_grad, all_donated, use_vec4);
   auto* kernel = get_cached_kernel(d, lib, kname);
   auto& enc = mlx::core::metal::get_command_encoder(s);
   enc.set_compute_pipeline_state(kernel);

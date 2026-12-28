@@ -2,6 +2,14 @@
 
 All notable changes to `zipsr-mlx` are documented in this file.
 
+## [0.2.1] - Unreleased
+
+### [Fixed — P0 Determinism]
+- **Eliminated `emb_rowv` Mode A & Mode B 2D intra-SIMD / cross-threadgroup `WAR` races (`BG-W2-02b`)**:
+  - Mode A (`zipsr_emb_rowv_dense_kernel`): Single SIMD-32 (`TG=32`, zero shared arrays) with mandatory `simdgroup_barrier(mem_flags::mem_device)` both after Pass-1 `v_row_in`/`m_sc_in` reads and inside the Pass-2 block loop after `simd_max(lm)` before `lane 0` writes `m_sc_out`, preserving `0-bit` SHA-256 parity vs `core.emb_rowv_oracle`.
+  - Mode B 2D (`U < 512 && cols >= 2048`): Split into Pass-1a (`blk_g2` only), Pass-1b (`zipsr_emb_rowv_lazy_2d_row_scalars`, `1` TG per row, updates `v_row_out`/`last_step_out` exactly once and writes read-only `row_scalars`/`row_sprev` into `enc.add_temporary` scratch), and Pass-2 (never binds or mutates `v_row`/`last_step`).
+  - **Upgrade guide**: Users on `v0.2.0` using `emb_state_mode="row_v_int8_m"` should upgrade to `v0.2.1` (no checkpoint migration required).
+
 ## [0.2.0] - 2026-12-28
 
 ### Added & Refactored

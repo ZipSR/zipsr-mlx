@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import importlib
+import weakref
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -28,6 +29,13 @@ from ..core.policy import (
     should_use_emb_rowv,
 )
 from ..kernels.metal_dispatch import build_adamw_dims_seed_flags, get_adamw_kernel
+from ._compiled_trainer import build_compiled_trainer, step_layer_group_impl
+from ._emb_lazy_ops import (
+    LazyEmbCoastSchedule,
+    allocate_emb_lazy_state,
+    apply_lazy_embedding_gradients_impl,
+    flush_lazy_rows_impl,
+)
 from ._emb_rowv_ops import (
     _eval_scheduler,
     allocate_emb_rowv_state,
@@ -37,6 +45,7 @@ from ._emb_rowv_ops import (
     import_mlx_optimizer_state_dict,
     launch_emb_rowv_graph,
 )
+from ._layerwise_trainer import build_layerwise_compiled_trainer
 from ._mlx_graph import (
     GraphStepContext,
     KeyPath,
@@ -136,6 +145,8 @@ class ZipSRAdamWMLX(_OptimizerBase):
         self._tied_ready = False
         self._warned_fp16 = False
         self._single_leaf_ids: dict[int, str] = {}
+        self._lazy_schedules: dict[KeyPath, LazyEmbCoastSchedule] = {}
+        self._bound_model_ref: Any | None = None
         super().__init__()
         base_lr = 0.0 if callable(learning_rate) else float(learning_rate)
         self.config = ZipSRConfig(
@@ -193,8 +204,111 @@ class ZipSRAdamWMLX(_OptimizerBase):
         walk_buckets_counts(self._state, acc)
         return acc
 
+    def _bind_model_weakref(self, model: Any) -> None:
+        self._bound_model_ref = weakref.ref(model)
+
+    def flush_lazy_rows(self, model: Any | None = None) -> int:
+        """Idempotently flush all sleeping Mode B lazy_row_v_int8_m rows to current step."""
+        target = (
+            model
+            if model is not None
+            else (self._bound_model_ref() if self._bound_model_ref else None)
+        )
+        if target is None:
+            return 0
+        return flush_lazy_rows_impl(self, target)
+
+    def apply_lazy_embedding_gradients(
+        self,
+        model: Any,
+        param_path: str | KeyPath,
+        token_ids: Any,
+        grad_rows: Any,
+        *,
+        lr: float | None = None,
+        force_grid_mode: int = 0,
+    ) -> Any:
+        """Apply sparse Mode B lazy_row_v_int8_m update (fail-closed on tied/OOB)."""
+        return apply_lazy_embedding_gradients_impl(
+            self,
+            model,
+            param_path,
+            token_ids,
+            grad_rows,
+            lr=lr,
+            force_grid_mode=force_grid_mode,
+        )
+
+    def make_compiled_trainer(
+        self,
+        model: Any,
+        loss_fn: Callable[..., Any],
+        *,
+        max_grad_norm: float | None = None,
+        grad_scale: float | None = None,
+        compile_fwd_bwd: bool = True,
+        compile_opt_step: bool = True,
+    ) -> Callable[..., tuple[Any, dict[str, Any]]]:
+        """Build synchronous split-graph compiled trainer (no async_eval, 0-D mx.array scalars)."""
+        return build_compiled_trainer(
+            self,
+            model,
+            loss_fn,
+            max_grad_norm=max_grad_norm,
+            grad_scale=grad_scale,
+            compile_fwd_bwd=compile_fwd_bwd,
+            compile_opt_step=compile_opt_step,
+        )
+
+    def make_layerwise_compiled_trainer(
+        self,
+        model: Any,
+        *,
+        experimental_p1b: bool = False,
+        tie: bool | None = None,
+        use_chunked_ce: bool = True,
+        compile_layers: bool = False,
+        async_eval_opt: bool = False,
+        max_grad_norm: float | None = None,
+        grad_accum: int = 1,
+        chunk_tokens: int = 128,
+        vocab_tile: int = 32768,
+        verify_donation: bool = False,
+    ) -> Callable[..., tuple[float, dict[str, Any]]]:
+        """Build opt-in experimental layerwise trainer (P1a remains default)."""
+        return build_layerwise_compiled_trainer(
+            self,
+            model,
+            experimental_p1b=experimental_p1b,
+            tie=tie,
+            use_chunked_ce=use_chunked_ce,
+            compile_layers=compile_layers,
+            async_eval_opt=async_eval_opt,
+            max_grad_norm=max_grad_norm,
+            grad_accum=grad_accum,
+            chunk_tokens=chunk_tokens,
+            vocab_tile=vocab_tile,
+            verify_donation=verify_donation,
+        )
+
+    def step_layer_group(
+        self,
+        layer_params: dict[str, Any],
+        layer_grads: dict[str, Any],
+        *,
+        lr: Any,
+        step: Any,
+        max_rms: float | None = None,
+    ) -> dict[str, Any]:
+        """Minimal pluggable per-layer in-place donation hook for layerwise backward updates."""
+        return step_layer_group_impl(
+            self, layer_params, layer_grads, lr=lr, step=step, max_rms=max_rms
+        )
+
     def state_dict(self, *, base_weights_sha256: str | None = None) -> dict[str, Any]:
-        """Export Schema v1/v2 pure-JSON metadata and flat tensor dict (zero pickle)."""
+        """Export Schema v1/v2 pure-JSON metadata and flat tensor dict (auto-flushes Mode B)."""
+        if self.config.emb_state_mode == "lazy_row_v_int8_m" and self._lazy_schedules:
+            self.flush_lazy_rows()
         return export_mlx_optimizer_state_dict(
             self, import_mx(), base_weights_sha256=base_weights_sha256
         )
@@ -234,7 +348,10 @@ class ZipSRAdamWMLX(_OptimizerBase):
         self, meta: dict[str, Any], parameter: Any, state: dict[str, Any], mx: Any
     ) -> None:
         if meta.get("is_emb_rowv"):
-            allocate_emb_rowv_state(parameter, state, mx)
+            if self.config.emb_state_mode == "lazy_row_v_int8_m":
+                allocate_emb_lazy_state(parameter, state, mx)
+            else:
+                allocate_emb_rowv_state(parameter, state, mx)
             return
         if meta["is_island"]:
             w32 = parameter.astype(mx.float32)
@@ -279,6 +396,14 @@ class ZipSRAdamWMLX(_OptimizerBase):
             meta = self._build_restored_meta(canon, parameter, state)
         else:
             meta = self._classify_leaf(canon, parameter, mx)
+            if (
+                meta.get("is_emb_rowv")
+                and self.config.emb_state_mode == "lazy_row_v_int8_m"
+                and len(self._tied_canonical.get(canon, [canon])) > 1
+            ):
+                raise ValueError(
+                    f"Mode B lazy_row_v_int8_m forbids tied embedding parameter: {canon}"
+                )
             self._allocate_leaf_state(meta, parameter, state, mx)
         self._leaf_meta[kp] = meta
         self._cache_trunk_dims(key_path_to_str(canon), meta, parameter, mx)
@@ -445,6 +570,20 @@ class ZipSRAdamWMLX(_OptimizerBase):
             updated.update(dispatch_batch_entries(self._ext, batch_entries, self, ctx))
         return updated
 
+    def _apply_gradients_with_arrays(
+        self, gradients: dict[str, Any], parameters: dict[str, Any], lr_arr: Any, step_arr: Any
+    ) -> dict[str, Any]:
+        """Build update graph with pre-materialized 0-D mx.array lr and step (zero .item())."""
+        mx = import_mx()
+        self.state["learning_rate"] = lr_arr
+        self.state["step"] = step_arr
+        ctx = build_graph_step_ctx(step_arr, lr_arr, self.config, mx)
+        updated = self._compute_updated_canon(parameters, dict(flatten_key_paths(gradients)), ctx)
+        if ctx.fp16_paths and not self._warned_fp16:
+            self._warned_fp16 = True
+            emit_fp16_warning(ctx.fp16_paths, owner="ZipSRAdamWMLX")
+        return build_update_tree(parameters, (), self._alias_to_canonical, updated)
+
     def apply_gradients(
         self, gradients: dict[str, Any], parameters: dict[str, Any]
     ) -> dict[str, Any]:
@@ -457,10 +596,7 @@ class ZipSRAdamWMLX(_OptimizerBase):
         for name, scheduler in self._schedulers.items():
             self.state[name] = _eval_scheduler(scheduler, self.step, mx)
         u64_dt = getattr(mx, "uint64", mx.uint32)
-        self.state["step"] = self.step + mx.array(1, dtype=u64_dt)
-        ctx = build_graph_step_ctx(self.step, self.learning_rate, self.config, mx)
-        updated = self._compute_updated_canon(parameters, dict(flatten_key_paths(gradients)), ctx)
-        if ctx.fp16_paths and not self._warned_fp16:
-            self._warned_fp16 = True
-            emit_fp16_warning(ctx.fp16_paths, owner="ZipSRAdamWMLX")
-        return build_update_tree(parameters, (), self._alias_to_canonical, updated)
+        next_step = self.step + mx.array(1, dtype=u64_dt)
+        return self._apply_gradients_with_arrays(
+            gradients, parameters, self.learning_rate, next_step
+        )

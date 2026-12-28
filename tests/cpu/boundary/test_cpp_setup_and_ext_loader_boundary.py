@@ -93,9 +93,12 @@ def test_setup_probe_and_ext_loader_abi_guard(
         warnings.simplefilter("always")
         assert loader._check_mlx_abi(_AbiProbeModule(), strict=False) is False
     assert any(issubclass(w.category, RuntimeWarning) for w in caught)
-    with pytest.raises(RuntimeError, match="minor version mismatch"):
+    with pytest.raises(RuntimeError, match="ABI mismatch"):
         loader._check_mlx_abi(_AbiProbeModule(), strict=True)
     sys.modules["mlx.core"].__version__ = "0.31.5"  # type: ignore[attr-defined]
+    with pytest.raises(RuntimeError, match="ABI mismatch"):
+        loader._check_mlx_abi(_AbiProbeModule(), strict=True)
+    sys.modules["mlx.core"].__version__ = "0.31.0"  # type: ignore[attr-defined]
     assert loader._check_mlx_abi(_AbiProbeModule(), strict=True) is True
     assert loader.try_load_cpp_extension(strict=False) is None
     with pytest.raises(RuntimeError, match="unavailable"):

@@ -194,8 +194,8 @@ def _emb_fallback_launch(
         ],
         output_shapes=[(rows, cols), (rows,), (rows, cols), (rows, (cols + 127) // 128)],
         output_dtypes=[mx.uint16, mx.float32, mx.int8, mx.float32],
-        grid=(rows * 64, 1, 1),
-        threadgroup=(64, 1, 1),
+        grid=(rows * 32, 1, 1),
+        threadgroup=(32, 1, 1),
     )
     st["v_row"], st["m_q_i8"], st["m_scale_i8"] = out[1], out[2], out[3]
     return out[0].view(mx.bfloat16)

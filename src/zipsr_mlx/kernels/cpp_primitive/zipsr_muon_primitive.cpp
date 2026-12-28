@@ -23,8 +23,9 @@ void validate_muon_int8_inputs(
     const std::vector<mlx::core::array>& inputs,
     const std::vector<mlx::core::array>& outputs,
     const ZipSRMuonInt8Config& cfg) {
-  if (inputs.size() != kMuonInputCount || outputs.size() != kMuonOutputCount) {
-    throw std::invalid_argument("ZipSRMuonInt8Primitive expects 6 inputs and 3 outputs.");
+  const std::size_t exp_outs = cfg.return_norm_sq ? 4u : kMuonOutputCount;
+  if (inputs.size() != kMuonInputCount || outputs.size() != exp_outs) {
+    throw std::invalid_argument("ZipSRMuonInt8Primitive input/output arity mismatch.");
   }
   const auto& g_in = inputs[0];
   const auto& mq_in = inputs[1];
@@ -65,8 +66,8 @@ void validate_muon_wb_inputs(
   const auto& p_in = inputs[0];
   const auto& o_in = inputs[1];
   validate_numel_bounds(p_in.size(), "ZipSRMuonWritebackPrimitive p_in");
-  if (p_in.dtype() != mlx::core::uint16) {
-    throw std::invalid_argument("p_in must have dtype uint16 (BF16 raw bits).");
+  if (p_in.dtype() != mlx::core::uint16 && p_in.dtype() != mlx::core::bfloat16) {
+    throw std::invalid_argument("p_in must have dtype uint16 or bfloat16.");
   }
   const auto expected_o = cfg.bf16_ortho ? mlx::core::bfloat16 : mlx::core::float32;
   if (o_in.dtype() != expected_o || o_in.size() != p_in.size() || o_in.shape() != p_in.shape()) {
@@ -96,24 +97,30 @@ void ZipSRMuonInt8Primitive::eval_cpu(
 void ZipSRMuonInt8Primitive::eval_gpu(
     const std::vector<mlx::core::array>& inputs,
     std::vector<mlx::core::array>& outputs) {
+  // Phase 1: validate, donate/allocate all slots strictly before any encoder bind.
   validate_muon_int8_inputs(inputs, outputs, cfg_);
   release_non_owner_sibling_inputs(inputs, outputs);
+  BufferDisjointnessIndex di(inputs);
   auto s = stream();
   auto& d = mlx::core::metal::device(s.device);
   std::array<mlx::core::array, 2> state_reads = {{
-      donate_or_allocate_output(inputs, kMuonDonationMap[0].input_slot, outputs[0], s, d),
-      donate_or_allocate_output(inputs, kMuonDonationMap[1].input_slot, outputs[1], s, d),
+      donate_or_allocate_output(inputs, kMuonDonationMap[0].input_slot, outputs[0], s, d, &di),
+      donate_or_allocate_output(inputs, kMuonDonationMap[1].input_slot, outputs[1], s, d, &di),
   }};
   outputs[2].set_data(mlx::core::allocator::malloc(outputs[2].nbytes()));
-
+  if (cfg_.return_norm_sq) {
+    outputs[3].set_data(mlx::core::allocator::malloc(outputs[3].nbytes()));
+  }
   const auto& g_read = require_row_contiguous(inputs[0], "muon_g_in");
   const auto& dims_read = require_row_contiguous(inputs[3], "muon_dims");
   const auto& fparams_read = require_row_contiguous(inputs[4], "muon_fparams");
   const auto& uparams_read = require_row_contiguous(inputs[5], "muon_uparams");
 
+  // Phase 2: bind & dispatch only.
   auto* lib = load_zipsr_metal_library(d, resolve_ext_dir());
-  const char* kname = cfg_.bf16_grad ? "zipsr_muon_int8_ue8m0_packed_bf16g"
-                                     : "zipsr_muon_int8_ue8m0_packed_f32g";
+  const char* kname = cfg_.return_norm_sq
+      ? (cfg_.bf16_grad ? "zipsr_muon_int8_ue8m0_norm_bf16g" : "zipsr_muon_int8_ue8m0_norm_f32g")
+      : (cfg_.bf16_grad ? "zipsr_muon_int8_ue8m0_packed_bf16g" : "zipsr_muon_int8_ue8m0_packed_f32g");
   auto* kernel = get_cached_kernel(d, lib, kname);
   auto& enc = mlx::core::metal::get_command_encoder(s);
   enc.set_compute_pipeline_state(kernel);
@@ -123,9 +130,16 @@ void ZipSRMuonInt8Primitive::eval_gpu(
   enc.set_output_array(outputs[0], 3);
   enc.set_output_array(outputs[1], 4);
   enc.set_output_array(outputs[2], 5);
-  enc.set_input_array(dims_read, 6);
-  enc.set_input_array(fparams_read, 7);
-  enc.set_input_array(uparams_read, 8);
+  if (cfg_.return_norm_sq) {
+    enc.set_output_array(outputs[3], 6);
+    enc.set_input_array(dims_read, 7);
+    enc.set_input_array(fparams_read, 8);
+    enc.set_input_array(uparams_read, 9);
+  } else {
+    enc.set_input_array(dims_read, 6);
+    enc.set_input_array(fparams_read, 7);
+    enc.set_input_array(uparams_read, 8);
+  }
 
   const std::size_t rows = static_cast<std::size_t>(inputs[0].shape(0));
   const std::size_t n_blk = (static_cast<std::size_t>(inputs[0].shape(1)) + 127u) / 128u;
@@ -134,13 +148,17 @@ void ZipSRMuonInt8Primitive::eval_gpu(
 
 bool ZipSRMuonInt8Primitive::is_equivalent(const mlx::core::Primitive& other) const {
   const auto* o = dynamic_cast<const ZipSRMuonInt8Primitive*>(&other);
-  return o != nullptr && cfg_.bf16_grad == o->cfg_.bf16_grad;
+  return o != nullptr && cfg_.bf16_grad == o->cfg_.bf16_grad &&
+         cfg_.return_norm_sq == o->cfg_.return_norm_sq;
 }
 
 std::vector<mlx::core::Shape> ZipSRMuonInt8Primitive::output_shapes(
     const std::vector<mlx::core::array>& inputs) {
   if (inputs.size() != kMuonInputCount) {
     throw std::invalid_argument("ZipSRMuonInt8Primitive::output_shapes expects 6 inputs.");
+  }
+  if (cfg_.return_norm_sq) {
+    return {inputs[1].shape(), inputs[2].shape(), inputs[0].shape(), inputs[2].shape()};
   }
   return {inputs[1].shape(), inputs[2].shape(), inputs[0].shape()};
 }
@@ -157,15 +175,19 @@ void ZipSRMuonWritebackPrimitive::eval_cpu(
 void ZipSRMuonWritebackPrimitive::eval_gpu(
     const std::vector<mlx::core::array>& inputs,
     std::vector<mlx::core::array>& outputs) {
+  // Phase 1: validate, donate/allocate p_out strictly before any encoder bind.
   validate_muon_wb_inputs(inputs, outputs, cfg_);
+  release_non_owner_sibling_inputs(inputs, outputs);
+  BufferDisjointnessIndex di(inputs);
   auto s = stream();
   auto& d = mlx::core::metal::device(s.device);
-  mlx::core::array p_read = donate_or_allocate_output(inputs, 0u, outputs[0], s, d);
+  mlx::core::array p_read = donate_or_allocate_output(inputs, 0u, outputs[0], s, d, &di);
   const auto& o_read = require_row_contiguous(inputs[1], "muon_o_in");
   const auto& dims_read = require_row_contiguous(inputs[2], "muon_wb_dims");
   const auto& fparams_read = require_row_contiguous(inputs[3], "muon_wb_fparams");
   const auto& uparams_read = require_row_contiguous(inputs[4], "muon_wb_uparams");
 
+  // Phase 2: bind & dispatch only.
   auto* lib = load_zipsr_metal_library(d, resolve_ext_dir());
   const char* kname = cfg_.bf16_ortho ? "zipsr_muon_bf16_sr_wb_packed_bf16o"
                                       : "zipsr_muon_bf16_sr_wb_packed_f32o";
@@ -217,8 +239,9 @@ std::vector<mlx::core::array> zipsr_muon_int8_step(
       ensure_row_contiguous(uparams, stream),
   };
   std::vector<mlx::core::Shape> out_shapes = prim->output_shapes(inputs);
-  std::vector<mlx::core::Dtype> out_dtypes = {
-      mlx::core::int8, mlx::core::uint8, mlx::core::uint16};
+  std::vector<mlx::core::Dtype> out_dtypes = cfg.return_norm_sq
+      ? std::vector<mlx::core::Dtype>{mlx::core::int8, mlx::core::uint8, mlx::core::bfloat16, mlx::core::float32}
+      : std::vector<mlx::core::Dtype>{mlx::core::int8, mlx::core::uint8, mlx::core::uint16};
   return mlx::core::array::make_arrays(out_shapes, out_dtypes, prim, inputs);
 }
 
@@ -240,7 +263,7 @@ mlx::core::array zipsr_muon_writeback(
       ensure_row_contiguous(uparams, stream),
   };
   std::vector<mlx::core::Shape> out_shapes = prim->output_shapes(inputs);
-  auto outs = mlx::core::array::make_arrays(out_shapes, {mlx::core::uint16}, prim, inputs);
+  auto outs = mlx::core::array::make_arrays(out_shapes, {p_in.dtype()}, prim, inputs);
   return outs[0];
 }
 

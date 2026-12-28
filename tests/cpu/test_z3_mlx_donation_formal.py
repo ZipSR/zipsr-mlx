@@ -407,9 +407,9 @@ def test_cpp_primitive_static_defects_d1_to_d8_closed() -> None:
 
     # D-2 & [BC-2A-DONATE-MAP]: exact 5-pair map and 14/31 packed buffer slots.
     assert _extract_donation_map_from_hpp(common_hpp) == EXPECTED_DONATION_MAP
-    assert "enc.set_input_array(dims_read, 11);" in adamw_cpp
-    assert "enc.set_input_array(fparams_read, 12);" in adamw_cpp
-    assert "enc.set_input_array(step_u_read, 13);" in adamw_cpp
+    assert "enc.set_input_array(*leaf.dims_read, 11);" in adamw_cpp
+    assert "enc.set_input_array(*leaf.fparams_read, 12);" in adamw_cpp
+    assert "enc.set_input_array(*leaf.step_u_read, 13);" in adamw_cpp
 
     # D-3: CMake enforces -std=metal3.1 -fmath-mode=safe -fmath-floating-point-functions=precise.
     assert "-std=metal3.1" in cmake and "-fmath-mode=safe" in cmake
@@ -575,44 +575,42 @@ def _build_thm_emb_alias2_smt2(
     return "\n".join(lines) + "\n"
 
 
-def _build_thm_emb_bounds_smt2(*, tg_threads: int = 64) -> str:
+def _build_thm_emb_bounds_smt2(*, tg_threads: int = 32) -> str:
     return f"""(set-logic QF_LIA)
-(declare-const rows Int)
-(declare-const cols Int)
-(declare-const n_blk Int)
-(declare-const r Int)
-(declare-const b Int)
 (declare-const tid Int)
-(declare-const sg_id Int)
+(declare-const cols Int)
+(declare-const b Int)
+(declare-const lane Int)
 (declare-const c0 Int)
-(declare-const c1 Int)
-(assert (>= rows 1)) (assert (>= cols 1))
-(assert (= n_blk (div (+ cols 127) 128)))
-(assert (and (>= r 0) (< r rows)))
-(assert (and (>= b 0) (< b n_blk)))
-(assert (and (>= tid 0) (< tid {tg_threads})))
-(assert (= sg_id (div tid 32)))
-(assert (= c0 (+ (* b 128) (* tid 2))))
-(assert (= c1 (+ c0 1)))
+(declare-const c3 Int)
+(assert (>= tid 0))
+(assert (< tid {tg_threads}))
+(assert (>= cols 1))
+(assert (>= b 0))
+(assert (= lane (mod tid 32)))
+(assert (= c0 (+ (* b 128) (* tid 4))))
+(assert (= c3 (+ c0 3)))
 (assert (or
-    (< sg_id 0) (>= sg_id 2)
+    (< lane 0) (>= lane 32)
+    (>= tid 32)
     (and (< c0 cols) (< c0 0))
-    (and (< c1 cols) (<= c1 c0))
+    (and (< c3 cols) (<= c3 c0))
 ))
 (check-sat)
 """
 
 
-def _build_thm_emb_cold_sep_smt2(metal_src: str, *, fault_merge_arrays: bool = False) -> str:
-    k5 = metal_src.split("kernel void zipsr_emb_rowv_dense_kernel", maxsplit=1)[1]
-    has_sum = "threadgroup float s_sum_g2[2];" in k5
-    has_nz = "threadgroup uint s_nz_u[2];" in k5
-    has_sc = "threadgroup uint s_sc_nz_u[2];" in k5
-    disjoint = (has_sum and has_nz and has_sc) and (not fault_merge_arrays)
+def _build_thm_emb_cold_sep_smt2(metal_src: str, *, fault_add_tg_array: bool = False) -> str:
+    k5 = metal_src.split("kernel void zipsr_emb_rowv_dense_kernel", maxsplit=1)[1].split(
+        'template [[host_name("zipsr_emb_rowv_dense_f32g")]]', maxsplit=1
+    )[0]
+    code_lines = [ln.split("//", 1)[0] for ln in k5.splitlines()]
+    has_tg_array = any("threadgroup " in ln for ln in code_lines) or fault_add_tg_array
+    zero_tg_arrays = not has_tg_array
     return f"""(set-logic QF_LIA)
-(declare-const separate_cold_arrays Bool)
-(assert (= separate_cold_arrays {"true" if disjoint else "false"}))
-(assert (not separate_cold_arrays))
+(declare-const zero_shared_arrays Bool)
+(assert (= zero_shared_arrays {"true" if zero_tg_arrays else "false"}))
+(assert (not zero_shared_arrays))
 (check-sat)
 """
 
@@ -620,67 +618,46 @@ def _build_thm_emb_cold_sep_smt2(metal_src: str, *, fault_merge_arrays: bool = F
 def _build_thm_emb_barriers_smt2(
     metal_src: str,
     *,
-    drop_b1: bool = False,
-    drop_cold_b: bool = False,
-    drop_b2: bool = False,
+    drop_barrier: bool = False,
     strip_device_flag: bool = False,
+    move_after_cold: bool = False,
 ) -> str:
-    k5 = metal_src.split("kernel void zipsr_emb_rowv_dense_kernel", maxsplit=1)[1]
-    b1_w, b1_r, cw, cr, b2_w, b2_r, tg_bars, dev_bars = [], [], [], [], [], [], [], []
-    cold_copy, hot_write = [], []
+    k5 = metal_src.split("kernel void zipsr_emb_rowv_dense_kernel", maxsplit=1)[1].split(
+        'template [[host_name("zipsr_emb_rowv_dense_f32g")]]', maxsplit=1
+    )[0]
+    reads, writes, cold_branch, dev_bars = [], [], [], []
     for ln, raw in enumerate(k5.splitlines(), start=1):
         code = raw.split("//", 1)[0]
-        if "@formal:emb_b1_write" in raw and code.strip():
-            b1_w.append(ln)
-        if "@formal:emb_b1_read" in raw and code.strip():
-            b1_r.append(ln)
-        if "@formal:emb_cold_write" in raw and code.strip():
-            cw.append(ln)
-        if "@formal:emb_cold_read" in raw and code.strip():
-            cr.append(ln)
-        if "@formal:emb_b2_write" in raw and code.strip():
-            b2_w.append(ln)
-        if "@formal:emb_b2_read" in raw and code.strip():
-            b2_r.append(ln)
-        if "p_out[idx0] = p_in[idx0];" in code:
-            cold_copy.append(ln)
-        if "p_out[idx0] = fp32_to_bf16_sr_u16" in code:
-            hot_write.append(ln)
-        if "threadgroup_barrier(" in code:
-            if (
-                (drop_b1 and "@formal:emb_barrier1" in raw)
-                or (drop_cold_b and "@formal:emb_cold_barrier" in raw)
-                or (drop_b2 and "@formal:emb_barrier2" in raw)
-            ):
-                continue
-            if "mem_threadgroup" in code:
-                tg_bars.append(ln)
+        if ("v_row_in[r]" in code or "m_sc_in[s_row_base" in code) and not writes:
+            reads.append(ln)
+        if "if (is_cold) {" in code:
+            cold_branch.append(ln)
+        for tok in ("v_row_out[r] =", "p_out[", "m_q_out[", "m_sc_out["):
+            if tok in code:
+                writes.append(ln)
+                break
+        if "simdgroup_barrier(" in code and not drop_barrier:
             if "mem_device" in code and not strip_device_flag:
                 dev_bars.append(ln)
-    assert b1_w and b1_r and cw and cr and b2_w and b2_r and cold_copy and hot_write
-    no_tg = (
-        f"(and {' '.join(f'(not (and (< w {b}) (< {b} r)))' for b in tg_bars)})"
-        if tg_bars
-        else "true"
-    )
-    no_dev = (
-        f"(and {' '.join(f'(not (and (< w {b}) (< {b} r)))' for b in dev_bars)})"
+    assert reads and cold_branch and writes and (dev_bars or drop_barrier or strip_device_flag)
+    if move_after_cold and dev_bars:
+        dev_bars = [max(cold_branch) + 1]
+    earliest_target = min(min(cold_branch), min(writes))
+    no_dev_between = (
+        f"(and {' '.join(f'(not (and (< r {b}) (< {b} w)))' for b in dev_bars)})"
         if dev_bars
         else "true"
     )
-    checks = [
-        f"(and (or {' '.join(f'(= w {x})' for x in b1_w)}) (or {' '.join(f'(= r {x})' for x in b1_r)}) (< w r) {no_tg})",
-        f"(and (or {' '.join(f'(= w {x})' for x in b1_w)}) (or {' '.join(f'(= r {x})' for x in cold_copy)}) (< w r) {no_dev})",
-        f"(and (or {' '.join(f'(= w {x})' for x in cw)}) (or {' '.join(f'(= r {x})' for x in cr)}) (< w r) {no_tg})",
-        f"(and (or {' '.join(f'(= w {x})' for x in b2_w)}) (or {' '.join(f'(= r {x})' for x in b2_r)}) (< w r) {no_tg})",
-        f"(and (or {' '.join(f'(= w {x})' for x in b1_w)}) (or {' '.join(f'(= r {x})' for x in hot_write)}) (< w r) {no_dev})",
-    ]
-    return f"(set-logic QF_LIA)\n(declare-const w Int)\n(declare-const r Int)\n(assert (or {' '.join(checks)}))\n(check-sat)\n"
+    check = (
+        f"(and (or {' '.join(f'(= r {x})' for x in reads)}) "
+        f"(= w {earliest_target}) (< r w) {no_dev_between})"
+    )
+    return f"(set-logic QF_LIA)\n(declare-const r Int)\n(declare-const w Int)\n(assert {check})\n(check-sat)\n"
 
 
 @pytest.mark.skipif(not _z3_available(), reason="Offline Z3 binary or python z3 required")
 def test_z3_emb_rowv_positive_and_planted_faults() -> None:
-    """Prove THM-EMB-ALIAS-1/2, BOUNDS, COLD-SEPARATION, BARRIER and red-control faults."""
+    """Prove THM-EMB-ALIAS-1/2, TG32 BOUNDS, ZERO-SHARED, WAR DEVICE BARRIER and planted faults."""
     emb_hpp = COMMON_HPP_PATH.read_text(encoding="utf-8")
     metal = METAL_PATH.read_text(encoding="utf-8")
     dmap = _extract_emb_donation_map(emb_hpp)
@@ -689,7 +666,7 @@ def test_z3_emb_rowv_positive_and_planted_faults() -> None:
     # Positive controls (must all be unsat).
     assert _run_z3_smt2(_build_thm_alias1_smt2(fault_ignore_refcount=False))[0] == "unsat"
     assert _run_z3_smt2(_build_thm_emb_alias2_smt2(dmap))[0] == "unsat"
-    assert _run_z3_smt2(_build_thm_emb_bounds_smt2(tg_threads=64))[0] == "unsat"
+    assert _run_z3_smt2(_build_thm_emb_bounds_smt2(tg_threads=32))[0] == "unsat"
     assert _run_z3_smt2(_build_thm_emb_cold_sep_smt2(metal))[0] == "unsat"
     assert _run_z3_smt2(_build_thm_emb_barriers_smt2(metal))[0] == "unsat"
 
@@ -699,9 +676,8 @@ def test_z3_emb_rowv_positive_and_planted_faults() -> None:
     assert _run_z3_smt2(_build_thm_emb_alias2_smt2(dmap, fault_partial_inplace=True))[0] == "sat"
     bad_emb_map = ((0, 0), (1, 1), (3, 2), (4, 3))
     assert _run_z3_smt2(_build_thm_emb_alias2_smt2(bad_emb_map))[0] == "sat"
-    assert _run_z3_smt2(_build_thm_emb_bounds_smt2(tg_threads=128))[0] == "sat"
-    assert _run_z3_smt2(_build_thm_emb_cold_sep_smt2(metal, fault_merge_arrays=True))[0] == "sat"
-    assert _run_z3_smt2(_build_thm_emb_barriers_smt2(metal, drop_b1=True))[0] == "sat"
-    assert _run_z3_smt2(_build_thm_emb_barriers_smt2(metal, drop_cold_b=True))[0] == "sat"
-    assert _run_z3_smt2(_build_thm_emb_barriers_smt2(metal, drop_b2=True))[0] == "sat"
+    assert _run_z3_smt2(_build_thm_emb_bounds_smt2(tg_threads=64))[0] == "sat"
+    assert _run_z3_smt2(_build_thm_emb_cold_sep_smt2(metal, fault_add_tg_array=True))[0] == "sat"
+    assert _run_z3_smt2(_build_thm_emb_barriers_smt2(metal, drop_barrier=True))[0] == "sat"
     assert _run_z3_smt2(_build_thm_emb_barriers_smt2(metal, strip_device_flag=True))[0] == "sat"
+    assert _run_z3_smt2(_build_thm_emb_barriers_smt2(metal, move_after_cold=True))[0] == "sat"

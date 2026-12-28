@@ -56,6 +56,11 @@ std::string read_metal_source_file(const std::string& ext_dir) {
       std::ifstream ifs(path);
       std::ostringstream oss;
       oss << ifs.rdbuf();
+      const auto ext_path = path.parent_path() / "zipsr_metal_ext.metal";
+      if (std::filesystem::is_regular_file(ext_path)) {
+        std::ifstream ext_ifs(ext_path);
+        oss << "\n" << ext_ifs.rdbuf();
+      }
       return oss.str();
     }
   }

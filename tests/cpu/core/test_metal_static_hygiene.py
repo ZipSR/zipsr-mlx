@@ -135,7 +135,7 @@ def test_cpp_primitive_metal_buffer_slot_abi_parity() -> None:
     checks = [
         (
             adamw_cpp,
-            "encode_single_adamw_leaf",
+            "bind_and_dispatch_adamw_leaf",
             ("zipsr_adamw_nf4_dyn4_step_vec4_f32g", "zipsr_adamw_nf4_dyn4_step_vec4_bf16g"),
         ),
         (
@@ -156,11 +156,19 @@ def test_cpp_primitive_metal_buffer_slot_abi_parity() -> None:
     ]
     for src, fn_sig, k_names in checks:
         body = src.split(fn_sig, maxsplit=1)[1].split("\n}\n", maxsplit=1)[0]
+        if fn_sig == "ZipSRMuonInt8Primitive::eval_gpu" and "} else {" in body:
+            check_body = body.split("} else {", maxsplit=1)[1]
+            # Collect input/output binds before the branch plus the packed else branch.
+            prefix = body.rsplit("if (cfg_.return_norm_sq)", maxsplit=1)[0]
+            scan_body = prefix + check_body
+        else:
+            scan_body = body
         bound = {
-            int(s) for s in re.findall(r"enc\.set_(?:input|output)_array\([^,]+,\s*(\d+)\)", body)
+            int(s)
+            for s in re.findall(r"enc\.set_(?:input|output)_array\([^,]+,\s*(\d+)\)", scan_body)
         }
         for k_name in k_names:
-            assert f'"{k_name}"' in body
+            assert f'"{k_name}"' in src
             assert bound == host_slots[k_name]
 
 
