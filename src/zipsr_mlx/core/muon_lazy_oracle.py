@@ -25,7 +25,7 @@ BETA_EFF_MIN_THRESHOLD: float = 1e-9
 
 
 def compute_muon_w_sat(beta: float) -> int:
-    """Return smallest step gap W_sat where beta**W_sat < 1e-9 (404 for beta=0.95)."""
+    """Return smallest step gap W_sat where beta**W_sat < 1e-9 (405 for beta=0.95)."""
     b = float(beta)
     if not (0.0 <= b < 1.0):
         raise ValueError(f"momentum beta must lie in [0, 1), got {beta}")

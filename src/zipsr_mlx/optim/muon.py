@@ -378,6 +378,8 @@ class ZipSRMuon:
             self._bound_model_ref = weakref.ref(model)
         except TypeError:
             self._bound_model_ref = None
+        if not lazy_experts and any(self._moe_lazy_dirty.values()):
+            self.flush_lazy_experts(model)
         self._last_lr = self._resolve_lr(self.step_num, lr)
         step_bc = self.step_num + 1
         if lazy_experts or self._moe_lazy_sched is not None:

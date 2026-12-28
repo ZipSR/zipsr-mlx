@@ -143,3 +143,34 @@ def test_muon_lazy_weakref_fail_closed_and_ckpt_roundtrip(mlx_cpu_backend: objec
     opt2.load_state_dict(sd)
     assert opt2.muon_state["switch_w1"][0].shape == (4, 8, 128)
     assert opt2.step_num == 2
+
+
+def test_muon_lazy_to_eager_step_auto_flushes_dirty_experts(mlx_cpu_backend: object) -> None:
+    """Verify switching lazy_experts=True -> False auto-flushes dirty 3D MoE experts."""
+    mx = mlx_cpu_backend.mx  # type: ignore[attr-defined]
+
+    class _MoeHolder:
+        def __init__(self, w3d: object) -> None:
+            self.params = {"switch_w1": w3d}
+
+        def trainable_parameters(self) -> dict[str, object]:
+            return dict(self.params)
+
+        def update(self, upd: dict[str, object]) -> None:
+            self.params.update(upd)
+
+    w0 = mx.array(np.full((4, 8, 128), 0.5, dtype=np.float32), dtype=mx.float32)
+    g0 = mx.array(np.ones((4, 8, 128), dtype=np.float32) * 0.05, dtype=mx.float32)
+    counts = mx.array(np.array([2, 0, 1, 0], dtype=np.int32), dtype=mx.int32)
+    model = _MoeHolder(w0)
+    opt = ZipSRMuon(learning_rate=0.02, weight_decay=0.05, use_cpp_extension=False)
+    opt.step_model(model, {"switch_w1": g0}, expert_counts=counts, lazy_experts=True)
+    opt.step_model(model, {"switch_w1": g0}, expert_counts=counts, lazy_experts=True)
+    assert opt._moe_lazy_dirty["switch_w1"] is True
+    assert np.allclose(np.array(model.params["switch_w1"])[1], 0.5, rtol=0.0, atol=0.0)
+
+    opt.step_model(model, {"switch_w1": g0}, expert_counts=counts, lazy_experts=False)
+    assert opt._moe_lazy_dirty["switch_w1"] is False
+    assert opt.step_num == 3
+    expected_sleep = 0.5 * ((1.0 - 0.02 * 0.05) ** 3)
+    assert np.allclose(np.array(model.params["switch_w1"])[1], expected_sleep, rtol=0.0, atol=1e-4)
