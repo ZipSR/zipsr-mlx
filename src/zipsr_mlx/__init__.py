@@ -19,6 +19,8 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from .core.memory_plan import MemoryPlan as MemoryPlan
+    from .core.memory_plan import plan_memory as plan_memory
     from .core.oracle import step_adamw_cpu_ref as step_adamw_cpu_ref
     from .core.oracle import (
         step_muon_bf16_sr_writeback_cpu_ref as step_muon_bf16_sr_writeback_cpu_ref,
@@ -39,6 +41,7 @@ if TYPE_CHECKING:
 __version__ = "0.2.2"
 
 _PUBLIC_EXPORTS: dict[str, tuple[str, str]] = {
+    "MemoryPlan": (".core.memory_plan", "MemoryPlan"),
     "StepScalars": (".core.policy", "StepScalars"),
     "ZipSRAdamW": (".optim.adamw", "ZipSRAdamW"),
     "ZipSRAdamWMLX": (".optim.mlx_optimizer", "ZipSRAdamWMLX"),
@@ -49,6 +52,7 @@ _PUBLIC_EXPORTS: dict[str, tuple[str, str]] = {
     "is_fp32_island": (".core.policy", "is_fp32_island"),
     "is_muon_2d_param": (".optim.muon", "is_muon_2d_param"),
     "metal_kernels_available": (".kernels.metal_dispatch", "metal_kernels_available"),
+    "plan_memory": (".core.memory_plan", "plan_memory"),
     "polar_express_ortho": (".optim.muon", "polar_express_ortho"),
     "step_adamw_cpu_ref": (".core.oracle", "step_adamw_cpu_ref"),
     "step_muon_bf16_sr_writeback_cpu_ref": (".core.oracle", "step_muon_bf16_sr_writeback_cpu_ref"),

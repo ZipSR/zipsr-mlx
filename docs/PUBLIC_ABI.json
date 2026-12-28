@@ -1,6 +1,7 @@
 {
   "baseline_commit": "initial-v0.1.0",
   "top_level_all": [
+    "MemoryPlan",
     "StepScalars",
     "ZipSRAdamW",
     "ZipSRAdamWMLX",
@@ -12,12 +13,133 @@
     "is_fp32_island",
     "is_muon_2d_param",
     "metal_kernels_available",
+    "plan_memory",
     "polar_express_ortho",
     "step_adamw_cpu_ref",
     "step_muon_bf16_sr_writeback_cpu_ref",
     "step_muon_int8_cpu_ref"
   ],
   "top_level_exports": {
+    "MemoryPlan": {
+      "defining_module": "zipsr_mlx.core.memory_plan",
+      "kind": "class",
+      "params": [
+        {
+          "name": "optimizer",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false,
+          "default_canonical": null
+        },
+        {
+          "name": "trainer_mode",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false,
+          "default_canonical": null
+        },
+        {
+          "name": "emb_state_mode",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false,
+          "default_canonical": null
+        },
+        {
+          "name": "total_params",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false,
+          "default_canonical": null
+        },
+        {
+          "name": "weight_bytes_exact",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false,
+          "default_canonical": null
+        },
+        {
+          "name": "optimizer_state_bytes_exact",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false,
+          "default_canonical": null
+        },
+        {
+          "name": "persistent_bytes_exact",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false,
+          "default_canonical": null
+        },
+        {
+          "name": "grad_bytes_exact",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false,
+          "default_canonical": null
+        },
+        {
+          "name": "moe_scratch_bytes",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false,
+          "default_canonical": null
+        },
+        {
+          "name": "ce_tile_bytes",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false,
+          "default_canonical": null
+        },
+        {
+          "name": "scratch_bytes_estimated",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false,
+          "default_canonical": null
+        },
+        {
+          "name": "peak_bytes_estimated",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false,
+          "default_canonical": null
+        },
+        {
+          "name": "p1a_peak_bytes_estimated",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false,
+          "default_canonical": null
+        },
+        {
+          "name": "p1b_peak_bytes_estimated",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false,
+          "default_canonical": null
+        },
+        {
+          "name": "recommended_regime",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false,
+          "default_canonical": null
+        },
+        {
+          "name": "budget_bytes",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false,
+          "default_canonical": null
+        },
+        {
+          "name": "fits_budget",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false,
+          "default_canonical": null
+        },
+        {
+          "name": "headroom_bytes",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false,
+          "default_canonical": null
+        },
+        {
+          "name": "bucket_params",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false,
+          "default_canonical": null
+        }
+      ]
+    },
     "StepScalars": {
       "defining_module": "zipsr_mlx.core.policy",
       "kind": "class",
@@ -736,6 +858,96 @@
       "defining_module": "zipsr_mlx.kernels.metal_dispatch",
       "kind": "function",
       "params": []
+    },
+    "plan_memory": {
+      "defining_module": "zipsr_mlx.core.memory_plan",
+      "kind": "function",
+      "params": [
+        {
+          "name": "param_shapes",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "has_default": false,
+          "default_canonical": null
+        },
+        {
+          "name": "optimizer",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_canonical": "'adamw'"
+        },
+        {
+          "name": "compute_dtype",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_canonical": "'bfloat16'"
+        },
+        {
+          "name": "emb_state_mode",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_canonical": "'fp32'"
+        },
+        {
+          "name": "emb_rowv_min_vocab",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_canonical": "32000"
+        },
+        {
+          "name": "trainer_mode",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_canonical": "'isolated_step'"
+        },
+        {
+          "name": "budget_bytes",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_canonical": "None"
+        },
+        {
+          "name": "use_normuon",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_canonical": "False"
+        },
+        {
+          "name": "lazy_experts",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_canonical": "False"
+        },
+        {
+          "name": "seq_len",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_canonical": "0"
+        },
+        {
+          "name": "hidden_size",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_canonical": "0"
+        },
+        {
+          "name": "num_layers",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_canonical": "0"
+        },
+        {
+          "name": "ce_chunk_tokens",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_canonical": "128"
+        },
+        {
+          "name": "ce_vocab_tile",
+          "kind": "KEYWORD_ONLY",
+          "has_default": true,
+          "default_canonical": "32768"
+        }
+      ]
     },
     "polar_express_ortho": {
       "defining_module": "zipsr_mlx.optim.muon",

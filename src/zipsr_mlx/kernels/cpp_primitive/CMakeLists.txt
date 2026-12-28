@@ -49,6 +49,7 @@ nanobind_add_module(
   zipsr_batch_primitive.cpp
   zipsr_muon_primitive.cpp
   zipsr_muon_ext_primitive.cpp
+  zipsr_muon_lazy_primitive.cpp
   zipsr_emb_rowv_primitive.cpp
   zipsr_emb_lazy_primitive.cpp
   bindings.cpp

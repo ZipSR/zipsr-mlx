@@ -27,6 +27,7 @@ from ..core.policy import (
     _segment_matches,
     is_no_decay_param,
 )
+from ._muon_moe_lazy import dispatch_muon_int8_lazy_chunk, dispatch_muon_wb_lazy_chunk
 from ._muon_pe_ops import _pe_iterate, _pe_iterate_syrk, _syrk_or_matmul
 from ._muon_sparse_tile import (
     dispatch_muon_int8,
@@ -54,6 +55,8 @@ class _MoeStepCtx:
     uparams: Any
     coeffs: tuple[tuple[float, float, float], ...]
     w_dt: Any
+    lazy_beta_eff: Any | None = None
+    lazy_d_wd: Any | None = None
 
 
 def is_muon_3d_moe_param(paths: list[str], shape: tuple[int, ...]) -> bool:
@@ -198,6 +201,17 @@ def _writeback_chunk(
     eff_lr, decay = resolve_muon_eff_lr_and_decay(
         ctx.lr_f, (sh[1], sh[2]), o_chunk, ctx.cfg.adjust_lr_mode, ctx.cfg.weight_decay, mx
     )
+    if ctx.lazy_d_wd is not None:
+        e_in_win = (ctx.e_idx >= e0) & (ctx.e_idx < e0 + k_cur)
+        slots = mx.where(e_in_win & active, ctx.e_idx - e0, mx.array(-2, mx.int32))
+        p_n = dispatch_muon_wb_lazy_chunk(
+            e0, k_cur, p_box, o_chunk, slots, ctx.lazy_d_wd, decay, eff_lr,
+            sh, ctx.use_cwd, ctx.uparams, mx, ctx.ext,
+        )  # fmt: skip
+        del o_chunk, slots
+        mx.eval(p_n)
+        p_box.append(p_n)
+        return
     idx_wb = getattr(ctx.ext, "zipsr_muon_indexed_writeback", None) if ctx.ext else None
     if callable(idx_wb) and p_box[0].dtype in (mx.bfloat16, mx.uint16):
         e_in_win = (ctx.e_idx >= e0) & (ctx.e_idx < e0 + k_cur)
@@ -243,8 +257,6 @@ def _store_k2_momentum_window(
     mq_c = mx.reshape(k2_out[0], (k_cur, sh[1], sh[2]))
     ms_c = mx.reshape(k2_out[1], (k_cur, sh[1], (sh[2] + 127) // 128))
     if k_cur >= sh[0]:
-        m_boxes[0].pop()
-        m_boxes[1].pop()
         mq_n, ms_n = mq_c, ms_c
     else:
         mq_n, ms_n = m_boxes[0].pop(), m_boxes[1].pop()
@@ -257,6 +269,34 @@ def _store_k2_momentum_window(
     return k2_out[2], (k2_out[3] if ctx.use_syrk else None)
 
 
+def _run_chunk_k2(
+    e0: int,
+    k_cur: int,
+    m_boxes: tuple[list[Any], list[Any]],
+    g_3d: Any,
+    ctx: _MoeStepCtx,
+) -> Any:
+    mx, sh = ctx.mx, ctx.shape
+    n_blk = (sh[2] + 127) // 128
+    if k_cur >= sh[0]:
+        g_c = mx.reshape(g_3d, (sh[0] * sh[1], sh[2]))
+        mq_c = mx.reshape(m_boxes[0].pop(), (sh[0] * sh[1], sh[2]))
+        ms_c = mx.reshape(m_boxes[1].pop(), (sh[0] * sh[1], n_blk))
+    else:
+        g_c = mx.reshape(g_3d[e0 : e0 + k_cur], (k_cur * sh[1], sh[2]))
+        mq_c = mx.reshape(m_boxes[0][0][e0 : e0 + k_cur], (k_cur * sh[1], sh[2]))
+        ms_c = mx.reshape(m_boxes[1][0][e0 : e0 + k_cur], (k_cur * sh[1], n_blk))
+    if ctx.lazy_beta_eff is not None:
+        b_slice = ctx.lazy_beta_eff if k_cur >= sh[0] else ctx.lazy_beta_eff[e0 : e0 + k_cur]
+        return dispatch_muon_int8_lazy_chunk(
+            g_c, mq_c, ms_c, b_slice, sh[1], ctx.cfg, ctx.is_first, mx, ctx.ext
+        )
+    return dispatch_muon_int8(
+        ctx.name, g_c, mq_c, ms_c, ctx.cfg, ctx.is_first, mx, ctx.ext,
+        return_norm_sq=ctx.use_syrk,
+    )  # fmt: skip
+
+
 def _step_expert_chunk(
     e0: int,
     k_cur: int,
@@ -266,17 +306,12 @@ def _step_expert_chunk(
     ctx: _MoeStepCtx,
 ) -> None:
     mx, sh = ctx.mx, ctx.shape
-    k2_out = dispatch_muon_int8(
-        ctx.name,
-        mx.reshape(g_3d[e0 : e0 + k_cur], (k_cur * sh[1], sh[2])),
-        mx.reshape(boxes[1][0][e0 : e0 + k_cur], (k_cur * sh[1], sh[2])),
-        mx.reshape(boxes[2][0][e0 : e0 + k_cur], (k_cur * sh[1], (sh[2] + 127) // 128)),
-        ctx.cfg, ctx.is_first, mx, ctx.ext, return_norm_sq=ctx.use_syrk,
-    )  # fmt: skip
+    k2_out = _run_chunk_k2(e0, k_cur, (boxes[1], boxes[2]), g_3d, ctx)
     upd_raw, sq_raw = _store_k2_momentum_window(e0, k_cur, (boxes[1], boxes[2]), k2_out, ctx)
     del k2_out
     act_c = active[e0 : e0 + k_cur]
     x = _normalize_chunk(upd_raw, sq_raw, k_cur, act_c, ctx)
+    del upd_raw, sq_raw
     o_c = (
         _pe_iterate_syrk(x, ctx.coeffs, mx.bfloat16, mx, ctx.ext, tall=(sh[1] > sh[2]))
         if ctx.use_syrk
@@ -311,15 +346,18 @@ def _resolve_chunk_args(
 def _build_moe_ctx(
     name: str, sh: tuple[int, int, int], is_first: bool, cfg: Any, step_bc: int,
     lr_f: float, mx: Any, ext: Any | None,
+    *, lazy_beta_eff: Any | None = None, lazy_d_wd: Any | None = None,
 ) -> _MoeStepCtx:  # fmt: skip
     w_dt = resolve_work_dtype(cfg.work_dtype, mx)
     use_cwd = bool(cfg.cwd_2d_only and not is_no_decay_param(name, (sh[1], sh[2])))
+    use_syrk = bool(lazy_beta_eff is not None or (ext is not None and w_dt == mx.bfloat16))
     return _MoeStepCtx(
         name=name, shape=sh, is_first=is_first, use_cwd=use_cwd,
-        use_syrk=bool(ext is not None and w_dt == mx.bfloat16),
+        use_syrk=use_syrk,
         cfg=cfg, lr_f=lr_f, mx=mx, ext=ext, e_idx=mx.arange(sh[0], dtype=mx.int32),
         uparams=_pack_moe_uparams(name, cfg, step_bc, use_cwd, mx),
         coeffs=_resolve_moe_coeffs(cfg), w_dt=w_dt,
+        lazy_beta_eff=lazy_beta_eff, lazy_d_wd=lazy_d_wd,
     )  # fmt: skip
 
 
@@ -338,8 +376,10 @@ def step_muon_moe3d_param(
     ext: Any | None,
     expert_chunk_size: int | Literal["auto"] = "auto",
     window_size: int | None = None,
+    lazy_beta_eff: Any | None = None,
+    lazy_d_wd: Any | None = None,
 ) -> tuple[Any, Any, Any]:
-    """Update 3D SwitchLinear expert tensor (E, D_out, D_in) via microbatched PE (zero .item())."""
+    """Update 3D SwitchLinear expert tensor (E, D_out, D_in) via microbatched PE (zero host sync)."""
     if getattr(mx, "float16", object()) in (p_3d.dtype, g_3d.dtype):
         raise ValueError(f"ZipSRMuon 3D param {name!r} forbids float16.")
     sh = (int(p_3d.shape[0]), int(p_3d.shape[1]), int(p_3d.shape[2]))
@@ -349,7 +389,10 @@ def step_muon_moe3d_param(
     del p_3d, mq_in, ms_in, mq0, ms0
     mx.eval(boxes[0][0], boxes[1][0], boxes[2][0])
     active = _resolve_moe_active_mask(g_3d, expert_counts, mx)
-    ctx = _build_moe_ctx(name, sh, is_first, cfg, step_bc, lr_f, mx, ext)
+    ctx = _build_moe_ctx(
+        name, sh, is_first, cfg, step_bc, lr_f, mx, ext,
+        lazy_beta_eff=lazy_beta_eff, lazy_d_wd=lazy_d_wd,
+    )  # fmt: skip
     for e0 in range(0, sh[0], chunk_k):
         _step_expert_chunk(e0, min(chunk_k, sh[0] - e0), boxes, g_3d, active, ctx)
     return boxes[0].pop(), boxes[1].pop(), boxes[2].pop()

@@ -40,6 +40,7 @@ from ._fair_6axis import (
     process_rss_gib,
     read_macos_swap_used_mb,
 )
+from ._plan_cli import add_plan_args, run_plan_cli
 
 _METAL_FILE = Path(__file__).resolve().parents[1] / "kernels" / "zipsr_metal.metal"
 # Standard transformer presets (2D SwiGLU) plus multi-arch moe-switch and unshrunk-vocab suites.
@@ -352,7 +353,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cache-limit-mb", type=int, default=None)
     ap.add_argument("--emit-leaderboard-row", action="store_true")
     ap.add_argument("--out", type=Path, default=None)
+    add_plan_args(ap)
     args = ap.parse_args(argv)
+    if args.plan_memory:
+        return run_plan_cli(args, _parse_scales, _preset_shapes)
     if args.cache_limit_mb is not None and args.cache_limit_mb < 0:
         raise SystemExit(f"Invalid --cache-limit-mb: {args.cache_limit_mb} (must be >= 0)")
     if args.backend == "cpp_ext":

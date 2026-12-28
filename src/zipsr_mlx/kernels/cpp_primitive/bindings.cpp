@@ -147,6 +147,45 @@ NB_MODULE(zipsr_mlx_ext, m) {
       nb::arg("win_start_e") = 0, nb::arg("win_count_e") = -1);
 
   m.def(
+      "zipsr_muon_int8_lazy_3d_step",
+      [](const mlx::core::array& g_in,
+         const mlx::core::array& mq_in,
+         const mlx::core::array& ms_in,
+         const mlx::core::array& beta_eff,
+         const mlx::core::array& dims,
+         const mlx::core::array& fparams,
+         const mlx::core::array& uparams,
+         bool bf16_grad,
+         int d_out) {
+        return zipsr_mlx::zipsr_muon_int8_lazy_3d_step(
+            g_in, mq_in, ms_in, beta_eff, dims, fparams, uparams,
+            zipsr_mlx::ZipSRMuonLazyInt8Config{bf16_grad, d_out});
+      },
+      nb::arg("g_in"), nb::arg("mq_in"), nb::arg("ms_in"), nb::arg("beta_eff"),
+      nb::arg("dims"), nb::arg("fparams"), nb::arg("uparams"),
+      nb::arg("bf16_grad") = false, nb::arg("d_out") = 0);
+
+  m.def(
+      "zipsr_muon_indexed_writeback_lazy",
+      [](const mlx::core::array& p_3d,
+         const mlx::core::array& o_win,
+         const mlx::core::array& expert_slot,
+         const mlx::core::array& d_wd_catchup,
+         const mlx::core::array& dims,
+         const mlx::core::array& fparams,
+         const mlx::core::array& uparams,
+         bool bf16_ortho,
+         int win_start_e,
+         int win_count_e) {
+        return zipsr_mlx::zipsr_muon_indexed_writeback_lazy(
+            p_3d, o_win, expert_slot, d_wd_catchup, dims, fparams, uparams,
+            zipsr_mlx::ZipSRMuonLazyIdxWbConfig{bf16_ortho, win_start_e, win_count_e});
+      },
+      nb::arg("p_3d"), nb::arg("o_win"), nb::arg("expert_slot"), nb::arg("d_wd_catchup"),
+      nb::arg("dims"), nb::arg("fparams"), nb::arg("uparams"), nb::arg("bf16_ortho") = false,
+      nb::arg("win_start_e") = 0, nb::arg("win_count_e") = -1);
+
+  m.def(
       "zipsr_bf16_syrk",
       [](const mlx::core::array& x_in, const mlx::core::array& dims, bool tall) {
         return zipsr_mlx::zipsr_bf16_syrk(x_in, dims, zipsr_mlx::ZipSRBf16SyrkConfig{tall});

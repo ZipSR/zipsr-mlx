@@ -179,7 +179,12 @@ class CpuMxArray:
         return self._bin(other, np.bitwise_and, "bool")
 
     def __getitem__(self, key: Any) -> CpuMxArray:
+        if isinstance(key, CpuMxArray):
+            return CpuMxArray(self._data[key._data], self.dtype)
         return CpuMxArray(self._data[key], self.dtype)
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        self._data[key] = _wrap_dtype(_as_raw(value), self.dtype)
 
 
 class _BaseOptimizer:
@@ -348,11 +353,31 @@ class CpuMlxBackend:
         mx.minimum = lambda a, b: CpuMxArray(np.minimum(_as_raw(a), _as_raw(b)), "float32")  # type: ignore[attr-defined]
         mx.matmul = lambda a, b: CpuMxArray(_as_raw(a) @ _as_raw(b), "float32")  # type: ignore[attr-defined]
         mx.where = lambda c, x, y: CpuMxArray(
-            np.where(_as_raw(c), _as_raw(x), _as_raw(y)), "float32"
+            np.where(_as_raw(c), _as_raw(x), _as_raw(y)),
+            x.dtype
+            if isinstance(x, CpuMxArray)
+            else (y.dtype if isinstance(y, CpuMxArray) else "float32"),
         )  # type: ignore[attr-defined]
         mx.take = lambda a, idx, axis=0: CpuMxArray(
             np.take(_as_raw(a), _as_raw(idx).astype(np.int64), axis=axis), a.dtype
         )  # type: ignore[attr-defined]
+        mx.arange = lambda n, dtype="int32": CpuMxArray(
+            np.arange(int(n), dtype=_NP_DTYPES[dtype]), dtype
+        )  # type: ignore[attr-defined]
+        mx.abs = lambda a: CpuMxArray(np.abs(_as_raw(a)), a.dtype)  # type: ignore[attr-defined]
+        mx.floor = lambda a: CpuMxArray(np.floor(_as_raw(a)), "float32")  # type: ignore[attr-defined]
+        mx.log2 = lambda a: CpuMxArray(np.log2(_as_raw(a)), "float32")  # type: ignore[attr-defined]
+        mx.power = lambda a, b: CpuMxArray(np.power(_as_raw(a), _as_raw(b)), "float32")  # type: ignore[attr-defined]
+        mx.clip = lambda a, lo, hi: CpuMxArray(
+            np.clip(_as_raw(a), _as_raw(lo), _as_raw(hi)), "float32"
+        )  # type: ignore[attr-defined]
+        mx.round = lambda a: CpuMxArray(np.round(_as_raw(a)), "float32")  # type: ignore[attr-defined]
+        mx.repeat = lambda a, reps, axis=0: CpuMxArray(
+            np.repeat(_as_raw(a), reps, axis=axis), a.dtype
+        )  # type: ignore[attr-defined]
+        mx.pad = lambda a, pw: CpuMxArray(np.pad(_as_raw(a), pw), a.dtype)  # type: ignore[attr-defined]
+        mx.swapaxes = lambda a, a1, a2: CpuMxArray(np.swapaxes(_as_raw(a), a1, a2), a.dtype)  # type: ignore[attr-defined]
+        mx.reshape = lambda a, sh: a.reshape(sh)  # type: ignore[attr-defined]
         mx.eval = lambda *_a: setattr(self, "eval_count", self.eval_count + 1)  # type: ignore[attr-defined]
         mx.compile = lambda fn, shapeless=False: self.compile_calls.append(bool(shapeless)) or fn  # type: ignore[attr-defined]
         fast = types.ModuleType("mlx.core.fast")

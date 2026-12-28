@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import dataclasses
+import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -32,6 +33,7 @@ from ..core.policy import (
     _segment_matches,
 )  # fmt: skip
 from ..kernels._ext_loader import try_load_cpp_extension
+from ._muon_moe_lazy import ensure_moe_lazy_schedules, flush_lazy_experts_impl
 from ._muon_pe_ops import apply_normuon_post_ortho
 from ._muon_pe_ops import polar_express_ortho as polar_express_ortho
 from ._muon_policy import (
@@ -173,6 +175,11 @@ class ZipSRMuon:
         self._muon_weight_bytes: dict[str, int] = {}
         self._sparse_ages: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         self._sparse_steps: dict[str, int] = {}
+        self._bound_model_ref: weakref.ref[Any] | None = None
+        self._moe_last_step: dict[str, Any] = {}
+        self._moe_lazy_dirty: dict[str, bool] = {}
+        self._moe_lazy_sched: Any | None = None
+        self._moe_lazy_sched_nd: Any | None = None
 
     @property
     def using_cpp_extension(self) -> bool:
@@ -320,15 +327,18 @@ class ZipSRMuon:
         mx: Any,
         tree_unflatten: Any,
         expert_counts: Any | None,
+        *,
+        lazy_experts: bool = False,
     ) -> Any:
         return step_muon_group_one(
-            self, model, paths, p_box, grad, step_bc, mx, tree_unflatten, expert_counts
-        )
+            self, model, paths, p_box, grad, step_bc, mx, tree_unflatten, expert_counts,
+            lazy_experts=lazy_experts,
+        )  # fmt: skip
 
     def _run_muon_groups(
         self, model: Any, muon_g: list[tuple[list[str], Any]],
         flat_g: dict[str, Any], step_bc: int, mx: Any, tree_unflatten: Any,
-        *, expert_counts: Any | None = None,
+        *, expert_counts: Any | None = None, lazy_experts: bool = False,
     ) -> None:  # fmt: skip
         while muon_g:
             paths, param = muon_g.pop(0)
@@ -339,8 +349,9 @@ class ZipSRMuon:
             p_box = [param]
             del param
             p_new = self._step_muon_group_one(
-                model, paths, p_box, grad, step_bc, mx, tree_unflatten, expert_counts
-            )
+                model, paths, p_box, grad, step_bc, mx, tree_unflatten, expert_counts,
+                lazy_experts=lazy_experts,
+            )  # fmt: skip
             model.update(tree_unflatten([(path, p_new) for path in paths]))
             del grad, p_new
 
@@ -352,27 +363,41 @@ class ZipSRMuon:
         lr: float | None = None,
         aux_lr: float | None = None,
         expert_counts: dict[str, Any] | Any | None = None,
+        lazy_experts: bool = False,
     ) -> float:
-        """Execute one hybrid step: Muon 2D/3D-MoE trunk + ZipSRAdamW auxiliary params."""
+        """Execute one hybrid step: Muon 2D/3D-MoE trunk + ZipSRAdamW auxiliary params.
+
+        When ``lazy_experts=True``, 3D MoE experts run zero-drift sparse Muon
+        (``inactive_wd_only`` semantics with O(1) prefix log-WD catchup and no stale
+        orthogonalization steps). Call ``flush_lazy_experts(model)`` before eval or
+        safetensors export; ``state_dict()`` flushes automatically (fail-closed if
+        the bound model weakref has expired).
+        """
         mx, tree_flatten, tree_unflatten = _import_mlx_utils()
+        try:
+            self._bound_model_ref = weakref.ref(model)
+        except TypeError:
+            self._bound_model_ref = None
         self._last_lr = self._resolve_lr(self.step_num, lr)
+        step_bc = self.step_num + 1
+        if lazy_experts or self._moe_lazy_sched is not None:
+            ensure_moe_lazy_schedules(self, self._last_lr, step_bc)
         flat_g = dict(tree_flatten(grads))
         muon_g, aux_g = partition_muon_aux(
             _group_tied_params(list(tree_flatten(model.trainable_parameters()))),
             is_muon_2d_param,
         )
         self._run_muon_groups(
-            model,
-            muon_g,
-            flat_g,
-            self.step_num + 1,
-            mx,
-            tree_unflatten,
-            expert_counts=expert_counts,
-        )
+            model, muon_g, flat_g, step_bc, mx, tree_unflatten,
+            expert_counts=expert_counts, lazy_experts=lazy_experts,
+        )  # fmt: skip
         run_aux_groups(model, self.aux_optimizer, aux_g, flat_g, aux_lr, mx, tree_unflatten)
-        self.step_num += 1
+        self.step_num = step_bc
         return self._last_lr
+
+    def flush_lazy_experts(self, model: Any | None = None) -> int:
+        """Catch up any dirty lazy 3D MoE experts to ``step_num`` (0-bit idempotent)."""
+        return flush_lazy_experts_impl(self, model=model)
 
     # mlx.optimizers.Optimizer protocol methods (for mlx_lm.tuner.trainer compatibility).
     def init(self, parameters: Any) -> None:
@@ -416,10 +441,16 @@ class ZipSRMuon:
         summary = compute_muon_memory_bytes(
             self.muon_state, self._muon_weight_bytes, self.normuon_v, self._sparse_ages
         )
-        return {**summary, "aux": self.aux_optimizer.memory_summary()}
+        moe_ls_b = sum(int(v.nbytes) for v in self._moe_last_step.values())
+        return {
+            **summary,
+            "moe_last_step_bytes": moe_ls_b,
+            "aux": self.aux_optimizer.memory_summary(),
+        }
 
     def state_dict(self) -> dict[str, Any]:
-        """Export Schema v1 pure-JSON metadata + flat MLX tensor dict (zero pickle)."""
+        """Export Schema v1 pure-JSON metadata + flat MLX tensor dict (auto-flushes lazy MoE)."""
+        self.flush_lazy_experts()
         return export_muon_state_dict(self, _import_mlx_utils()[0])
 
     def load_state_dict(self, state: dict[str, Any], *, strict_config: bool = True) -> None:

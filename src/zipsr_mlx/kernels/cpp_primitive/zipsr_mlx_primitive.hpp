@@ -9,5 +9,6 @@
 #include "zipsr_emb_rowv_primitive.hpp"
 #include "zipsr_metal_library.hpp"
 #include "zipsr_muon_ext_primitive.hpp"
+#include "zipsr_muon_lazy_primitive.hpp"
 #include "zipsr_muon_primitive.hpp"
 #include "zipsr_primitive_common.hpp"

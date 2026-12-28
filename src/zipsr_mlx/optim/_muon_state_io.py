@@ -128,13 +128,25 @@ def step_muon_sparse_tile(
     return write_sparse_subtile(opt, name, p, o_sub, (r_lut, c_lut), step_bc, lr_f, mx)
 
 
-def export_muon_state_dict(opt: Any, mx: Any) -> dict[str, Any]:
-    """Export Schema v1 pure-JSON metadata + flat MLX tensor dict (zero pickle)."""
+def _flatten_muon_tensors(opt: Any, mx: Any) -> tuple[dict[str, Any], dict[str, list[int]]]:
     tensors: dict[str, Any] = {}
+    moe3d_shapes: dict[str, list[int]] = {}
     for name in sorted(opt.muon_state):
-        tensors[f"muon.{name}.mq"], tensors[f"muon.{name}.ms"] = opt.muon_state[name]
+        mq, ms = opt.muon_state[name]
+        if len(mq.shape) == 3:
+            sh = [int(mq.shape[0]), int(mq.shape[1]), int(mq.shape[2])]
+            moe3d_shapes[name] = sh
+            mq = mx.reshape(mq, (sh[0] * sh[1], sh[2]))
+            ms = mx.reshape(ms, (sh[0] * sh[1], (sh[2] + 127) // 128))
+        tensors[f"muon.{name}.mq"], tensors[f"muon.{name}.ms"] = mq, ms
     for name in sorted(opt.normuon_v):
         tensors[f"normuon.{name}.v"] = opt.normuon_v[name]
+    return tensors, moe3d_shapes
+
+
+def export_muon_state_dict(opt: Any, mx: Any) -> dict[str, Any]:
+    """Export Schema v1 pure-JSON metadata + flat MLX tensor dict (zero pickle)."""
+    tensors, moe3d_shapes = _flatten_muon_tensors(opt, mx)
     if tensors:
         mx.eval(*tensors.values())
     meta: dict[str, Any] = {
@@ -147,6 +159,8 @@ def export_muon_state_dict(opt: Any, mx: Any) -> dict[str, Any]:
         "normuon_keys": sorted(opt.normuon_v),
         "weight_bytes": dict(opt._muon_weight_bytes),
     }
+    if moe3d_shapes:
+        meta["moe3d_shapes"] = moe3d_shapes
     if opt._sparse_ages:
         meta["sparse_ages"] = {
             k: [r.tolist(), c.tolist()] for k, (r, c) in sorted(opt._sparse_ages.items())
@@ -155,15 +169,44 @@ def export_muon_state_dict(opt: Any, mx: Any) -> dict[str, Any]:
     return {"meta": meta, "tensors": tensors, "aux": opt.aux_optimizer.state_dict()}
 
 
+def _restore_moe3d_shapes(
+    muon_state: dict[str, tuple[Any, Any]], moe3d_shapes: dict[str, Any]
+) -> dict[str, tuple[Any, Any]]:
+    if not moe3d_shapes:
+        return muon_state
+    from ._shared import import_mlx_utils as _import_mlx_utils
+
+    mx = _import_mlx_utils()[0]
+    restored = dict(muon_state)
+    for name, raw_sh in moe3d_shapes.items():
+        if name not in restored:
+            raise ValueError(f"Missing MoE 3D state tensor for {name!r}")
+        e_dim, d_out, d_in = int(raw_sh[0]), int(raw_sh[1]), int(raw_sh[2])
+        mq, ms = restored[name]
+        if int(mq.shape[0]) != e_dim * d_out or int(mq.shape[1]) != d_in:
+            raise ValueError(f"MoE 3D shape mismatch for {name!r}: {mq.shape} vs {raw_sh}")
+        n_blk = (d_in + 127) // 128
+        restored[name] = (
+            mx.reshape(mq, (e_dim, d_out, d_in)),
+            mx.reshape(ms, (e_dim, d_out, n_blk)),
+        )
+    return restored
+
+
 def import_muon_state_dict(opt: Any, state: dict[str, Any], *, strict_config: bool = True) -> None:
     """Fail-closed atomic restore of Muon, NorMuon, sparse ages, and aux AdamW."""
     meta, parsed = prevalidate_muon_ckpt(state, _MUON_SCHEMA_VERSION, _MUON_CKPT_FORMAT)
     if strict_config and meta.get("config") != dataclasses.asdict(opt.config):
         raise ValueError("ZipSRMuon checkpoint config mismatch")
+    restored_muon = _restore_moe3d_shapes(parsed["muon_state"], meta.get("moe3d_shapes") or {})
     opt.aux_optimizer.load_state_dict(state["aux"], strict_config=strict_config)
-    opt.muon_state = parsed["muon_state"]
+    opt.muon_state = restored_muon
     opt.normuon_v = parsed["normuon_v"]
     opt._muon_weight_bytes = parsed["weight_bytes"]
     opt._sparse_ages = parsed["sparse_ages"]
     opt._sparse_steps = parsed["sparse_steps"]
     opt.step_num, opt._last_lr = parsed["step_num"], parsed["last_lr"]
+    opt._moe_last_step = {}
+    opt._moe_lazy_dirty = {}
+    opt._moe_lazy_sched = None
+    opt._moe_lazy_sched_nd = None

@@ -25,7 +25,8 @@ from ..core.constants import (
     resolve_polar_express_coeffs,
 )
 from ..core.policy import is_no_decay_param
-from ._muon_moe3d import is_muon_3d_moe_param, step_muon_moe3d_param
+from ._muon_moe3d import _resolve_moe_active_mask, is_muon_3d_moe_param, step_muon_moe3d_param
+from ._muon_moe_lazy import prepare_moe_lazy_step
 from ._muon_pe_ops import _pe_iterate_syrk, _syrk_or_matmul, polar_express_ortho
 from ._muon_sparse_tile import (
     dispatch_muon_bf16_writeback,
@@ -234,6 +235,56 @@ def dispatch_muon_momentum_and_ortho(
     return mq_out, ms_out, o_t, False
 
 
+def _step_moe3d_group_one(
+    opt: Any,
+    model: Any,
+    paths: list[str],
+    p_box: list[Any],
+    grad: Any,
+    step_bc: int,
+    mx: Any,
+    tree_unflatten: Any,
+    ec: Any | None,
+    lazy_experts: bool,
+) -> Any:
+    m_boxes = [[x] for x in opt.muon_state.pop(paths[0], (None, None))]
+    lazy = (
+        prepare_moe_lazy_step(
+            opt,
+            paths[0],
+            (int(p_box[0].shape[0]), int(p_box[0].shape[1]), int(p_box[0].shape[2])),
+            _resolve_moe_active_mask(grad, ec, mx),
+            step_bc,
+            mx,
+        )
+        if lazy_experts
+        else (None, None, None)
+    )
+    model.update(tree_unflatten([(pt, mx.zeros((0,), dtype=p_box[0].dtype)) for pt in paths]))
+    p_new, mq_out, ms_out = step_muon_moe3d_param(
+        paths[0],
+        p_box.pop(),
+        grad,
+        m_boxes[0].pop(),
+        m_boxes[1].pop(),
+        expert_counts=ec,
+        cfg=opt.config,
+        step_bc=step_bc,
+        lr_f=opt._last_lr,
+        mx=mx,
+        ext=opt._ext,
+        lazy_beta_eff=lazy[1],
+        lazy_d_wd=lazy[0],
+    )
+    opt.muon_state[paths[0]], opt._muon_weight_bytes[paths[0]] = (mq_out, ms_out), int(p_new.nbytes)
+    if lazy[2] is not None:
+        mx.eval(p_new, mq_out, ms_out, lazy[2])
+        opt._moe_last_step[paths[0]], opt._moe_lazy_dirty[paths[0]] = lazy[2], True
+    else:
+        mx.eval(p_new, mq_out, ms_out)
+    return p_new
+
+
 def step_muon_group_one(
     opt: Any,
     model: Any,
@@ -244,39 +295,15 @@ def step_muon_group_one(
     mx: Any,
     tree_unflatten: Any,
     expert_counts: Any | None,
+    *,
+    lazy_experts: bool = False,
 ) -> Any:
     if len(p_box[0].shape) != 3:
         return opt._step_muon_param_box(
-            paths[0],
-            p_box,
-            grad,
-            step_bc,
-            opt._last_lr,
-            mx,
-            model=model,
-            paths=paths,
-            tree_unflatten=tree_unflatten,
-        )
-    mq_in, ms_in = opt.muon_state.pop(paths[0], (None, None))
-    mq_box, ms_box = [mq_in], [ms_in]
-    del mq_in, ms_in
+            paths[0], p_box, grad, step_bc, opt._last_lr, mx,
+            model=model, paths=paths, tree_unflatten=tree_unflatten,
+        )  # fmt: skip
     ec = expert_counts.get(paths[0]) if isinstance(expert_counts, dict) else expert_counts
-    p_dt = p_box[0].dtype
-    model.update(tree_unflatten([(pt, mx.zeros((0,), dtype=p_dt)) for pt in paths]))
-    p_new, mq_out, ms_out = step_muon_moe3d_param(
-        paths[0],
-        p_box.pop(),
-        grad,
-        mq_box.pop(),
-        ms_box.pop(),
-        expert_counts=ec,
-        cfg=opt.config,
-        step_bc=step_bc,
-        lr_f=opt._last_lr,
-        mx=mx,
-        ext=opt._ext,
+    return _step_moe3d_group_one(
+        opt, model, paths, p_box, grad, step_bc, mx, tree_unflatten, ec, lazy_experts
     )
-    opt.muon_state[paths[0]] = (mq_out, ms_out)
-    opt._muon_weight_bytes[paths[0]] = int(p_new.nbytes)
-    mx.eval(p_new, mq_out, ms_out)
-    return p_new
