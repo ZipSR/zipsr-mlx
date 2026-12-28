@@ -60,6 +60,10 @@ def test_setup_cmake_configure_cmd_and_artifact_install(tmp_path: Path) -> None:
     installed = mod._install_built_artifacts(bdir, tdir)  # type: ignore[attr-defined]
     assert len(installed) == 2
     assert (tdir / "zipsr_metal.metallib").is_file()
+    with pytest.raises(SystemExit, match="requires mlx >= 0.31"):
+        mod._check_min_mlx_version("0.30.6")  # type: ignore[attr-defined]
+    mod._check_min_mlx_version("0.31.0")  # type: ignore[attr-defined]
+    mod._check_min_mlx_version("0.33.0")  # type: ignore[attr-defined]
 
 
 def test_setup_probe_and_ext_loader_abi_guard(

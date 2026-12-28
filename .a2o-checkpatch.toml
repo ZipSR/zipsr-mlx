@@ -48,7 +48,7 @@ max_elif_chain = 4
 fossil_test_regex = '(?i)(?:(?:^|_)(?:v\d+|phase\d*|gate\d*|audit|fix|reg\d+|m4_reg\d*|stage\d*|wi\d+|redteam|wave\d+|patch\d+|rc\d+|rt\d+|pr\d{3,}|p\d+|path[a-z])(?:_|\.|(?=\d)|$)|_mock\.py$)'
 
 [antimock]
-max_stubs_per_optional_dep_file = 3
+max_stubs_per_optional_dep_file = 2
 optional_dep_allowlist = [
     "tests/cpu/boundary/test_bench_cli_and_dispatch_boundary.py",
     "tests/cpu/boundary/test_cpp_setup_and_ext_loader_boundary.py",

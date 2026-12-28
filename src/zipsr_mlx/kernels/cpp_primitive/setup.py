@@ -120,7 +120,13 @@ def _install_built_artifacts(build_dir: Path, target_dir: Path) -> list[Path]:
             dst = target_dir / src.name
             shutil.copy2(src, dst)
             installed.append(dst)
-        for asset in ("zipsr_metal.metallib", "zipsr_metal.metal", "zipsr_metal_ext.metal"):
+        for asset in (
+            "zipsr_metal.metallib",
+            "zipsr_metal.metal",
+            "zipsr_metal_emb.metal",
+            "zipsr_metal_ext.metal",
+            "zipsr_metal_muon_wb.metal",
+        ):
             src_asset = build_dir / asset
             if src_asset.is_file():
                 dst_asset = target_dir / asset
@@ -151,6 +157,21 @@ def _probe_mlx_and_nanobind_paths() -> tuple[str, str, str]:
     return mlx_dir, nb_dir, mlx_ver
 
 
+def _check_min_mlx_version(mlx_version: str) -> None:
+    """Fail fast with actionable guidance when mlx < 0.31 lacks get_command_encoder."""
+    parts: list[int] = []
+    for tok in str(mlx_version).split(".")[:2]:
+        digits = "".join(ch for ch in tok if ch.isdigit())
+        if not digits:
+            return
+        parts.append(int(digits))
+    if len(parts) == 2 and tuple(parts) < (0, 31):
+        raise SystemExit(
+            f"C++26 extension requires mlx >= 0.31 (found mlx=={mlx_version}); "
+            "mlx 0.30.x uses pure-Python metal_py fallback automatically."
+        )
+
+
 def _run_cmake_build(
     target_dir: Path, allow_runtime_metal: bool, force_runtime_metal: bool = False
 ) -> list[Path]:
@@ -158,6 +179,7 @@ def _run_cmake_build(
     build_dir = cpp_dir / "build"
     build_dir.mkdir(parents=True, exist_ok=True)
     mlx_dir, nb_dir, mlx_ver = _probe_mlx_and_nanobind_paths()
+    _check_min_mlx_version(mlx_ver)
     env = os.environ.copy()
     subprocess.check_call(
         _build_cmake_configure_cmd(

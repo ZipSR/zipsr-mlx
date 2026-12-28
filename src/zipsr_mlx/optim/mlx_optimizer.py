@@ -20,56 +20,45 @@ import weakref
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..core.policy import (
-    FP32IslandFn,
-    ZipSRConfig,
-    is_cautious_exempt_param,
-    is_fp32_island,
-    is_no_decay_param,
-    should_use_emb_rowv,
-)
-from ..kernels.metal_dispatch import build_adamw_dims_seed_flags, get_adamw_kernel
+from ..core.policy import FP32IslandFn, ZipSRConfig
+from ..kernels.metal_dispatch import build_adamw_dims_seed_flags
 from ._compiled_trainer import build_compiled_trainer, step_layer_group_impl
 from ._emb_lazy_ops import (
     LazyEmbCoastSchedule,
-    allocate_emb_lazy_state,
     apply_lazy_embedding_gradients_impl,
     flush_lazy_rows_impl,
 )
 from ._emb_rowv_ops import (
     _eval_scheduler,
-    allocate_emb_rowv_state,
     build_fallback_optimizer_base,
     collect_emb_rowv_state,
     export_mlx_optimizer_state_dict,
     import_mlx_optimizer_state_dict,
-    launch_emb_rowv_graph,
 )
 from ._layerwise_trainer import build_layerwise_compiled_trainer
 from ._mlx_graph import (
     GraphStepContext,
     KeyPath,
-    apply_fp32_graph,
     build_graph_step_ctx,
     build_update_tree,
-    dispatch_batch_entries,
     ensure_state_skeleton,
     flatten_key_paths,
     has_restored_state,
     is_leaf_array,
-    lookup_key_path,
     walk_buckets_counts,
 )
-from ._shared import (
-    emit_fp16_warning,
-    group_tied_params,
-    import_mx,
-    key_path_to_str,
-    stable_param_seed,
-    sum_tied_grads,
-    validate_grad_shape,
-    validate_numel_bounds,
+from ._mlx_leaf_runner import (
+    alias_strs,
+    allocate_leaf_state,
+    apply_leaf_with_meta,
+    build_restored_meta,
+    cache_trunk_dims,
+    classify_leaf,
+    compute_updated_canon,
+    init_leaf_state,
+    launch_trunk_graph,
 )
+from ._shared import emit_fp16_warning, group_tied_params, import_mx
 
 LrOrSchedule = float | Callable[[Any], Any]
 
@@ -214,9 +203,7 @@ class ZipSRAdamWMLX(_OptimizerBase):
             if model is not None
             else (self._bound_model_ref() if self._bound_model_ref else None)
         )
-        if target is None:
-            return 0
-        return flush_lazy_rows_impl(self, target)
+        return 0 if target is None else flush_lazy_rows_impl(self, target)
 
     def apply_lazy_embedding_gradients(
         self,
@@ -230,13 +217,7 @@ class ZipSRAdamWMLX(_OptimizerBase):
     ) -> Any:
         """Apply sparse Mode B lazy_row_v_int8_m update (fail-closed on tied/OOB)."""
         return apply_lazy_embedding_gradients_impl(
-            self,
-            model,
-            param_path,
-            token_ids,
-            grad_rows,
-            lr=lr,
-            force_grid_mode=force_grid_mode,
+            self, model, param_path, token_ids, grad_rows, lr=lr, force_grid_mode=force_grid_mode
         )
 
     def make_compiled_trainer(
@@ -252,15 +233,10 @@ class ZipSRAdamWMLX(_OptimizerBase):
     ) -> Callable[..., tuple[Any, dict[str, Any]]]:
         """Build compiled trainer (auto single-graph when unclipped, two-stage P1a otherwise)."""
         return build_compiled_trainer(
-            self,
-            model,
-            loss_fn,
-            max_grad_norm=max_grad_norm,
-            grad_scale=grad_scale,
-            split_stages=split_stages,
-            compile_fwd_bwd=compile_fwd_bwd,
+            self, model, loss_fn, max_grad_norm=max_grad_norm, grad_scale=grad_scale,
+            split_stages=split_stages, compile_fwd_bwd=compile_fwd_bwd,
             compile_opt_step=compile_opt_step,
-        )
+        )  # fmt: skip
 
     def make_layerwise_compiled_trainer(
         self,
@@ -279,19 +255,11 @@ class ZipSRAdamWMLX(_OptimizerBase):
     ) -> Callable[..., tuple[float, dict[str, Any]]]:
         """Build opt-in experimental layerwise trainer (P1a remains default)."""
         return build_layerwise_compiled_trainer(
-            self,
-            model,
-            experimental_p1b=experimental_p1b,
-            tie=tie,
-            use_chunked_ce=use_chunked_ce,
-            compile_layers=compile_layers,
-            async_eval_opt=async_eval_opt,
-            max_grad_norm=max_grad_norm,
-            grad_accum=grad_accum,
-            chunk_tokens=chunk_tokens,
-            vocab_tile=vocab_tile,
-            verify_donation=verify_donation,
-        )
+            self, model, experimental_p1b=experimental_p1b, tie=tie,
+            use_chunked_ce=use_chunked_ce, compile_layers=compile_layers,
+            async_eval_opt=async_eval_opt, max_grad_norm=max_grad_norm, grad_accum=grad_accum,
+            chunk_tokens=chunk_tokens, vocab_tile=vocab_tile, verify_donation=verify_donation,
+        )  # fmt: skip
 
     def step_layer_group(
         self,
@@ -320,96 +288,28 @@ class ZipSRAdamWMLX(_OptimizerBase):
         import_mlx_optimizer_state_dict(self, state, import_mx(), strict_config=strict_config)
 
     def _alias_strs(self, kp: KeyPath) -> list[str]:
-        canon = self._alias_to_canonical.get(kp, kp)
-        return [key_path_to_str(p) for p in self._tied_canonical.get(canon, [kp])]
+        return alias_strs(self, kp)
 
     def _classify_leaf(self, kp: KeyPath, parameter: Any, mx: Any) -> dict[str, Any]:
-        shape = tuple(parameter.shape)
-        paths = self._alias_strs(kp)
-        is_emb = parameter.dtype == mx.bfloat16 and any(
-            should_use_emb_rowv(p, shape, self.config) for p in paths
-        )
-        island = (not is_emb) and (
-            (parameter.dtype != mx.bfloat16)
-            or any(
-                is_fp32_island(
-                    p, shape, block_size=self.config.block_size, fp32_island_fn=self._fp32_island_fn
-                )
-                for p in paths
-            )
-        )
-        return {
-            "is_island": island,
-            "is_emb_rowv": is_emb,
-            "no_decay": any(is_no_decay_param(p, shape) for p in paths),
-            "cautious_exempt": any(is_cautious_exempt_param(p) for p in paths),
-            "seed": stable_param_seed(self.config.seed, key_path_to_str(kp)),
-        }
+        return classify_leaf(self, kp, parameter, mx)
 
     def _allocate_leaf_state(
         self, meta: dict[str, Any], parameter: Any, state: dict[str, Any], mx: Any
     ) -> None:
-        if meta.get("is_emb_rowv"):
-            if self.config.emb_state_mode == "lazy_row_v_int8_m":
-                allocate_emb_lazy_state(parameter, state, mx)
-            else:
-                allocate_emb_rowv_state(parameter, state, mx)
-            return
-        if meta["is_island"]:
-            w32 = parameter.astype(mx.float32)
-            state["w32"], state["m32"], state["v32"] = w32, mx.zeros_like(w32), mx.zeros_like(w32)
-            return
-        numel = int(parameter.size)
-        nb = numel // 128
-        state["mq"] = mx.zeros((numel // 2,), dtype=mx.uint8)
-        state["ms"] = mx.zeros((nb,), dtype=mx.float32)
-        state["vq"] = mx.zeros((numel // 2,), dtype=mx.uint8)
-        state["vs"] = mx.zeros((nb,), dtype=mx.float32)
+        allocate_leaf_state(self, meta, parameter, state, mx)
 
     def _build_restored_meta(
         self, kp: KeyPath, parameter: Any, state: dict[str, Any]
     ) -> dict[str, Any]:
-        shape = tuple(parameter.shape)
-        paths = self._alias_strs(kp)
-        return {
-            "is_island": "w32" in state,
-            "is_emb_rowv": "v_row" in state,
-            "no_decay": any(is_no_decay_param(p, shape) for p in paths),
-            "cautious_exempt": any(is_cautious_exempt_param(p) for p in paths),
-            "seed": stable_param_seed(self.config.seed, key_path_to_str(kp)),
-        }
+        return build_restored_meta(self, kp, parameter, state)
 
     def _cache_trunk_dims(self, path_s: str, meta: dict[str, Any], parameter: Any, mx: Any) -> None:
-        if meta["is_island"] or meta.get("is_emb_rowv"):
-            return
-        numel = int(parameter.size)
-        self._dims_cache[(path_s, numel)] = build_adamw_dims_seed_flags(
-            numel, meta["seed"], self.config, mx
-        )
+        cache_trunk_dims(self, path_s, meta, parameter, mx)
 
     def _init_leaf_state(
         self, kp: KeyPath, parameter: Any, state: dict[str, Any], mx: Any
     ) -> dict[str, Any]:
-        canon = self._alias_to_canonical.get(kp, kp)
-        if canon != kp and canon in self._leaf_meta:
-            self._leaf_meta[kp] = self._leaf_meta[canon]
-            return self._leaf_meta[canon]
-        if has_restored_state(state):
-            meta = self._build_restored_meta(canon, parameter, state)
-        else:
-            meta = self._classify_leaf(canon, parameter, mx)
-            if (
-                meta.get("is_emb_rowv")
-                and self.config.emb_state_mode == "lazy_row_v_int8_m"
-                and len(self._tied_canonical.get(canon, [canon])) > 1
-            ):
-                raise ValueError(
-                    f"Mode B lazy_row_v_int8_m forbids tied embedding parameter: {canon}"
-                )
-            self._allocate_leaf_state(meta, parameter, state, mx)
-        self._leaf_meta[kp] = meta
-        self._cache_trunk_dims(key_path_to_str(canon), meta, parameter, mx)
-        return meta
+        return init_leaf_state(self, kp, parameter, state, mx)
 
     def init_single(self, parameter: Any, state: dict[str, Any]) -> None:
         """Initialize single-leaf optimizer state lazily without mutating restored state."""
@@ -417,8 +317,9 @@ class ZipSRAdamWMLX(_OptimizerBase):
             return
         label = self._single_leaf_ids.setdefault(id(state), f"_single_{len(self._single_leaf_ids)}")
         mx = import_mx()
-        meta = self._classify_leaf((label,), parameter, mx)
-        self._allocate_leaf_state(meta, parameter, state, mx)
+        self._allocate_leaf_state(
+            self._classify_leaf((label,), parameter, mx), parameter, state, mx
+        )
 
     def _rebuild_tied_maps(self, parameters: Any) -> None:
         self._tied_canonical.clear()
@@ -459,79 +360,19 @@ class ZipSRAdamWMLX(_OptimizerBase):
         return dims_arr
 
     def _launch_trunk_graph(
-        self,
-        path_s: str,
-        g: Any,
-        p: Any,
-        st: dict[str, Any],
-        fp_arr: Any,
-        ctx: GraphStepContext,
-        seed: int,
-    ) -> Any:
-        validate_grad_shape(path_s, p, g)
-        numel = int(p.size)
-        validate_numel_bounds(path_s, numel, require_block128=True)
-        mx = ctx.mx
-        is_bf16_g = getattr(g, "dtype", None) == mx.bfloat16
-        dims_arr = self._get_trunk_dims(path_s, numel, mx, seed)
-        if self._ext is not None:
-            g_in = g if is_bf16_g else g.astype(mx.float32)
-            out = self._ext.zipsr_inplace_step(
-                p, g_in, st["mq"], st["ms"], st["vq"], st["vs"], dims_arr, fp_arr, ctx.step_u,
-                bf16_grad=is_bf16_g, use_cautious=1 if self.config.use_cautious else 0,
-                m_nf4_sr=1 if self.config.m_nf4_sr else 0, n_rounds=self.config.n_rounds,
-            )  # fmt: skip
-        else:
-            g_buf = (
-                g.reshape((-1,)).view(mx.uint16)
-                if is_bf16_g
-                else g.reshape((-1,)).astype(mx.float32)
-            )
-            nb = numel // 128
-            out = get_adamw_kernel(bf16_grad=is_bf16_g)(
-                inputs=[p.reshape((-1,)).view(mx.uint16), g_buf, st["mq"], st["ms"], st["vq"], st["vs"], dims_arr, fp_arr, ctx.step_u],
-                output_shapes=[(numel,), (numel // 2,), (nb,), (numel // 2,), (nb,)],
-                output_dtypes=[mx.uint16, mx.uint8, mx.float32, mx.uint8, mx.float32],
-                grid=(numel // 2, 1, 1), threadgroup=(64, 1, 1),
-            )  # fmt: skip
-        st["mq"], st["ms"], st["vq"], st["vs"] = out[1], out[2], out[3], out[4]
-        return out[0] if self._ext is not None else out[0].view(mx.bfloat16).reshape(p.shape)
+        self, path_s: str, g: Any, p: Any, st: dict[str, Any], fp_arr: Any, ctx: GraphStepContext, seed: int
+    ) -> Any:  # fmt: skip
+        return launch_trunk_graph(self, path_s, g, p, st, fp_arr, ctx, seed)
 
     def _apply_leaf_with_meta(
-        self,
-        path_s: str,
-        g: Any,
-        p: Any,
-        st: dict[str, Any],
-        meta: dict[str, Any],
-        ctx: GraphStepContext,
-    ) -> Any:
-        fp16_dt = getattr(ctx.mx, "float16", None)
-        if fp16_dt is not None and getattr(p, "dtype", None) == fp16_dt:
-            ctx.fp16_paths.append(path_s)
-        if meta.get("is_emb_rowv"):
-            return launch_emb_rowv_graph(
-                self._ext, g, p, st, seed=meta["seed"], no_decay=meta["no_decay"],
-                ctx=ctx, cfg=self.config, path=path_s,
-            )  # fmt: skip
-        if meta["is_island"]:
-            sc = ctx.fp32_nodecay if meta["no_decay"] else ctx.fp32_decay
-            use_caut = (
-                self._fp32_island_cautious
-                and self.config.use_cautious
-                and not meta.get("cautious_exempt", False)
-            )
-            return apply_fp32_graph(
-                g, p, st, sc, ctx.mx, use_cautious=use_caut, min_phi=ctx.min_phi, path=path_s
-            )
-        fp_arr = ctx.fparams_nodecay if meta["no_decay"] else ctx.fparams_decay
-        return self._launch_trunk_graph(path_s, g, p, st, fp_arr, ctx, seed=meta["seed"])
+        self, path_s: str, g: Any, p: Any, st: dict[str, Any], meta: dict[str, Any], ctx: GraphStepContext
+    ) -> Any:  # fmt: skip
+        return apply_leaf_with_meta(self, path_s, g, p, st, meta, ctx)
 
     def apply_single(self, gradient: Any, parameter: Any, state: dict[str, Any]) -> Any:
         """Apply one lazy graph update to a single parameter leaf (unique seed, step++)."""
         mx = import_mx()
-        u64_dt = getattr(mx, "uint64", mx.uint32)
-        self.state["step"] = self.step + mx.array(1, dtype=u64_dt)
+        self.state["step"] = self.step + mx.array(1, dtype=getattr(mx, "uint64", mx.uint32))
         ctx = build_graph_step_ctx(self.step, self.learning_rate, self.config, mx)
         label = self._single_leaf_ids.setdefault(id(state), f"_single_{len(self._single_leaf_ids)}")
         kp: KeyPath = (label,)
@@ -549,28 +390,7 @@ class ZipSRAdamWMLX(_OptimizerBase):
     def _compute_updated_canon(
         self, parameters: Any, flat_g: dict[KeyPath, Any], ctx: GraphStepContext
     ) -> dict[KeyPath, Any]:
-        updated: dict[KeyPath, Any] = {}
-        batch_entries: list[tuple[KeyPath, Any, Any, dict[str, Any], dict[str, Any]]] = []
-        use_batch = (
-            self._use_batch_primitive
-            and self._ext is not None
-            and callable(getattr(self._ext, "zipsr_inplace_step_batch", None))
-        )
-        for canon, paths in self._tied_canonical.items():
-            eff_g = sum_tied_grads(paths, flat_g, ctx.mx)
-            p, st = lookup_key_path(parameters, canon), lookup_key_path(self._state, canon)
-            if eff_g is None or not isinstance(st, dict):
-                continue
-            meta = self._leaf_meta.get(canon) or self._init_leaf_state(canon, p, st, ctx.mx)
-            if use_batch and not meta["is_island"] and not meta.get("is_emb_rowv"):
-                batch_entries.append((canon, eff_g, p, st, meta))
-            else:
-                updated[canon] = self._apply_leaf_with_meta(
-                    key_path_to_str(canon), eff_g, p, st, meta, ctx
-                )
-        if batch_entries:
-            updated.update(dispatch_batch_entries(self._ext, batch_entries, self, ctx))
-        return updated
+        return compute_updated_canon(self, parameters, flat_g, ctx)
 
     def _apply_gradients_with_arrays(
         self, gradients: dict[str, Any], parameters: dict[str, Any], lr_arr: Any, step_arr: Any
@@ -597,8 +417,7 @@ class ZipSRAdamWMLX(_OptimizerBase):
             self._rebuild_tied_maps(parameters)
         for name, scheduler in self._schedulers.items():
             self.state[name] = _eval_scheduler(scheduler, self.step, mx)
-        u64_dt = getattr(mx, "uint64", mx.uint32)
-        next_step = self.step + mx.array(1, dtype=u64_dt)
+        next_step = self.step + mx.array(1, dtype=getattr(mx, "uint64", mx.uint32))
         return self._apply_gradients_with_arrays(
             gradients, parameters, self.learning_rate, next_step
         )

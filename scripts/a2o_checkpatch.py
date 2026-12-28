@@ -66,7 +66,7 @@ ANTIMOCK_BOUNDARY_ENUM: frozenset[str] = frozenset(
 )
 _ANTIMOCK_BOUNDARY_RE = re.compile(r"#\s*antimock-boundary:\s*([A-Za-z0-9_]+)")
 _FOSSIL_TEST_FN_RE = re.compile(
-    r"(?i)^test_(?:.*_)?(?:v\d+_|fix_|reg\d+_|m4_reg\d*|wi\d+_|mocked_|mock_)"
+    r"(?i)^test_(?:.*_)?(?:v\d+_|wave\d*_|redteam_|fix_|reg\d+_|m4_reg\d*|wi\d+_|mocked_|mock_)"
 )
 _FORBIDDEN_CORE_FAKE_CLASS_RE = re.compile(
     r"(?i)^_?(?:[A-Za-z0-9_]*(?:Fake|Dummy|Mock)[A-Za-z0-9_]*|"
@@ -1672,6 +1672,27 @@ def run_checks(cfg: Config, today: dt.date) -> list[Finding]:
                         )
             findings.extend(_audit_test_ast_antimock(t_tree, t_rel, cfg, source=t_src))
 
+    # A2O-E05: reject orphan __pycache__/*.pyc files lacking a live .py source.
+    for scan_root in (cfg.tests_root, cfg.package_root):
+        if not scan_root.is_dir():
+            continue
+        for pyc_path in sorted(scan_root.rglob("*.pyc")):
+            if pyc_path.parent.name != "__pycache__":
+                continue
+            stem = pyc_path.name.split(".", 1)[0]
+            if not (pyc_path.parent.parent / f"{stem}.py").is_file():
+                p_rel = pyc_path.relative_to(cfg.repo_root).as_posix()
+                findings.append(
+                    Finding(
+                        "A2O-E05",
+                        "ERROR",
+                        p_rel,
+                        1,
+                        f"orphan_pyc:{pyc_path.name}",
+                        f"Orphan bytecode without source .py: {p_rel}",
+                    )
+                )
+
     # A2O-E01: PUBLIC_ABI snapshot verification.
     findings.extend(_check_abi_e01(trees, cfg))
     # A2O-E07/W01: Native C++/Metal logical LOC verification.
@@ -1990,10 +2011,20 @@ def _run_plant_fault_selftest() -> int:
             "from unittest.mock import MagicMock\n"
             "class _EmbFakeArray:\n    pass\n"
             "def test_fix_mlx1_bad() -> None:\n    pass\n"
+            "def test_wave2_foo() -> None:\n    pass\n"
+            "def test_redteam_bar() -> None:\n    pass\n"
             "def test_taut(m) -> None:\n    m.assert_called_once()\n"
             "def test_mm() -> None:\n    x = MagicMock()\n    y = SimpleNamespace(a=1)\n    assert x is not None and y.a == 1\n",
             encoding="utf-8",
         )
+        (root / "tests" / "test_moe_wave2.py").write_text(
+            "def test_ok() -> None:\n    pass\n", encoding="utf-8"
+        )
+        (root / "tests" / "test_syrk_redteam.py").write_text(
+            "def test_ok() -> None:\n    pass\n", encoding="utf-8"
+        )
+        (root / "tests" / "__pycache__").mkdir(parents=True, exist_ok=True)
+        (root / "tests" / "__pycache__" / "test_ghost.cpython-312.pyc").write_bytes(b"")
         cfg_file = root / ".a2o-checkpatch.toml"
         cfg_file.write_text(
             'package_root = "src/demo_pkg"\n'
@@ -2022,7 +2053,18 @@ def _run_plant_fault_selftest() -> int:
             for tag in ("AM-1", "AM-2", "AM-3", "AM-4", "AM-5")
             if tag in f.message
         }
-        all_ok = (rules_hit == expected_rules) and (len(am_hits) == 5)
+        e05_syms = {f.symbol for f in found if f.rule == "A2O-E05"}
+        req_e05 = {
+            "test_v099_fake.py",
+            "test_moe_wave2.py",
+            "test_syrk_redteam.py",
+            "fossil_fn:test_wave2_foo",
+            "fossil_fn:test_redteam_bar",
+            "orphan_pyc:test_ghost.cpython-312.pyc",
+        }
+        all_ok = (
+            (rules_hit == expected_rules) and (len(am_hits) == 5) and req_e05.issubset(e05_syms)
+        )
         print(
             f"PLANT_FAULT_DETECTED={len(rules_hit)}/9 "
             f"rules={','.join(sorted(rules_hit))} am={','.join(sorted(am_hits))}"

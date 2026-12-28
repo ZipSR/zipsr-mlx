@@ -13,6 +13,16 @@ from conftest import METAL_PATH, REPO_ROOT, SRC_ROOT
 from zipsr_mlx.core.oracle import check_metal_source
 
 CPP_DIR = SRC_ROOT / "kernels" / "cpp_primitive"
+_METAL_UNITS = (
+    "zipsr_metal.metal",
+    "zipsr_metal_emb.metal",
+    "zipsr_metal_ext.metal",
+    "zipsr_metal_muon_wb.metal",
+)
+
+
+def _read_all_metal() -> str:
+    return "\n".join((SRC_ROOT / "kernels" / u).read_text(encoding="utf-8") for u in _METAL_UNITS)
 
 
 def _probe_cxx_dialect(gxx: str) -> tuple[str, bool]:
@@ -53,9 +63,9 @@ def test_metal_literals_ftz_guard_and_luts() -> None:
 def test_kernel_vec4_multisid_constant_buffers_and_staging_removed() -> None:
     """Verify O1-O3 vec4 Metal shader structure and complete removal of staging/."""
     assert not (SRC_ROOT / "staging").exists()
-    src = METAL_PATH.read_text(encoding="utf-8")
+    src = _read_all_metal()
     k3v = src.split("kernel void zipsr_adamw_nf4_dyn4_step_vec4_kernel", maxsplit=1)[1].split(
-        "kernel void zipsr_muon_int8_ue8m0_packed_kernel", maxsplit=1
+        "kernel void zipsr_emb_rowv_dense_kernel", maxsplit=1
     )[0]
     slots = [int(m) for m in re.findall(r"\[\[buffer\((\d+)\)\]\]", k3v)]
     assert slots == list(range(14))
@@ -117,7 +127,7 @@ def test_cpp_primitive_split_hygiene_cmake_and_zero_internal_tokens() -> None:
 
 def test_cpp_primitive_metal_buffer_slot_abi_parity() -> None:
     """Assert exact slot-set equality between split C++ encoder binds and Metal kernels."""
-    metal = METAL_PATH.read_text(encoding="utf-8")
+    metal = _read_all_metal()
     adamw_cpp = (CPP_DIR / "zipsr_adamw_primitive.cpp").read_text(encoding="utf-8")
     muon_cpp = (CPP_DIR / "zipsr_muon_primitive.cpp").read_text(encoding="utf-8")
     emb_cpp = (CPP_DIR / "zipsr_emb_rowv_primitive.cpp").read_text(encoding="utf-8")

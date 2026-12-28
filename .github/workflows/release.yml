@@ -344,7 +344,12 @@ jobs:
               f"zipsr_mlx/kernels/{p.name}": p.read_bytes()
               for p in sorted(pathlib.Path("src/zipsr_mlx/kernels").glob("zipsr_mlx_ext*.so"))
           }
-          for asset in ("zipsr_metal.metal", "zipsr_metal_ext.metal"):
+          for asset in (
+              "zipsr_metal.metal",
+              "zipsr_metal_emb.metal",
+              "zipsr_metal_ext.metal",
+              "zipsr_metal_muon_wb.metal",
+          ):
               ap = pathlib.Path("src/zipsr_mlx/kernels") / asset
               if ap.is_file():
                   extras[f"zipsr_mlx/kernels/{asset}"] = ap.read_bytes()

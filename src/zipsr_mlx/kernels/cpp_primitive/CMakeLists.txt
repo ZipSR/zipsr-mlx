@@ -86,7 +86,9 @@ if(APPLE)
   )
   target_link_libraries(zipsr_mlx_ext PRIVATE "-framework Metal" "-framework Foundation" objc)
   set(METAL_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../zipsr_metal.metal")
+  set(METAL_EMB_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../zipsr_metal_emb.metal")
   set(METAL_EXT_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../zipsr_metal_ext.metal")
+  set(METAL_MUON_WB_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../zipsr_metal_muon_wb.metal")
   set(METAL_BUNDLE "${CMAKE_CURRENT_BINARY_DIR}/zipsr_metal_bundle.metal")
   set(METAL_AIR "${CMAKE_CURRENT_BINARY_DIR}/zipsr_metal.air")
   set(METAL_LIB "${CMAKE_CURRENT_BINARY_DIR}/zipsr_metal.metallib")
@@ -114,17 +116,53 @@ if(APPLE)
   )
   if(NOT ZIPSR_FORCE_RUNTIME_METAL_COMPILE AND _ZIPSR_XCRUN_METAL_RC EQUAL 0 AND _ZIPSR_XCRUN_METALLIB_RC EQUAL 0)
     message(STATUS "ZipSR-MLX: Path A enabled (Xcode metal/metallib CLI found)")
+    set(_ZIPSR_PROBE_SRC "${CMAKE_CURRENT_BINARY_DIR}/_zipsr_metal_flag_probe.metal")
+    set(_ZIPSR_PROBE_AIR "${CMAKE_CURRENT_BINARY_DIR}/_zipsr_metal_flag_probe.air")
+    file(WRITE "${_ZIPSR_PROBE_SRC}" "kernel void _zipsr_probe() {}\n")
+    set(_ZIPSR_METAL_CLI_FLAGS "")
+    execute_process(
+      COMMAND xcrun -sdk macosx metal ${METAL_COMPILE_FLAGS} -c "${_ZIPSR_PROBE_SRC}" -o "${_ZIPSR_PROBE_AIR}"
+      RESULT_VARIABLE _ZIPSR_MFLAG_RC
+      OUTPUT_QUIET ERROR_QUIET
+    )
+    if(_ZIPSR_MFLAG_RC EQUAL 0)
+      set(_ZIPSR_METAL_CLI_FLAGS ${METAL_COMPILE_FLAGS})
+    else()
+      set(_ZIPSR_MFLAGS_ALT -std=metal3.1 -fmetal-math-mode=safe -fmetal-math-floating-point-functions=precise -mmacosx-version-min=14.0)
+      execute_process(
+        COMMAND xcrun -sdk macosx metal ${_ZIPSR_MFLAGS_ALT} -c "${_ZIPSR_PROBE_SRC}" -o "${_ZIPSR_PROBE_AIR}"
+        RESULT_VARIABLE _ZIPSR_MFLAG_RC
+        OUTPUT_QUIET ERROR_QUIET
+      )
+      if(_ZIPSR_MFLAG_RC EQUAL 0)
+        set(_ZIPSR_METAL_CLI_FLAGS ${_ZIPSR_MFLAGS_ALT})
+      else()
+        set(_ZIPSR_MFLAGS_SAFE_FALLBACK -std=metal3.1 -fno-fast-math -mmacosx-version-min=14.0)
+        execute_process(
+          COMMAND xcrun -sdk macosx metal ${_ZIPSR_MFLAGS_SAFE_FALLBACK} -c "${_ZIPSR_PROBE_SRC}" -o "${_ZIPSR_PROBE_AIR}"
+          RESULT_VARIABLE _ZIPSR_MFLAG_RC
+          OUTPUT_QUIET ERROR_QUIET
+        )
+        if(_ZIPSR_MFLAG_RC EQUAL 0)
+          set(_ZIPSR_METAL_CLI_FLAGS ${_ZIPSR_MFLAGS_SAFE_FALLBACK})
+        else()
+          message(FATAL_ERROR "Xcode metal CLI rejected all safe Metal 3.1 flag sets")
+        endif()
+      endif()
+    endif()
+    file(REMOVE "${_ZIPSR_PROBE_SRC}" "${_ZIPSR_PROBE_AIR}")
+    message(STATUS "ZipSR-MLX: Path A metal CLI flags = ${_ZIPSR_METAL_CLI_FLAGS}")
     add_custom_command(
       OUTPUT "${METAL_BUNDLE}"
-      COMMAND ${CMAKE_COMMAND} -E cat "${METAL_SRC}" "${METAL_EXT_SRC}" > "${METAL_BUNDLE}"
-      DEPENDS "${METAL_SRC}" "${METAL_EXT_SRC}"
-      COMMENT "Bundling zipsr_metal.metal + zipsr_metal_ext.metal"
+      COMMAND ${CMAKE_COMMAND} -E cat "${METAL_SRC}" "${METAL_EMB_SRC}" "${METAL_EXT_SRC}" "${METAL_MUON_WB_SRC}" > "${METAL_BUNDLE}"
+      DEPENDS "${METAL_SRC}" "${METAL_EMB_SRC}" "${METAL_EXT_SRC}" "${METAL_MUON_WB_SRC}"
+      COMMENT "Bundling zipsr_metal.metal + zipsr_metal_emb.metal + zipsr_metal_ext.metal + zipsr_metal_muon_wb.metal"
     )
     add_custom_command(
       OUTPUT "${METAL_AIR}"
-      COMMAND xcrun -sdk macosx metal ${METAL_COMPILE_FLAGS} -c "${METAL_BUNDLE}" -o "${METAL_AIR}"
+      COMMAND xcrun -sdk macosx metal ${_ZIPSR_METAL_CLI_FLAGS} -c "${METAL_BUNDLE}" -o "${METAL_AIR}"
       DEPENDS "${METAL_BUNDLE}"
-      COMMENT "Compiling Metal 3.1 AIR with -fmath-mode=safe -fmath-floating-point-functions=precise"
+      COMMENT "Compiling Metal 3.1 AIR with probed safe math flags"
     )
     add_custom_command(
       OUTPUT "${METAL_LIB}"
@@ -144,8 +182,10 @@ if(APPLE)
     add_custom_command(
       TARGET zipsr_mlx_ext POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E copy_if_different "${METAL_SRC}" "$<TARGET_FILE_DIR:zipsr_mlx_ext>/zipsr_metal.metal"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${METAL_EMB_SRC}" "$<TARGET_FILE_DIR:zipsr_mlx_ext>/zipsr_metal_emb.metal"
       COMMAND ${CMAKE_COMMAND} -E copy_if_different "${METAL_EXT_SRC}" "$<TARGET_FILE_DIR:zipsr_mlx_ext>/zipsr_metal_ext.metal"
-      COMMENT "Copying zipsr_metal.metal and zipsr_metal_ext.metal for Path B runtime safe+precise compilation"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${METAL_MUON_WB_SRC}" "$<TARGET_FILE_DIR:zipsr_mlx_ext>/zipsr_metal_muon_wb.metal"
+      COMMENT "Copying Metal 3.1 sources for Path B runtime safe+precise compilation"
     )
   else()
     message(FATAL_ERROR "Xcode metal/metallib CLI unavailable and ZIPSR_ALLOW_RUNTIME_METAL_COMPILE=OFF")
